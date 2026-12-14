@@ -655,7 +655,7 @@ function writeFakeCodex(mode: "ok" | "exit"): { dir: string; logPath: string; sc
     "  const msg = JSON.parse(line);",
     '  log({ event: "msg", method: msg.method ?? null, id: msg.id ?? null, params: msg.params ?? null });',
     '  if (msg.method === "initialize") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");',
-    '  else if (msg.method === "hooks/list") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { hooks: [{ key: "tokenplan.config.toml:session_start:0:0", trustedHash: "abc123hash", command: "node tokenplan refresh --hook" }] } }) + "\\n");',
+    '  else if (msg.method === "hooks/list") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { hooks: [{ key: "C:\\\\x\\\\config.toml:session_start:0:0", trustedHash: "abc123hash", command: "node tokenplan refresh --hook" }] } }) + "\\n");',
     '  else if (msg.method === "config/value/write") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");',
     "}",
     "",
@@ -684,8 +684,9 @@ test("install trusts the SessionStart hook through the app-server RPC", async ()
     assert.ok(methods.indexOf("notifications/initialized") >= 0 && methods.indexOf("notifications/initialized") < methods.indexOf("hooks/list"), "initialized must precede hooks/list");
     const write = events.find((e) => e.method === "config/value/write");
     assert.ok(write, "config/value/write must be sent");
-    assert.equal(write.params.keyPath, "hooks.state.tokenplan.config.toml:session_start:0:0");
+    assert.equal(write.params.keyPath, 'hooks.state."C:\\\\x\\\\config.toml:session_start:0:0"');
     assert.equal(write.params.value.trusted_hash, "abc123hash");
+    assert.equal(write.params.mergeStrategy, "replace");
   } finally {
     rmSync(home, { recursive: true, force: true });
     rmSync(fake.dir, { recursive: true, force: true });

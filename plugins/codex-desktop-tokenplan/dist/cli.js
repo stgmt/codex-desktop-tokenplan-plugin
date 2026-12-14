@@ -1755,7 +1755,12 @@ function tryTrustHook(cwd, timeoutMs = 1e4, codexHome) {
           jsonrpc: "2.0",
           id: 3,
           method: "config/value/write",
-          params: { keyPath: `hooks.state.${found.key}`, value: { trusted_hash: found.hash } }
+          params: {
+            // The key is a file path with dots; it must stay one quoted segment.
+            keyPath: `hooks.state."${found.key.replace(/\\/g, "\\\\")}"`,
+            value: { trusted_hash: found.hash },
+            mergeStrategy: "replace"
+          }
         });
         return;
       }
