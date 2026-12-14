@@ -1,0 +1,26 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Versions agree
+        run: |
+          node -e "const p=require('./package.json'),m=require('./plugins/codex-desktop-tokenplan/.codex-plugin/plugin.json'); if(p.version!==m.version){console.error('package.json',p.version,'!= plugin.json',m.version);process.exit(1)}; if(process.env.GITHUB_REF_TYPE==='tag'&&process.env.GITHUB_REF_NAME!=='v'+p.version){console.error('tag',process.env.GITHUB_REF_NAME,'!= v'+p.version);process.exit(1)}"
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - name: Committed bundles are current
+        run: |
+          npm run build
+          git diff --exit-code -- dist plugins/codex-desktop-tokenplan/dist

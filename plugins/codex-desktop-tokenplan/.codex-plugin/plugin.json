@@ -1,0 +1,11 @@
+{
+  "name": "codex-desktop-tokenplan",
+  "version": "1.0.0",
+  "description": "Tokenplan provider for Codex Desktop: subscription login, catalog, separate usage",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Tokenplan",
+    "shortDescription": "Tokenplan models in Codex Desktop",
+    "category": "Productivity"
+  }
+}

@@ -1,0 +1,299 @@
+import { spawn } from "node:child_process";
+
+import { normalizeTokenId } from "./credential.ts";
+import { toCodexCatalog, type CodexCatalog } from "./models.ts";
+import { VERSION } from "./version.ts";
+
+export const DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
+export const API_URL_ENV = "TOKENPLAN_API_URL";
+export const BASE_URL_ENV = "TOKENPLAN_BASE_URL";
+export const NO_BROWSER_ENV = "TOKENPLAN_NO_BROWSER";
+const USER_AGENT = `codex-desktop-tokenplan-plugin/${VERSION}`;
+
+export interface GatewayConfig {
+  apiBase: string;
+  gatewayBase: string;
+}
+
+export function gatewayConfig(apiBaseOverride?: string, gatewayBaseOverride?: string): GatewayConfig {
+  const apiBase = trimSlash(apiBaseOverride ?? process.env[API_URL_ENV] ?? DEFAULT_API_BASE);
+  const gatewayBase = trimSlash(gatewayBaseOverride ?? process.env[BASE_URL_ENV] ?? `${apiBase}/v1`);
+  return { apiBase, gatewayBase };
+}
+
+export function trimSlash(url: string): string {
+  return url.replace(/\/+$/, "");
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+export interface DeviceStart {
+  deviceCode: string;
+  userCode: string;
+  verificationUrl: string;
+  expiresIn: number;
+  interval: number;
+}
+
+export interface DeviceToken {
+  apiKey: string;
+  tokenId: string | null;
+  deviceLabel: string | null;
+}
+
+function errorMessage(status: number, bodyText: string): string {
+  try {
+    const parsed = JSON.parse(bodyText) as { error?: unknown };
+    if (parsed && typeof parsed.error === "string") return parsed.error;
+  } catch {
+    // fall through to status
+  }
+  return `HTTP ${status}`;
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  return fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+}
+
+export async function deviceStart(apiBase: string): Promise<DeviceStart> {
+  const res = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/device/start`, {
+    method: "POST",
+    headers: { "user-agent": USER_AGENT, accept: "application/json" },
+  }, 15_000);
+  const text = await res.text();
+  if (!res.ok) throw new Error(`device start failed: ${errorMessage(res.status, text)} (${res.status})`);
+  const body = JSON.parse(text) as Record<string, unknown>;
+  const deviceCode = String(body.device_code ?? "");
+  const verificationUrl = String(body.verification_url ?? "");
+  if (!deviceCode || !verificationUrl) throw new Error("device start failed: response is missing device_code/verification_url");
+  return {
+    deviceCode,
+    userCode: String(body.user_code ?? ""),
+    verificationUrl,
+    expiresIn: typeof body.expires_in === "number" && body.expires_in > 0 ? body.expires_in : 600,
+    interval: typeof body.interval === "number" && body.interval > 0 ? body.interval : 5,
+  };
+}
+
+export function openBrowser(url: string): void {
+  if (process.env[NO_BROWSER_ENV] === "1") return;
+  const [command, args] =
+    process.platform === "win32"
+      ? ["rundll32", ["url.dll,FileProtocolHandler", url]]
+      : process.platform === "darwin"
+        ? ["open", [url]]
+        : ["xdg-open", [url]];
+  try {
+    const child = spawn(command, args, { detached: true, stdio: "ignore" });
+    child.on("error", () => undefined);
+    child.unref();
+  } catch {
+    // Opening the browser is a convenience; the printed URL is the fallback.
+  }
+}
+
+function retryAfterMs(res: Response, fallbackMs: number): number {
+  const header = res.headers.get("retry-after");
+  if (!header) return fallbackMs;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const at = Date.parse(header);
+  if (!Number.isNaN(at)) return Math.max(0, at - Date.now());
+  return fallbackMs;
+}
+
+const HUMAN_ERRORS: Record<string, string> = {
+  expired_token: "the device code expired before it was approved; run install again",
+  access_denied: "the device login was denied in the browser; run install again to retry",
+  device_limit: "device limit reached: revoke another device in your Tokenplan account, then run install again",
+  server_error: "the gateway reported a server error; try install again in a moment",
+};
+
+// Polls until approval, the deadline (expires_in), or a terminal error.
+// A bare 429 (rate limit, no JSON body) waits Retry-After and keeps polling.
+export async function pollDeviceToken(apiBase: string, start: DeviceStart): Promise<DeviceToken> {
+  const intervalMs = Math.max(1, start.interval || 5) * 1000;
+  const deadline = Date.now() + start.expiresIn * 1000;
+  for (;;) {
+    if (Date.now() >= deadline) {
+      throw new Error("timed out waiting for browser approval (device code expired); run install again");
+    }
+    let res: Response;
+    try {
+      res = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/device/token`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json", "user-agent": USER_AGENT },
+        body: JSON.stringify({ device_code: start.deviceCode }),
+      }, 15_000);
+    } catch (error) {
+      if (Date.now() >= deadline) throw error;
+      await sleep(Math.min(intervalMs, deadline - Date.now()));
+      continue;
+    }
+    if (res.status === 429) {
+      const bodyText = await res.text().catch(() => "");
+      let code = "";
+      try {
+        const parsed = JSON.parse(bodyText) as { error?: unknown };
+        if (parsed && typeof parsed.error === "string") code = parsed.error;
+      } catch {
+        // голый 429 без JSON — это rate limit, ниже ожидание по Retry-After
+      }
+      if (code) {
+        // Терминальный 429 с кодом (например device_limit): не ждём дедлайна впустую.
+        const human = HUMAN_ERRORS[code];
+        throw new Error(human ?? `device login failed: ${code} (429)`);
+      }
+      const wait = retryAfterMs(res, intervalMs);
+      if (Date.now() + wait > deadline) break;
+      await sleep(wait);
+      continue;
+    }
+    const text = await res.text();
+    if (res.ok) {
+      const body = JSON.parse(text) as Record<string, unknown>;
+      const apiKey = String(body.api_key ?? "");
+      if (!apiKey) throw new Error("device token response is missing api_key");
+      return {
+        apiKey,
+        tokenId: normalizeTokenId(body.token_id),
+        deviceLabel: typeof body.device_label === "string" ? body.device_label : null,
+      };
+    }
+    let code = "";
+    try {
+      const parsed = JSON.parse(text) as { error?: unknown };
+      if (typeof parsed.error === "string") code = parsed.error;
+    } catch {
+      // handled below
+    }
+    if (code === "authorization_pending") {
+      await sleep(intervalMs);
+      continue;
+    }
+    const human = code ? HUMAN_ERRORS[code] : undefined;
+    if (human) throw new Error(human);
+    throw new Error(`device login failed: ${code || errorMessage(res.status, text)} (${res.status})`);
+  }
+  throw new Error("timed out waiting for browser approval (device code expired); run install again");
+}
+
+export interface ModelsResult {
+  catalog: CodexCatalog;
+  payload: unknown;
+}
+
+// Fail-closed catalog read: throws on transport error, non-200, or empty list.
+export async function fetchModels(gatewayBase: string, apiKey: string, timeoutMs = 15_000): Promise<ModelsResult> {
+  const res = await fetchWithTimeout(`${trimSlash(gatewayBase)}/models`, {
+    headers: { authorization: `Bearer ${apiKey}`, accept: "application/json", "user-agent": USER_AGENT },
+  }, timeoutMs);
+  const text = await res.text();
+  if (res.status === 401 || res.status === 403) {
+    throw new Error(`key validation failed: the gateway rejected the key (HTTP ${res.status})`);
+  }
+  if (!res.ok) throw new Error(`GET /models failed: ${errorMessage(res.status, text)} (${res.status})`);
+  const payload = JSON.parse(text) as unknown;
+  const catalog = toCodexCatalog(payload);
+  if (catalog.models.length === 0) throw new Error("the gateway returned an empty model catalog");
+  return { catalog, payload };
+}
+
+export async function revokeDevice(apiBase: string, apiKey: string, tokenId: string): Promise<void> {
+  const res = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/devices/${encodeURIComponent(tokenId)}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${apiKey}`, "user-agent": USER_AGENT },
+  }, 15_000);
+  await res.text().catch(() => "");
+  if (!res.ok) throw new Error(`revoke failed (HTTP ${res.status})`);
+}
+
+export interface UsageWindow {
+  usedPercent?: number;
+  limitPercent?: number;
+  resetsAt?: string;
+}
+
+export interface Usage {
+  plan?: string;
+  periodEnd?: string;
+  weekly: UsageWindow;
+  monthly: UsageWindow;
+  raw: unknown;
+}
+
+function windowOf(value: unknown): UsageWindow {
+  const w = value !== null && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  return {
+    ...(typeof w.used_percent === "number" ? { usedPercent: w.used_percent } : {}),
+    ...(typeof w.limit_percent === "number" ? { limitPercent: w.limit_percent } : {}),
+    ...(typeof w.resets_at === "string" ? { resetsAt: w.resets_at } : {}),
+  };
+}
+
+export async function fetchUsage(apiBase: string, apiKey: string): Promise<Usage> {
+  const res = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/usage`, {
+    headers: { authorization: `Bearer ${apiKey}`, accept: "application/json", "user-agent": USER_AGENT },
+  }, 15_000);
+  const text = await res.text();
+  if (!res.ok) throw new Error(`GET /api/client/usage failed: ${errorMessage(res.status, text)} (${res.status})`);
+  const raw = JSON.parse(text) as Record<string, unknown>;
+  const account = raw.account !== null && typeof raw.account === "object" ? (raw.account as Record<string, unknown>) : {};
+  return {
+    ...(typeof account.plan === "string" ? { plan: account.plan } : {}),
+    ...(typeof account.period_end === "string" ? { periodEnd: account.period_end } : {}),
+    weekly: windowOf(raw.weekly),
+    monthly: windowOf(raw.monthly),
+    raw,
+  };
+}
+
+export function formatPercent(value: number | undefined): string {
+  if (value === undefined) return "?";
+  return Number.isInteger(value) ? String(value) : String(Math.round(value * 10) / 10);
+}
+
+export function formatUsage(usage: Usage): string {
+  const lines: string[] = [];
+  const planParts: string[] = ["План: " + (usage.plan ?? "?")];
+  if (usage.periodEnd) planParts.push(`(до ${usage.periodEnd})`);
+  lines.push(planParts.join(" "));
+  const windowLine = (label: string, w: UsageWindow) => {
+    const cap = w.limitPercent !== undefined ? `, потолок ${formatPercent(w.limitPercent)}%` : "";
+    const reset = w.resetsAt ? ` сброс ${w.resetsAt}` : "";
+    return `${label}: ${formatPercent(w.usedPercent)}% (месячного лимита${cap})${reset}`;
+  };
+  lines.push(windowLine("Неделя", usage.weekly));
+  lines.push(windowLine("Месяц", usage.monthly));
+  return lines.join("\n");
+}
+
+// Best-effort update notice: asks GitHub for the newest tag, never throws.
+export async function newerTagNotice(currentVersion: string): Promise<string | null> {
+  if (process.env.TOKENPLAN_NO_UPDATE_CHECK === "1") return null;
+  try {
+    const res = await fetchWithTimeout(
+      "https://api.github.com/repos/stgmt/codex-desktop-tokenplan-plugin/tags?per_page=1",
+      { headers: { accept: "application/vnd.github+json", "user-agent": USER_AGENT } },
+      5_000,
+    );
+    if (!res.ok) return null;
+    const body = (await res.json()) as unknown;
+    if (!Array.isArray(body) || body.length === 0) return null;
+    const name = (body[0] as Record<string, unknown> | undefined)?.name;
+    if (typeof name !== "string") return null;
+    const tag = name.replace(/^v/, "");
+    const parse = (v: string) => v.split(".").map((part) => Number.parseInt(part, 10) || 0);
+    const a = parse(tag);
+    const b = parse(currentVersion);
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      const av = a[i] ?? 0;
+      const bv = b[i] ?? 0;
+      if (av > bv) return `update available: ${name} (you have v${currentVersion}) — update via marketplace upgrade and plugin add`;
+      if (av < bv) return null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}

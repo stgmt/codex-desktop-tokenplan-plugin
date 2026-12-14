@@ -1,0 +1,321 @@
+#!/usr/bin/env node
+import { existsSync, realpathSync } from "node:fs";
+import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+
+import { codexHomeOf, effectiveApiBase, effectiveGatewayBase, pathsFor, readCredential, writeCredential, INSTALL_HINT } from "./credential.ts";
+import { runDoctor } from "./doctor.ts";
+import {
+  deviceStart,
+  fetchModels,
+  fetchUsage,
+  formatUsage,
+  gatewayConfig,
+  newerTagNotice,
+  openBrowser,
+  pollDeviceToken,
+  revokeDevice,
+  type GatewayConfig,
+} from "./gateway.ts";
+import { runMcp } from "./mcp.ts";
+import { applyProfile, isManaged, parseProfile, renderProfile } from "./profile.ts";
+import { tryTrustHook } from "./trust.ts";
+import { VERSION } from "./version.ts";
+
+const HOOK_TIMEOUT_MS = 5_000;
+const FETCH_TIMEOUT_MS = 15_000;
+
+// The bundled cli.js this process runs as; the profile auth command and the
+// SessionStart hook point here, so plugin copies keep working from their own dist/.
+export const SELF_CLI = (() => {
+  const self = fileURLToPath(import.meta.url);
+  return self.endsWith("cli.js") ? self : resolve(join(dirname(self), "..", "dist", "cli.js"));
+})();
+
+export interface Options {
+  codexHome: string;
+  apiBase?: string;
+  gatewayBase?: string;
+  paste: boolean;
+  json: boolean;
+  hook: boolean;
+  noHook: boolean;
+  noTrust: boolean;
+  noBrowser: boolean;
+}
+
+const USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|auth|mcp> [options]
+
+  install (setup)  device login (or --paste), validate the key, write the credential,
+                   the model catalog and the "tokenplan" Codex profile
+  refresh          rewrite the catalog from GET /v1/models and check for a newer release
+  uninstall        remove the profile, its backup, the credential and the catalog
+  usage            print Tokenplan subscription usage (--json for the raw payload)
+  doctor           check credential, key, profile and hook trust
+  auth             print the stored api_key to stdout (the Codex provider auth command)
+  mcp              run the stdio MCP server (tokenplan_usage, tokenplan_doctor)
+
+options:
+  --paste            read the api key from stdin instead of the device flow (install)
+  --codex-home <dir> default: $CODEX_HOME or ~/.codex
+  --api-url <url>    default: $TOKENPLAN_API_URL or https://tokenplan.aipomogator.ru
+  --base-url <url>   default: $TOKENPLAN_BASE_URL or <apiBase>/v1
+`;
+
+class UsageError extends Error {}
+
+function parseArgs(argv: string[]): { command: string | undefined; options: Options } {
+  const options: Options = {
+    codexHome: codexHomeOf(),
+    paste: false,
+    json: false,
+    hook: false,
+    noHook: false,
+    noTrust: false,
+    noBrowser: false,
+  };
+  let command: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === undefined) continue;
+    const value = () => {
+      const next = argv[++i];
+      if (next === undefined) throw new UsageError(`${arg} needs a value`);
+      return next;
+    };
+    if (arg === "--paste") options.paste = true;
+    else if (arg === "--json") options.json = true;
+    else if (arg === "--hook") options.hook = true;
+    else if (arg === "--no-hook") options.noHook = true;
+    else if (arg === "--no-trust") options.noTrust = true;
+    else if (arg === "--no-browser") options.noBrowser = true;
+    else if (arg === "--api-url" || arg === "--api-base") options.apiBase = value();
+    else if (arg === "--base-url" || arg === "--gateway-base") options.gatewayBase = value();
+    else if (arg === "--codex-home") options.codexHome = resolve(value());
+    else if (arg === "-h" || arg === "--help") command = "help";
+    else if (!command && arg && !arg.startsWith("-")) command = arg;
+    else throw new UsageError(`unknown argument: ${arg}`);
+  }
+  return { command, options };
+}
+
+async function writeAtomic(path: string, text: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.tmp`;
+  await writeFile(tmp, text);
+  await rename(tmp, path);
+}
+
+const shellQuote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+
+function refreshCommand(cliPath: string, codexHome: string): string {
+  return ["node", shellQuote(cliPath), "refresh", "--hook", "--codex-home", shellQuote(codexHome)].join(" ");
+}
+
+async function readPastedKey(): Promise<string> {
+  process.stderr.write("Paste your Tokenplan API key, then press Enter: ");
+  const rl = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
+  try {
+    for await (const line of rl) {
+      const key = line.trim();
+      if (key) return key;
+    }
+    throw new Error("no api key was provided on stdin");
+  } finally {
+    rl.close();
+  }
+}
+
+interface LoginResult {
+  apiKey: string;
+  tokenId: string | null;
+  deviceLabel: string | null;
+  justIssued: boolean;
+}
+
+async function login(options: Options, config: GatewayConfig): Promise<LoginResult> {
+  if (options.paste) {
+    const apiKey = await readPastedKey();
+    return { apiKey, tokenId: null, deviceLabel: "pasted key", justIssued: false };
+  }
+  const start = await deviceStart(config.apiBase);
+  console.log(`Open this URL in your browser and approve the device login (code ${start.userCode}):`);
+  console.log(start.verificationUrl);
+  if (!options.noBrowser && process.env.TOKENPLAN_NO_BROWSER !== "1") openBrowser(start.verificationUrl);
+  const token = await pollDeviceToken(config.apiBase, start);
+  return { apiKey: token.apiKey, tokenId: token.tokenId, deviceLabel: token.deviceLabel, justIssued: true };
+}
+
+async function install(options: Options, config: GatewayConfig): Promise<void> {
+  const p = pathsFor(options.codexHome);
+  const loginResult = await login(options, config);
+
+  // Fail-closed key validation before anything is stored. Любой сбой после
+  // выдачи ключа (валидация, запись учёта/каталога/профиля) отзываем устройство
+  // и восстанавливаем прежний файл учёта: иначе каждый повторный install сжигает слот из 5 устройств.
+  let models;
+  let hookCommand: string | undefined;
+  let credentialWritten = false;
+  const previousCredential = existsSync(p.credential) ? await readFile(p.credential, "utf8").catch(() => null) : null;
+  try {
+    models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
+    await writeCredential(p.credential, {
+      version: 1,
+      api_key: loginResult.apiKey,
+      token_id: loginResult.tokenId,
+      device_label: loginResult.deviceLabel,
+      gateway_base: config.gatewayBase,
+    });
+    credentialWritten = true;
+
+    // The payload was already fetched for validation; an empty mapping never overwrites a good catalog.
+    if (models.catalog.models.length === 0) throw new Error("the gateway returned an empty model catalog");
+    await writeAtomic(p.catalog, `${JSON.stringify(models.catalog, null, 2)}\n`);
+    console.log(`${p.catalog}: ${models.catalog.models.length} models`);
+
+    const existingText = existsSync(p.profile) ? await readFile(p.profile, "utf8") : null;
+    // Бэкап хранит именно до-плагинный оригинал: профиль, который мы сами ведём
+    // (маркер), в бэкап не копируем, иначе reinstall затёр бы оригинал своим же.
+    if (existingText !== null && !isManaged(existingText) && !existsSync(p.profileBak)) {
+      await copyFile(p.profile, p.profileBak);
+    }
+    const existing = existingText !== null && existingText.trim() !== "" ? parseProfile(existingText) : {};
+    hookCommand = options.noHook ? undefined : refreshCommand(SELF_CLI, options.codexHome);
+    const profile = applyProfile(existing, {
+      baseUrl: config.gatewayBase,
+      catalogPath: p.catalog,
+      cliPath: SELF_CLI,
+      ...(hookCommand ? { refreshCommand: hookCommand } : {}),
+    });
+    await writeAtomic(p.profile, renderProfile(profile));
+  } catch (error) {
+    if (loginResult.justIssued && loginResult.tokenId) {
+      await revokeDevice(config.apiBase, loginResult.apiKey, loginResult.tokenId).catch(() => undefined);
+    }
+    // Прежняя рабочая учётка обязана пережить упавший reinstall: восстанавливаем её,
+    // а если её не было — удаляем только ту, что записал этот запуск.
+    if (previousCredential !== null) {
+      await writeAtomic(p.credential, previousCredential).catch(() => undefined);
+    } else if (credentialWritten) {
+      await rm(p.credential, { force: true }).catch(() => undefined);
+    }
+    throw error;
+  }
+  console.log(`${p.profile}: profile "tokenplan", provider tokenplan`);
+
+  let trusted = false;
+  if (hookCommand && !options.noTrust && process.env.TOKENPLAN_NO_HOOK_TRUST !== "1") {
+    const result = await tryTrustHook(process.cwd(), 10_000);
+    trusted = result.trusted;
+    if (!trusted) {
+      console.log(`hook trust could not be set automatically (${result.reason ?? "unknown"}).`);
+    }
+  }
+  if (!hookCommand) {
+    console.log("Hook trust: no SessionStart hook installed (--no-hook).");
+  } else if (trusted) {
+    console.log("Hook trust: trusted. The SessionStart hook will refresh the catalog automatically.");
+  } else {
+    console.log("Hook trust: needs manual approval. Run `codex -p tokenplan` once and approve the SessionStart hook.");
+  }
+  console.log("\nStart Codex with: codex -p tokenplan");
+}
+
+async function refresh(options: Options, config: GatewayConfig): Promise<void> {
+  const p = pathsFor(options.codexHome);
+  const credential = await readCredential(p.credential);
+  if (!credential) throw new Error(`no stored credential at ${p.credential}; ${INSTALL_HINT}`);
+  const timeoutMs = options.hook ? HOOK_TIMEOUT_MS : FETCH_TIMEOUT_MS;
+  const { catalog } = await fetchModels(effectiveGatewayBase(credential, config.gatewayBase), credential.api_key, timeoutMs);
+  await writeAtomic(p.catalog, `${JSON.stringify(catalog, null, 2)}\n`);
+  if (!options.hook) console.log(`${p.catalog}: ${catalog.models.length} models`);
+}
+
+async function maybeNotifyUpdate(): Promise<void> {
+  const notice = await newerTagNotice(VERSION).catch(() => null);
+  if (notice) process.stderr.write(`tokenplan-codex: ${notice}\n`);
+}
+
+async function uninstall(options: Options): Promise<void> {
+  const p = pathsFor(options.codexHome);
+  if (existsSync(p.profileBak)) {
+    // Профиль существовал до установки: возвращаем его содержимое, а не удаляем.
+    await copyFile(p.profileBak, p.profile);
+    await rm(p.profileBak, { force: true });
+    console.log(`restored ${p.profile} from ${p.profileBak}`);
+  } else {
+    await rm(p.profile, { force: true });
+    console.log(`removed ${p.profile}`);
+  }
+  await rm(p.tokenplanDir, { recursive: true, force: true });
+  console.log(`removed ${p.tokenplanDir}`);
+  if (process.env.TOKENPLAN_API_KEY) {
+    console.log("note: TOKENPLAN_API_KEY is still set in your environment; the env fallback key was not removed.");
+  }
+}
+
+async function usage(options: Options, config: GatewayConfig): Promise<void> {
+  const p = pathsFor(options.codexHome);
+  const credential = await readCredential(p.credential);
+  if (!credential) throw new Error(`no stored credential at ${p.credential}; ${INSTALL_HINT}`);
+  const result = await fetchUsage(effectiveApiBase(credential, config.apiBase), credential.api_key);
+  if (options.json) console.log(JSON.stringify(result.raw, null, 2));
+  else console.log(formatUsage(result));
+}
+
+async function auth(options: Options): Promise<void> {
+  const p = pathsFor(options.codexHome);
+  const credential = await readCredential(p.credential);
+  if (!credential) throw new Error(`no stored credential at ${p.credential}; ${INSTALL_HINT}`);
+  process.stdout.write(`${credential.api_key}\n`);
+}
+
+export async function main(argv: string[]): Promise<number> {
+  let parsed: { command: string | undefined; options: Options };
+  try {
+    parsed = parseArgs(argv);
+  } catch (error) {
+    console.error(`tokenplan-codex: ${(error as Error).message}\n\n${USAGE}`);
+    return 2;
+  }
+  const { command, options } = parsed;
+  const config = gatewayConfig(options.apiBase, options.gatewayBase);
+  try {
+    if (command === "install" || command === "setup") await install(options, config);
+    else if (command === "refresh") {
+      await refresh(options, config);
+      await maybeNotifyUpdate();
+    } else if (command === "uninstall") await uninstall(options);
+    else if (command === "usage") await usage(options, config);
+    else if (command === "doctor") {
+      const result = await runDoctor(options.codexHome, config);
+      for (const line of result.lines) console.log(line);
+      return result.ok ? 0 : 1;
+    } else if (command === "auth") await auth(options);
+    else if (command === "mcp") await runMcp({ codexHome: options.codexHome, config });
+    else {
+      (command === "help" ? console.log : console.error)(USAGE);
+      return command === "help" ? 0 : 2;
+    }
+    return 0;
+  } catch (error) {
+    // A failed refresh from the hook keeps the last catalog and must not disturb the session.
+    if (command === "refresh" && options.hook) return 0;
+    console.error(`tokenplan-codex: ${(error as Error).message}`);
+    return 1;
+  }
+}
+
+const isEntryPoint = (() => {
+  try {
+    return Boolean(process.argv[1]) && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]!);
+  } catch {
+    return false;
+  }
+})();
+
+if (isEntryPoint) {
+  process.exitCode = await main(process.argv.slice(2));
+}

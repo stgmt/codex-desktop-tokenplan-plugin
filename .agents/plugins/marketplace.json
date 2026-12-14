@@ -1,0 +1,20 @@
+{
+  "name": "tokenplan",
+  "interface": {
+    "displayName": "Tokenplan"
+  },
+  "plugins": [
+    {
+      "name": "codex-desktop-tokenplan",
+      "source": {
+        "source": "local",
+        "path": "./plugins/codex-desktop-tokenplan"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

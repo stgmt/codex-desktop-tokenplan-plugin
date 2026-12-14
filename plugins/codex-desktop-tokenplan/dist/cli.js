@@ -1,0 +1,2003 @@
+#!/usr/bin/env node
+
+// src/cli.ts
+import { existsSync, realpathSync } from "node:fs";
+import { copyFile, mkdir as mkdir2, readFile as readFile3, rename as rename2, rm, writeFile as writeFile2 } from "node:fs/promises";
+import { dirname as dirname2, join as join2, resolve } from "node:path";
+import { createInterface as createInterface2 } from "node:readline";
+import { fileURLToPath } from "node:url";
+
+// src/credential.ts
+import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+function codexHomeOf(override) {
+  return override ?? process.env.CODEX_HOME ?? join(homedir(), ".codex");
+}
+function pathsFor(codexHome) {
+  const tokenplanDir = join(codexHome, "tokenplan");
+  return {
+    codexHome,
+    tokenplanDir,
+    credential: join(tokenplanDir, "credential.json"),
+    catalog: join(tokenplanDir, "models.json"),
+    profile: join(codexHome, "tokenplan.config.toml"),
+    profileBak: join(codexHome, "tokenplan.config.toml.bak")
+  };
+}
+async function readCredential(path) {
+  try {
+    const parsed = JSON.parse(await readFile(path, "utf8"));
+    if (!parsed || typeof parsed.api_key !== "string" || parsed.api_key === "") return null;
+    return {
+      version: 1,
+      api_key: parsed.api_key,
+      token_id: normalizeTokenId(parsed.token_id),
+      device_label: typeof parsed.device_label === "string" ? parsed.device_label : null,
+      gateway_base: typeof parsed.gateway_base === "string" ? parsed.gateway_base : ""
+    };
+  } catch {
+    return null;
+  }
+}
+function normalizeTokenId(value) {
+  if (typeof value === "string" && value !== "") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return null;
+}
+function effectiveGatewayBase(credential, configured) {
+  return credential?.gateway_base ? credential.gateway_base : configured;
+}
+function effectiveApiBase(credential, configured) {
+  const stored = credential?.gateway_base ?? "";
+  if (!stored) return configured;
+  return stored.endsWith("/v1") ? stored.slice(0, -3) : stored;
+}
+async function writeCredential(path, credential) {
+  const dir = dirname(path);
+  await mkdir(dir, { recursive: true, mode: 448 });
+  await chmod(dir, 448).catch(() => void 0);
+  const tmp = `${path}.${process.pid}.tmp`;
+  await writeFile(tmp, `${JSON.stringify(credential, null, 2)}
+`, { mode: 384 });
+  await rename(tmp, path);
+  await chmod(path, 384).catch(() => void 0);
+}
+var INSTALL_HINT = "run install first: node dist/cli.js install";
+
+// src/doctor.ts
+import { readFile as readFile2 } from "node:fs/promises";
+
+// src/gateway.ts
+import { spawn } from "node:child_process";
+
+// src/table.ts
+var table = (value) => value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
+
+// src/models.ts
+var EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+var EFFORT_DESCRIPTIONS = {
+  none: "No reasoning",
+  minimal: "Fastest responses with the least reasoning",
+  low: "Fast responses with lighter reasoning",
+  medium: "Balances speed and reasoning depth for everyday tasks",
+  high: "Greater reasoning depth for complex problems",
+  xhigh: "Extra high reasoning depth for complex problems",
+  max: "Maximum reasoning depth for the hardest problems",
+  ultra: "Maximum reasoning with automatic task delegation"
+};
+var DEFAULT_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"];
+var FALLBACK_CONTEXT = 1048576;
+var FALLBACK_OUTPUT = 384e3;
+var BASE_INSTRUCTIONS = "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Be precise, safe, and helpful. Receive user prompts and context from the harness, communicate with the user by streaming thinking and responses, and emit function calls to run terminal commands and apply patches. Follow the repository instructions in AGENTS.md files where present, prefer reading code before changing it, and keep changes scoped to the task. Validate your work when the project provides tests or a build.";
+var asNumber = (value) => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : void 0;
+var asString = (value) => typeof value === "string" && value.trim() !== "" ? value.trim() : void 0;
+function modelLimits(raw) {
+  const limit = table(raw.limit);
+  const limits = table(raw.limits);
+  const context = asNumber(raw.context_window) ?? asNumber(raw.context_length) ?? asNumber(raw.max_context_length) ?? asNumber(raw.max_model_len) ?? asNumber(raw.contextWindow) ?? asNumber(raw.max_context_tokens) ?? asNumber(limit.context) ?? asNumber(limits.context) ?? FALLBACK_CONTEXT;
+  const output = asNumber(raw.max_output_tokens) ?? asNumber(raw.max_completion_tokens) ?? asNumber(raw.output_limit) ?? asNumber(raw.max_tokens) ?? asNumber(limit.output) ?? asNumber(limits.output) ?? FALLBACK_OUTPUT;
+  return { context, output };
+}
+function reasoningSupported(raw) {
+  const caps = table(raw.capabilities);
+  const capsReasoning = caps.reasoning;
+  if (capsReasoning === false) return false;
+  if (typeof capsReasoning === "object" && capsReasoning !== null) {
+    if (capsReasoning.supported === false) return false;
+    if (capsReasoning.supported === true) return true;
+  }
+  const reasoning = raw.reasoning;
+  if (reasoning === false) return false;
+  if (typeof reasoning === "object" && reasoning !== null && reasoning.supported === false) return false;
+  if (raw.supports_reasoning === false) return false;
+  if (raw.supports_reasoning === true) return true;
+  return true;
+}
+function effortList(value) {
+  if (!Array.isArray(value)) return [];
+  const found = /* @__PURE__ */ new Set();
+  for (const item of value) {
+    const name = typeof item === "string" ? item : asString(table(item).effort);
+    if (name) found.add(name.toLowerCase());
+  }
+  return EFFORTS.filter((effort) => found.has(effort));
+}
+function explicitEfforts(raw) {
+  const capsReasoning = table(table(raw.capabilities).reasoning);
+  const reasoning = table(raw.reasoning);
+  const effortObj = table(raw.effort);
+  const candidates = [
+    capsReasoning.efforts,
+    capsReasoning.effort,
+    capsReasoning.supported_efforts,
+    capsReasoning.supported_levels,
+    capsReasoning.levels,
+    reasoning.efforts,
+    reasoning.supported_efforts,
+    reasoning.supported_levels,
+    reasoning.levels,
+    effortObj.supported_levels,
+    effortObj.efforts,
+    raw.reasoning_effort,
+    raw.supported_reasoning_levels,
+    raw.efforts
+  ];
+  for (const candidate of candidates) {
+    const levels = effortList(candidate);
+    if (levels.length > 0) return levels;
+  }
+  return [];
+}
+function reasoningLevels(raw) {
+  if (!reasoningSupported(raw)) return [];
+  const efforts = explicitEfforts(raw);
+  const chosen = efforts.length > 0 ? efforts : DEFAULT_EFFORTS;
+  return chosen.map((effort) => ({ effort, description: EFFORT_DESCRIPTIONS[effort] }));
+}
+function defaultReasoningLevel(levels) {
+  const efforts = levels.map((level) => level.effort);
+  if (efforts.includes("medium")) return "medium";
+  return efforts.find((effort) => effort !== "none") ?? null;
+}
+function inputModalities(raw) {
+  const fromArray = (value) => {
+    if (!Array.isArray(value)) return [];
+    const out = [];
+    for (const item of value) {
+      const name = (typeof item === "string" ? item : asString(table(item).type))?.toLowerCase() ?? "";
+      if (name === "image" || name.startsWith("image/")) {
+        if (!out.includes("image")) out.push("image");
+      } else if (name === "text") {
+        if (!out.includes("text")) out.push("text");
+      }
+    }
+    return out;
+  };
+  const direct = fromArray(raw.input_modalities);
+  if (direct.length > 0) return direct;
+  const modalities = fromArray(table(raw.modalities).input);
+  if (modalities.length > 0) return modalities;
+  return ["text"];
+}
+function toCodexModel(raw, priority) {
+  const slug = asString(raw.id) ?? asString(raw.slug);
+  if (!slug) return null;
+  const displayName = asString(raw.display_name) ?? asString(raw.name) ?? slug;
+  const levels = reasoningLevels(raw);
+  return {
+    slug,
+    display_name: displayName,
+    description: asString(raw.description) ?? `${displayName} on Tokenplan`,
+    default_reasoning_level: defaultReasoningLevel(levels),
+    supported_reasoning_levels: levels,
+    shell_type: "unified_exec",
+    visibility: "list",
+    supported_in_api: true,
+    priority,
+    support_verbosity: false,
+    default_verbosity: null,
+    default_reasoning_summary: "none",
+    apply_patch_tool_type: "freeform",
+    web_search_tool_type: "text",
+    truncation_policy: { mode: "tokens", limit: 1e4 },
+    experimental_supported_tools: [],
+    context_window: modelLimits(raw).context,
+    input_modalities: inputModalities(raw),
+    base_instructions: BASE_INSTRUCTIONS
+  };
+}
+function modelList(payload) {
+  if (Array.isArray(payload)) return payload.map(table).filter((m) => Object.keys(m).length > 0);
+  const root = table(payload);
+  const list = Array.isArray(root.data) ? root.data : Array.isArray(root.models) ? root.models : [];
+  return list.map(table).filter((m) => Object.keys(m).length > 0);
+}
+function toCodexCatalog(payload) {
+  const models = [];
+  for (const raw of modelList(payload)) {
+    const model = toCodexModel(raw, models.length + 1);
+    if (model) models.push(model);
+  }
+  return { models };
+}
+
+// src/version.ts
+var VERSION = "1.0.0";
+
+// src/gateway.ts
+var DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
+var API_URL_ENV = "TOKENPLAN_API_URL";
+var BASE_URL_ENV = "TOKENPLAN_BASE_URL";
+var NO_BROWSER_ENV = "TOKENPLAN_NO_BROWSER";
+var USER_AGENT = `codex-desktop-tokenplan-plugin/${VERSION}`;
+function gatewayConfig(apiBaseOverride, gatewayBaseOverride) {
+  const apiBase = trimSlash(apiBaseOverride ?? process.env[API_URL_ENV] ?? DEFAULT_API_BASE);
+  const gatewayBase = trimSlash(gatewayBaseOverride ?? process.env[BASE_URL_ENV] ?? `${apiBase}/v1`);
+  return { apiBase, gatewayBase };
+}
+function trimSlash(url) {
+  return url.replace(/\/+$/, "");
+}
+var sleep = (ms) => new Promise((resolve2) => setTimeout(resolve2, ms));
+function errorMessage(status, bodyText) {
+  try {
+    const parsed = JSON.parse(bodyText);
+    if (parsed && typeof parsed.error === "string") return parsed.error;
+  } catch {
+  }
+  return `HTTP ${status}`;
+}
+async function fetchWithTimeout(url, init, timeoutMs) {
+  return fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+}
+async function deviceStart(apiBase) {
+  const res = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/device/start`, {
+    method: "POST",
+    headers: { "user-agent": USER_AGENT, accept: "application/json" }
+  }, 15e3);
+  const text = await res.text();
+  if (!res.ok) throw new Error(`device start failed: ${errorMessage(res.status, text)} (${res.status})`);
+  const body = JSON.parse(text);
+  const deviceCode = String(body.device_code ?? "");
+  const verificationUrl = String(body.verification_url ?? "");
+  if (!deviceCode || !verificationUrl) throw new Error("device start failed: response is missing device_code/verification_url");
+  return {
+    deviceCode,
+    userCode: String(body.user_code ?? ""),
+    verificationUrl,
+    expiresIn: typeof body.expires_in === "number" && body.expires_in > 0 ? body.expires_in : 600,
+    interval: typeof body.interval === "number" && body.interval > 0 ? body.interval : 5
+  };
+}
+function openBrowser(url) {
+  if (process.env[NO_BROWSER_ENV] === "1") return;
+  const [command, args] = process.platform === "win32" ? ["rundll32", ["url.dll,FileProtocolHandler", url]] : process.platform === "darwin" ? ["open", [url]] : ["xdg-open", [url]];
+  try {
+    const child = spawn(command, args, { detached: true, stdio: "ignore" });
+    child.on("error", () => void 0);
+    child.unref();
+  } catch {
+  }
+}
+function retryAfterMs(res, fallbackMs) {
+  const header = res.headers.get("retry-after");
+  if (!header) return fallbackMs;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1e3;
+  const at = Date.parse(header);
+  if (!Number.isNaN(at)) return Math.max(0, at - Date.now());
+  return fallbackMs;
+}
+var HUMAN_ERRORS = {
+  expired_token: "the device code expired before it was approved; run install again",
+  access_denied: "the device login was denied in the browser; run install again to retry",
+  device_limit: "device limit reached: revoke another device in your Tokenplan account, then run install again",
+  server_error: "the gateway reported a server error; try install again in a moment"
+};
+async function pollDeviceToken(apiBase, start) {
+  const intervalMs = Math.max(1, start.interval || 5) * 1e3;
+  const deadline = Date.now() + start.expiresIn * 1e3;
+  for (; ; ) {
+    if (Date.now() >= deadline) {
+      throw new Error("timed out waiting for browser approval (device code expired); run install again");
+    }
+    let res;
+    try {
+      res = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/device/token`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json", "user-agent": USER_AGENT },
+        body: JSON.stringify({ device_code: start.deviceCode })
+      }, 15e3);
+    } catch (error) {
+      if (Date.now() >= deadline) throw error;
+      await sleep(Math.min(intervalMs, deadline - Date.now()));
+      continue;
+    }
+    if (res.status === 429) {
+      const bodyText = await res.text().catch(() => "");
+      let code2 = "";
+      try {
+        const parsed = JSON.parse(bodyText);
+        if (parsed && typeof parsed.error === "string") code2 = parsed.error;
+      } catch {
+      }
+      if (code2) {
+        const human2 = HUMAN_ERRORS[code2];
+        throw new Error(human2 ?? `device login failed: ${code2} (429)`);
+      }
+      const wait = retryAfterMs(res, intervalMs);
+      if (Date.now() + wait > deadline) break;
+      await sleep(wait);
+      continue;
+    }
+    const text = await res.text();
+    if (res.ok) {
+      const body = JSON.parse(text);
+      const apiKey = String(body.api_key ?? "");
+      if (!apiKey) throw new Error("device token response is missing api_key");
+      return {
+        apiKey,
+        tokenId: normalizeTokenId(body.token_id),
+        deviceLabel: typeof body.device_label === "string" ? body.device_label : null
+      };
+    }
+    let code = "";
+    try {
+      const parsed = JSON.parse(text);
+      if (typeof parsed.error === "string") code = parsed.error;
+    } catch {
+    }
+    if (code === "authorization_pending") {
+      await sleep(intervalMs);
+      continue;
+    }
+    const human = code ? HUMAN_ERRORS[code] : void 0;
+    if (human) throw new Error(human);
+    throw new Error(`device login failed: ${code || errorMessage(res.status, text)} (${res.status})`);
+  }
+  throw new Error("timed out waiting for browser approval (device code expired); run install again");
+}
+async function fetchModels(gatewayBase, apiKey, timeoutMs = 15e3) {
+  const res = await fetchWithTimeout(`${trimSlash(gatewayBase)}/models`, {
+    headers: { authorization: `Bearer ${apiKey}`, accept: "application/json", "user-agent": USER_AGENT }
+  }, timeoutMs);
+  const text = await res.text();
+  if (res.status === 401 || res.status === 403) {
+    throw new Error(`key validation failed: the gateway rejected the key (HTTP ${res.status})`);
+  }
+  if (!res.ok) throw new Error(`GET /models failed: ${errorMessage(res.status, text)} (${res.status})`);
+  const payload = JSON.parse(text);
+  const catalog = toCodexCatalog(payload);
+  if (catalog.models.length === 0) throw new Error("the gateway returned an empty model catalog");
+  return { catalog, payload };
+}
+async function revokeDevice(apiBase, apiKey, tokenId) {
+  const res = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/devices/${encodeURIComponent(tokenId)}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${apiKey}`, "user-agent": USER_AGENT }
+  }, 15e3);
+  await res.text().catch(() => "");
+  if (!res.ok) throw new Error(`revoke failed (HTTP ${res.status})`);
+}
+function windowOf(value) {
+  const w = value !== null && typeof value === "object" ? value : {};
+  return {
+    ...typeof w.used_percent === "number" ? { usedPercent: w.used_percent } : {},
+    ...typeof w.limit_percent === "number" ? { limitPercent: w.limit_percent } : {},
+    ...typeof w.resets_at === "string" ? { resetsAt: w.resets_at } : {}
+  };
+}
+async function fetchUsage(apiBase, apiKey) {
+  const res = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/usage`, {
+    headers: { authorization: `Bearer ${apiKey}`, accept: "application/json", "user-agent": USER_AGENT }
+  }, 15e3);
+  const text = await res.text();
+  if (!res.ok) throw new Error(`GET /api/client/usage failed: ${errorMessage(res.status, text)} (${res.status})`);
+  const raw = JSON.parse(text);
+  const account = raw.account !== null && typeof raw.account === "object" ? raw.account : {};
+  return {
+    ...typeof account.plan === "string" ? { plan: account.plan } : {},
+    ...typeof account.period_end === "string" ? { periodEnd: account.period_end } : {},
+    weekly: windowOf(raw.weekly),
+    monthly: windowOf(raw.monthly),
+    raw
+  };
+}
+function formatPercent(value) {
+  if (value === void 0) return "?";
+  return Number.isInteger(value) ? String(value) : String(Math.round(value * 10) / 10);
+}
+function formatUsage(usage2) {
+  const lines = [];
+  const planParts = ["\u041F\u043B\u0430\u043D: " + (usage2.plan ?? "?")];
+  if (usage2.periodEnd) planParts.push(`(\u0434\u043E ${usage2.periodEnd})`);
+  lines.push(planParts.join(" "));
+  const windowLine = (label, w) => {
+    const cap = w.limitPercent !== void 0 ? `, \u043F\u043E\u0442\u043E\u043B\u043E\u043A ${formatPercent(w.limitPercent)}%` : "";
+    const reset = w.resetsAt ? ` \u0441\u0431\u0440\u043E\u0441 ${w.resetsAt}` : "";
+    return `${label}: ${formatPercent(w.usedPercent)}% (\u043C\u0435\u0441\u044F\u0447\u043D\u043E\u0433\u043E \u043B\u0438\u043C\u0438\u0442\u0430${cap})${reset}`;
+  };
+  lines.push(windowLine("\u041D\u0435\u0434\u0435\u043B\u044F", usage2.weekly));
+  lines.push(windowLine("\u041C\u0435\u0441\u044F\u0446", usage2.monthly));
+  return lines.join("\n");
+}
+async function newerTagNotice(currentVersion) {
+  if (process.env.TOKENPLAN_NO_UPDATE_CHECK === "1") return null;
+  try {
+    const res = await fetchWithTimeout(
+      "https://api.github.com/repos/stgmt/codex-desktop-tokenplan-plugin/tags?per_page=1",
+      { headers: { accept: "application/vnd.github+json", "user-agent": USER_AGENT } },
+      5e3
+    );
+    if (!res.ok) return null;
+    const body = await res.json();
+    if (!Array.isArray(body) || body.length === 0) return null;
+    const name = body[0]?.name;
+    if (typeof name !== "string") return null;
+    const tag = name.replace(/^v/, "");
+    const parse2 = (v) => v.split(".").map((part) => Number.parseInt(part, 10) || 0);
+    const a = parse2(tag);
+    const b = parse2(currentVersion);
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      const av = a[i] ?? 0;
+      const bv = b[i] ?? 0;
+      if (av > bv) return `update available: ${name} (you have v${currentVersion}) \u2014 update via marketplace upgrade and plugin add`;
+      if (av < bv) return null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// node_modules/smol-toml/dist/error.js
+function getLineColFromPtr(string, ptr) {
+  let lines = string.slice(0, ptr).split(/\r?\n/);
+  return [lines.length, lines.pop().length + 1];
+}
+function makeCodeBlock(string, line, column) {
+  let lines = string.split(/\r?\n/);
+  let codeblock = "";
+  let numberLen = (Math.log10(line + 1) | 0) + 1;
+  for (let i = line - 1; i <= line + 1; i++) {
+    let l = lines[i - 1];
+    if (!l)
+      continue;
+    codeblock += i.toString().padEnd(numberLen, " ");
+    codeblock += ":  ";
+    codeblock += l;
+    codeblock += "\n";
+    if (i === line) {
+      codeblock += " ".repeat(numberLen + column + 2);
+      codeblock += "^\n";
+    }
+  }
+  return codeblock;
+}
+var TomlError = class _TomlError extends Error {
+  line;
+  column;
+  codeblock;
+  constructor(message, options) {
+    const [line, column] = getLineColFromPtr(options.toml, options.ptr);
+    const codeblock = makeCodeBlock(options.toml, line, column);
+    super(`Invalid TOML document: ${message}
+
+${codeblock}`, options);
+    this.line = line;
+    this.column = column;
+    this.codeblock = codeblock;
+  }
+  /** @internal */
+  static x(message, ctx, ptr) {
+    throw new _TomlError(message, { toml: ctx.s, ptr: ptr ?? ctx.p });
+  }
+};
+
+// node_modules/smol-toml/dist/primitive.js
+function parseString(ctx) {
+  let startPtr = ctx.p;
+  let c = ctx.s.charCodeAt(ctx.p++);
+  let first = c;
+  let isLiteral = c === 39;
+  let isMultiline = c === ctx.s.charCodeAt(ctx.p) && c === ctx.s.charCodeAt(ctx.p + 1);
+  if (isMultiline) {
+    if ((c = ctx.s.charCodeAt(ctx.p += 2)) === 10)
+      ctx.p++;
+    else if (c === 13 && ctx.s.charCodeAt(ctx.p + 1) === 10)
+      ctx.p += 2;
+  }
+  let parsed = "";
+  let sliceStart = ctx.p;
+  let state = 0;
+  for (; ctx.p < ctx.s.length; ctx.p++) {
+    c = ctx.s.charCodeAt(ctx.p);
+    if (isMultiline && (c === 10 || c === 13 && ctx.s.charCodeAt(ctx.p + 1) === 10)) {
+      state = state && 3;
+    } else if (c < 32 && c !== 9 || c === 127) {
+      TomlError.x("control characters are not allowed in strings", ctx);
+    } else if ((!state || state === 3) && c === first && (!isMultiline || ctx.s.charCodeAt(ctx.p + 1) === first && ctx.s.charCodeAt(ctx.p + 2) === first)) {
+      if (isMultiline) {
+        if (ctx.s.charCodeAt(ctx.p + 3) === first)
+          ctx.p++;
+        if (ctx.s.charCodeAt(ctx.p + 3) === first)
+          ctx.p++;
+      }
+      if (!state) {
+        let s = ctx.s.slice(sliceStart, ctx.p);
+        parsed = parsed ? parsed + s : s;
+      }
+      ctx.p += isMultiline ? 3 : 1;
+      return parsed;
+    } else if (!state) {
+      if (!isLiteral && c === 92) {
+        parsed += ctx.s.slice(sliceStart, sliceStart = ctx.p);
+        state = 1;
+      }
+    } else if (state === 1) {
+      if (c === 120 || c === 117 || c === 85) {
+        let errPtr = ctx.p++ - 1;
+        let value = 0;
+        let len = c === 120 ? 2 : c === 117 ? 4 : 8;
+        for (let j = 0; j < len; j++, ctx.p++) {
+          let hex = ctx.s.charCodeAt(ctx.p);
+          let digit = (
+            /* 0-9 */
+            hex >= 48 && hex <= 57 ? hex - 48 : (
+              /* A-F */
+              hex >= 65 && hex <= 70 ? hex - 65 + 10 : (
+                /* a-f */
+                hex >= 97 && hex <= 102 ? hex - 97 + 10 : -1
+              )
+            )
+          );
+          if (digit < 0)
+            TomlError.x("invalid non-hex character in unicode escape", ctx);
+          value = value << 4 | digit;
+        }
+        if (value < 0 || value > 1114111 || value >= 55296 && value <= 57343) {
+          TomlError.x("invalid unicode escape", ctx, errPtr);
+        }
+        parsed += String.fromCodePoint(value);
+        sliceStart = ctx.p--;
+        state = 0;
+      } else if (isMultiline && (c === 32 || c === 9)) {
+        state = 2;
+      } else {
+        if (c === 98)
+          parsed += "\b";
+        else if (c === 116)
+          parsed += "	";
+        else if (c === 110)
+          parsed += "\n";
+        else if (c === 102)
+          parsed += "\f";
+        else if (c === 114)
+          parsed += "\r";
+        else if (c === 101)
+          parsed += "\x1B";
+        else if (c === 34)
+          parsed += '"';
+        else if (c === 92)
+          parsed += "\\";
+        else
+          TomlError.x("unrecognised escape sequence", ctx);
+        sliceStart = ctx.p + 1;
+        state = 0;
+      }
+    } else if (c !== 32 && c !== 9) {
+      if (state === 2)
+        TomlError.x("invalid escape: only line-ending whitespace may be escaped", ctx, sliceStart);
+      state = !isLiteral && c === 92 ? 1 : 0;
+      sliceStart = ctx.p;
+    }
+  }
+  TomlError.x("unfinished string", ctx, startPtr);
+}
+
+// node_modules/smol-toml/dist/date.js
+var DATE_TIME_RE = /^(\d{4}-\d{2}-\d{2})?[Tt ]?(?:(\d{2}):\d{2}(?::\d{2}(?:\.\d+)?)?)?(Z|z|[-+]\d{2}:\d{2})?$/i;
+var TomlDate = class _TomlDate extends Date {
+  #hasDate = false;
+  #hasTime = false;
+  #offset = null;
+  constructor(date, fasttype, unsafeDelim) {
+    let hasDate = true;
+    let hasTime = true;
+    let offset = "Z";
+    let c;
+    if (typeof date === "string") {
+      if (fasttype)
+        prep: {
+          if (fasttype < 3) {
+            if (+date.slice(11, 13) > 23) {
+              date = "";
+              break prep;
+            }
+            if (fasttype === 2) {
+              offset = null;
+              date += "Z";
+            } else if ((c = date.charCodeAt(date.length - 1)) !== 90 && c !== 122) {
+              offset = date.slice(date.length - 6);
+            }
+            if (unsafeDelim)
+              date = date.slice(0, 10) + "T" + date.slice(11);
+          } else if (fasttype === 4) {
+            date = +date.slice(0, 2) > 23 ? "" : `0000-01-01T${date}Z`;
+          }
+          hasDate = fasttype !== 4;
+          hasTime = fasttype !== 3;
+        }
+      else {
+        let match = date.match(DATE_TIME_RE);
+        if (match) {
+          if (!match[1]) {
+            hasDate = false;
+            date = `0000-01-01T${date}`;
+          }
+          hasTime = !!match[2];
+          hasTime && date[10] === " " && (date = date.replace(" ", "T"));
+          if (match[2] && +match[2] > 23) {
+            date = "";
+          } else {
+            offset = match[3] || null;
+            if (!offset && hasTime)
+              date += "Z";
+          }
+        } else {
+          date = "";
+        }
+      }
+    }
+    super(date);
+    if (!isNaN(this.getTime())) {
+      this.#hasDate = hasDate;
+      this.#hasTime = hasTime;
+      this.#offset = offset;
+    }
+  }
+  isDateTime() {
+    return this.#hasDate && this.#hasTime;
+  }
+  isLocal() {
+    return !this.#hasDate || !this.#hasTime || !this.#offset;
+  }
+  isDate() {
+    return this.#hasDate && !this.#hasTime;
+  }
+  isTime() {
+    return this.#hasTime && !this.#hasDate;
+  }
+  isValid() {
+    return this.#hasDate || this.#hasTime;
+  }
+  toISOString() {
+    let iso = super.toISOString();
+    if (this.isDate())
+      return iso.slice(0, 10);
+    if (this.isTime())
+      return iso.slice(11, 23);
+    if (this.#offset === null)
+      return iso.slice(0, -1);
+    if (this.#offset === "Z" || this.#offset === "z")
+      return iso;
+    let offset = +this.#offset.slice(1, 3) * 60 + +this.#offset.slice(4, 6);
+    offset = this.#offset[0] === "-" ? offset : -offset;
+    let offsetDate = new Date(this.getTime() - offset * 6e4);
+    return offsetDate.toISOString().slice(0, -1) + this.#offset;
+  }
+  static wrapAsOffsetDateTime(jsDate, offset = "Z") {
+    let date = new _TomlDate(jsDate);
+    date.#offset = offset;
+    return date;
+  }
+  static wrapAsLocalDateTime(jsDate) {
+    let date = new _TomlDate(jsDate);
+    date.#offset = null;
+    return date;
+  }
+  static wrapAsLocalDate(jsDate) {
+    let date = new _TomlDate(jsDate);
+    date.#hasTime = false;
+    date.#offset = null;
+    return date;
+  }
+  static wrapAsLocalTime(jsDate) {
+    let date = new _TomlDate(jsDate);
+    date.#hasDate = false;
+    date.#offset = null;
+    return date;
+  }
+};
+
+// node_modules/smol-toml/dist/extract.js
+function isDigit(char, base = 10) {
+  return base === 16 ? char > 47 && char < 58 || char > 64 && char < 71 || char > 96 && char < 103 : char > 47 && char < 48 + base;
+}
+function isEndOfValue(char, delim) {
+  return char === 32 || char === 9 || char === 10 || char === 13 || // Structure end or next value delimiter
+  delim && (char === delim || char === 44) || // Comment
+  char === 35;
+}
+function extractValue(ctx, end) {
+  let errPtr = ctx.p;
+  let c = ctx.s.charCodeAt(ctx.p);
+  if (c === 91 || c === 123) {
+    ctx.d-- || TomlError.x("document contains excessively nested structures. aborting.", ctx);
+    let value = c === 91 ? parseArray(ctx) : parseInlineTable(ctx);
+    ctx.d++;
+    return value;
+  }
+  if (c === 34 || c === 39) {
+    return parseString(ctx);
+  }
+  if (c === 116) {
+    if (ctx.s.charCodeAt(++ctx.p) !== 114 || ctx.s.charCodeAt(++ctx.p) !== 117 || ctx.s.charCodeAt(++ctx.p) !== 101)
+      TomlError.x("invalid value", ctx, errPtr);
+    return ctx.p++, true;
+  }
+  if (c === 102) {
+    if (ctx.s.charCodeAt(++ctx.p) !== 97 || ctx.s.charCodeAt(++ctx.p) !== 108 || ctx.s.charCodeAt(++ctx.p) !== 115 || ctx.s.charCodeAt(++ctx.p) !== 101)
+      TomlError.x("invalid value", ctx, errPtr);
+    return ctx.p++, false;
+  }
+  if (c === 43 || c === 45) {
+    return parseNumber(ctx, ctx.p, ctx.s.charCodeAt(++ctx.p), 44 - c, end);
+  }
+  if (ctx.s.charCodeAt(ctx.p + 4) === 45 && ctx.s.charCodeAt(ctx.p + 7) === 45) {
+    return parseDate(ctx, c, end);
+  }
+  if (ctx.s.charCodeAt(ctx.p + 2) === 58) {
+    return parseTime(ctx, c, end);
+  }
+  return parseNumber(ctx, ctx.p, c, 0, end);
+}
+function parseNumber(ctx, startPtr, startChr, sign, endChr) {
+  let c = startChr;
+  let state = 0;
+  let hasUnderscores = false;
+  if (c === 105) {
+    if (ctx.s.charCodeAt(++ctx.p) !== 110 || ctx.s.charCodeAt(++ctx.p) !== 102)
+      TomlError.x("invalid value", ctx, startPtr);
+    return ctx.p++, (sign || 1) / 0;
+  }
+  if (c === 110) {
+    if (ctx.s.charCodeAt(++ctx.p) !== 97 || ctx.s.charCodeAt(++ctx.p) !== 110)
+      TomlError.x("invalid value", ctx, startPtr);
+    return ctx.p++, NaN;
+  }
+  if (c === 48) {
+    if (++ctx.p >= ctx.s.length || isEndOfValue(c = ctx.s.charCodeAt(ctx.p), endChr))
+      return ctx.bi === true ? 0n : 0;
+    if (!sign) {
+      if (c === 120)
+        return parseIntegerBaseN(ctx, startPtr, 16, endChr);
+      else if (c === 98)
+        return parseIntegerBaseN(ctx, startPtr, 2, endChr);
+      else if (c === 111)
+        return parseIntegerBaseN(ctx, startPtr, 8, endChr);
+    }
+    if (c === 46)
+      state = 2;
+    else if (c === 101 || c === 69)
+      state = 4;
+    else
+      TomlError.x("illegal leading zero", ctx, startPtr);
+  } else if (!isDigit(c))
+    TomlError.x("invalid value", ctx, startPtr);
+  while (++ctx.p < ctx.s.length && (c = ctx.s.charCodeAt(ctx.p), !isEndOfValue(c, endChr))) {
+    if (!state)
+      state = 1;
+    if (c === 95) {
+      if (!(state & 1))
+        TomlError.x("illegal underscore", ctx);
+      state += 11;
+      hasUnderscores = true;
+    } else if (state === 1 && c === 46)
+      state = 2;
+    else if ((state === 1 || state === 3) && (c === 101 || c === 69))
+      state = 4;
+    else if (state === 4 && (c === 43 || c === 45)) {
+      state = 6;
+    } else if (!isDigit(c))
+      TomlError.x(`illegal character in numeric literal`, ctx);
+    else if (state > 9)
+      state -= 11;
+    else if (!(state & 1))
+      state++;
+  }
+  if (!state) {
+    let val = (startChr - 48) * (sign || 1);
+    return ctx.bi === true ? BigInt(val) : val;
+  }
+  if (!(state & 1))
+    TomlError.x("unfinished numeric value", ctx, startPtr);
+  let str = ctx.s.slice(startPtr, ctx.p);
+  if (hasUnderscores)
+    str = str.replaceAll("_", "");
+  return state > 1 ? parseFloat(str) : parseInteger(ctx, str, 10, startPtr);
+}
+function parseIntegerBaseN(ctx, startPtr, base, endChr) {
+  let c, underscore = 1;
+  while (++ctx.p < ctx.s.length && (c = ctx.s.charCodeAt(ctx.p), !isEndOfValue(c, endChr))) {
+    if (c === 95) {
+      if (underscore & 1)
+        TomlError.x("illegal underscore", ctx);
+      underscore = 3;
+    } else if (!isDigit(c, base))
+      TomlError.x(`illegal character in numeric literal`, ctx);
+    else if (underscore & 1)
+      underscore--;
+  }
+  if (underscore & 1)
+    TomlError.x("unfinished numeric value", ctx);
+  let str = ctx.s.slice(startPtr + 2, ctx.p);
+  if (underscore)
+    str = str.replaceAll("_", "");
+  return parseInteger(ctx, str, base, startPtr);
+}
+function parseInteger(ctx, str, base, startPtr) {
+  if (ctx.bi !== true)
+    int: {
+      let val = parseInt(str, base);
+      if (!Number.isSafeInteger(val)) {
+        if (ctx.bi)
+          break int;
+        TomlError.x("integer value cannot be represented losslessly", ctx, startPtr);
+      }
+      return val;
+    }
+  return base === 10 ? BigInt(str) : BigInt((base === 2 ? "0b" : base === 8 ? "0o" : "0x") + str);
+}
+function parseDate(ctx, c, endChr) {
+  let startPtr = ctx.p++, unsafeSeparator;
+  if (!isDigit(c) || !isDigit(ctx.s.charCodeAt(ctx.p++)) || !isDigit(ctx.s.charCodeAt(ctx.p++)) || !isDigit(ctx.s.charCodeAt(ctx.p++))) {
+    return parseNumber(ctx, ctx.p = startPtr, c, 0, endChr);
+  }
+  ctx.p += 5;
+  if (!isDigit(ctx.s.charCodeAt(ctx.p++)))
+    TomlError.x("invalid date-time: date part is malformed", ctx, startPtr);
+  if (ctx.p >= ctx.s.length || ((c = ctx.s.charCodeAt(ctx.p)) !== 32 || (unsafeSeparator = true, !isDigit(ctx.s.charCodeAt(ctx.p + 1)))) && c !== 84 && c !== 116) {
+    let t2 = ctx.s.slice(startPtr, ctx.p);
+    return readDate(ctx, t2, 3, false, startPtr);
+  }
+  if (ctx.s.charCodeAt(ctx.p += 3) !== 58)
+    TomlError.x("invalid date-time: time part is malformed", ctx, startPtr);
+  if (ctx.s.charCodeAt(ctx.p += 3) === 58)
+    ctx.p += 3;
+  if (ctx.s.charCodeAt(ctx.p) === 46)
+    while (isDigit(ctx.s.charCodeAt(++ctx.p)))
+      ;
+  if (c = ctx.s.charCodeAt(ctx.p)) {
+    if (c === 90 || c === 122) {
+      let t2 = ctx.s.slice(startPtr, ++ctx.p);
+      return readDate(ctx, t2, 1, unsafeSeparator, startPtr, "[+00:00]");
+    }
+    if (c === 43 || c === 45) {
+      let t2 = ctx.s.slice(startPtr, ctx.p += 6);
+      return readDate(ctx, t2, 1, unsafeSeparator, startPtr, !ctx.ld && "[" + ctx.s.slice(ctx.p - 6, ctx.p) + "]");
+    }
+  }
+  let t = ctx.s.slice(startPtr, ctx.p);
+  return readDate(ctx, t, 2, unsafeSeparator, startPtr);
+}
+function parseTime(ctx, c, endChr) {
+  let start = ctx.p;
+  if (!isDigit(c) || !isDigit(ctx.s.charCodeAt(++ctx.p))) {
+    return parseNumber(ctx, --ctx.p, c, 0, endChr);
+  }
+  if (ctx.s.charCodeAt(ctx.p += 4) === 58)
+    ctx.p += 3;
+  if (ctx.s.charCodeAt(ctx.p) === 46)
+    while (isDigit(ctx.s.charCodeAt(++ctx.p)))
+      ;
+  let t = ctx.s.slice(start, ctx.p);
+  return readDate(ctx, t, 4, false, start);
+}
+function readDate(ctx, str, type, unsafeDelim, errPtr, temporalSuffix) {
+  if (ctx.ld) {
+    let date = new TomlDate(str, type, unsafeDelim);
+    if (!date.isValid())
+      TomlError.x("invalid date", ctx, errPtr);
+    return date;
+  }
+  try {
+    if (temporalSuffix)
+      str += temporalSuffix;
+    switch (type) {
+      case 1:
+        return Temporal.ZonedDateTime.from(str);
+      case 2:
+        return Temporal.PlainDateTime.from(str);
+      case 3:
+        return Temporal.PlainDate.from(str);
+      case 4:
+        return Temporal.PlainTime.from(str);
+    }
+  } catch (e) {
+    TomlError.x(e instanceof Error ? e.message : "" + e, ctx, errPtr);
+  }
+}
+
+// node_modules/smol-toml/dist/util.js
+function skipComment(ctx) {
+  for (; ctx.p < ctx.s.length; ctx.p++) {
+    let c = ctx.s.charCodeAt(ctx.p);
+    if (c === 10)
+      break;
+    if (c === 13 && ctx.s.charCodeAt(ctx.p + 1) === 10) {
+      ctx.p++;
+      break;
+    }
+    if (c < 32 && c !== 9 || c === 127) {
+      TomlError.x("control characters are not allowed in comments", ctx);
+    }
+  }
+}
+function skipVoid(ctx, banNewLines, banComments) {
+  let c;
+  while (ctx.p < ctx.s.length) {
+    while (ctx.p < ctx.s.length && ((c = ctx.s.charCodeAt(ctx.p)) === 32 || c === 9 || !banNewLines && (c === 10 || c === 13 && ctx.s.charCodeAt(ctx.p + 1) === 10)))
+      ctx.p++;
+    if (banComments || c !== 35)
+      break;
+    skipComment(ctx);
+  }
+}
+
+// node_modules/smol-toml/dist/struct.js
+function parseKey(ctx, end = 61) {
+  let startPtr;
+  let state = 0;
+  let parsed = [];
+  let sliceStart;
+  let c = ctx.s.charCodeAt(startPtr = ctx.p);
+  do {
+    if (c === end) {
+      if (!state)
+        TomlError.x("unexpected end of key", ctx);
+      if (state === 1)
+        parsed.push(ctx.s.slice(sliceStart, ctx.p));
+      return ctx.p++, parsed;
+    } else if (c === 46) {
+      if (!state)
+        TomlError.x("illegal empty bare key", ctx);
+      if (state === 1)
+        parsed.push(ctx.s.slice(sliceStart, ctx.p));
+      state = 0;
+    } else if (!state && (c === 34 || c === 39)) {
+      if (c === ctx.s.charCodeAt(ctx.p + 1) && c === ctx.s.charCodeAt(ctx.p + 2))
+        TomlError.x("illegal quoted key: multiline strings are not allowed", ctx);
+      parsed.push(parseString(ctx));
+      state = 2;
+      ctx.p--;
+    } else if (c === 32 || c === 9) {
+      if (state === 1) {
+        parsed.push(ctx.s.slice(sliceStart, ctx.p));
+        state = 2;
+      }
+    } else if (state === 2 || c < 48 && c !== 45 || c > 57 && c < 65 || c > 90 && c < 97 && c !== 95 || c > 122) {
+      TomlError.x("illegal character in key", ctx);
+    } else if (!state) {
+      state = 1;
+      sliceStart = ctx.p;
+    }
+  } while (c = ctx.s.charCodeAt(++ctx.p));
+  TomlError.x("incomplete key-value: cannot find end of key", ctx, startPtr);
+}
+function parseInlineTable(ctx) {
+  let startPtr = ctx.p++;
+  let res = /* @__PURE__ */ Object.create(null);
+  let seen = /* @__PURE__ */ new Set();
+  let c;
+  while (ctx.p < ctx.s.length) {
+    skipVoid(ctx);
+    if ((c = ctx.s.charCodeAt(ctx.p)) === 125) {
+      ctx.p++;
+      return res;
+    }
+    let k;
+    let t = res;
+    let hasOwn = false;
+    let errPtr = ctx.p;
+    let key = parseKey(ctx);
+    for (let i = 0; i < key.length; i++) {
+      if (i)
+        t = hasOwn ? t[k] : t[k] = /* @__PURE__ */ Object.create(null);
+      k = key[i];
+      if ((hasOwn = Object.hasOwn(t, k)) && (typeof t[k] !== "object" || seen.has(t[k]))) {
+        TomlError.x("trying to redefine an already defined value", ctx, errPtr);
+      }
+      let unsafe = k === "__proto__";
+      if (ctx.uk && (unsafe || k === "constructor")) {
+        t = ctx.uk !== 1 && TomlError.x("document contains an unsafe property", ctx, errPtr);
+        break;
+      }
+      if (!hasOwn && unsafe) {
+        Object.defineProperty(t, k, { enumerable: true, configurable: true, writable: true });
+      }
+    }
+    if (hasOwn) {
+      TomlError.x("trying to redefine an already defined value", ctx, errPtr);
+    }
+    skipVoid(ctx, true, true);
+    let value = extractValue(
+      ctx,
+      125
+      /* } */
+    );
+    if (t && typeof (t[k] = value) === "object")
+      seen.add(value);
+    skipVoid(ctx);
+    if ((c = ctx.s.charCodeAt(ctx.p++)) === 125) {
+      return res;
+    }
+    if (c !== 44)
+      TomlError.x("expected comma or end of structure", ctx, ctx.p - 1);
+  }
+  TomlError.x("unfinished table", ctx, startPtr);
+}
+function parseArray(ctx) {
+  let startPtr = ctx.p++;
+  let res = [];
+  let c;
+  while (ctx.p < ctx.s.length) {
+    skipVoid(ctx);
+    if ((c = ctx.s.charCodeAt(ctx.p)) === 93) {
+      ctx.p++;
+      return res;
+    }
+    res.push(extractValue(
+      ctx,
+      93
+      /* ] */
+    ));
+    skipVoid(ctx);
+    if ((c = ctx.s.charCodeAt(ctx.p++)) === 93) {
+      return res;
+    }
+    if (c !== 44)
+      TomlError.x("expected comma or end of structure", ctx, ctx.p - 1);
+  }
+  TomlError.x("unfinished array", ctx, startPtr);
+}
+
+// node_modules/smol-toml/dist/parse.js
+function peekTable(ctx, key, table2, meta, type) {
+  let t = table2;
+  let m = meta;
+  let k;
+  let hasOwn = false;
+  let state;
+  for (let i = 0; i < key.length; i++) {
+    if (i) {
+      t = hasOwn ? t[k] : t[k] = /* @__PURE__ */ Object.create(null);
+      m = (state = m[k]).c;
+      if (type === 0 && (state.t === 1 || state.t === 2)) {
+        return null;
+      }
+      if (state.t === 2) {
+        let l = t.length - 1;
+        t = t[l];
+        m = m[l].c;
+      }
+    }
+    k = key[i];
+    if ((hasOwn = Object.hasOwn(t, k)) && m[k]?.t === 0 && m[k]?.d) {
+      return null;
+    }
+    if (!hasOwn) {
+      let unsafe = k === "__proto__";
+      if (ctx.uk && (unsafe || k === "constructor"))
+        return false;
+      if (unsafe) {
+        Object.defineProperty(t, k, { enumerable: true, configurable: true, writable: true });
+        Object.defineProperty(m, k, { enumerable: true, configurable: true, writable: true });
+      }
+      m[k] = {
+        t: i < key.length - 1 && type === 2 ? 3 : type,
+        d: false,
+        i: 0,
+        c: /* @__PURE__ */ Object.create(null)
+      };
+    }
+  }
+  state = m[k];
+  if (state.t !== type && !(type === 1 && state.t === 3)) {
+    return null;
+  }
+  if (type === 2) {
+    if (!state.d) {
+      state.d = true;
+      t[k] = [];
+    }
+    t[k].push(t = /* @__PURE__ */ Object.create(null));
+    state.c[state.i++] = state = { t: 1, d: false, i: 0, c: /* @__PURE__ */ Object.create(null) };
+  }
+  if (state.d) {
+    return null;
+  }
+  state.d = true;
+  if (type === 1) {
+    t = hasOwn ? t[k] : t[k] = /* @__PURE__ */ Object.create(null);
+  } else if (type === 0 && hasOwn) {
+    return null;
+  }
+  return [k, t, state.c];
+}
+function validateTablePeek(ctx, peek, ptr) {
+  if (peek === null || ctx.uk === 2)
+    TomlError.x(peek === null ? "trying to redefine an already defined table or value" : "document contains an unsafe property", ctx, ptr);
+}
+function parse(toml, options = {}) {
+  let ctx = {
+    s: toml,
+    p: 0,
+    d: options.maxDepth ?? 1e3,
+    bi: options.integersAsBigInt ?? false,
+    ld: options.useLegacyDate ?? true,
+    uk: options.unsafeKeyBehaviour === "throw" ? 2 : options.unsafeKeyBehaviour === "drop" ? 1 : 0
+  };
+  let res = /* @__PURE__ */ Object.create(null);
+  let meta = /* @__PURE__ */ Object.create(null);
+  let tmp;
+  let skipping = false;
+  let tbl = res;
+  let m = meta;
+  if (toml.charCodeAt(0) === 65279)
+    ctx.p++;
+  skipVoid(ctx);
+  while (ctx.p < toml.length) {
+    if (toml.charCodeAt(ctx.p) === 91) {
+      let isTableArray = toml.charCodeAt(++ctx.p) === 91;
+      tmp = ctx.p += +isTableArray;
+      skipping = false;
+      let k = parseKey(
+        ctx,
+        93
+        /* ] */
+      );
+      if (isTableArray) {
+        if (toml.charCodeAt(ctx.p) !== 93) {
+          TomlError.x("expected end of table array declaration", ctx);
+        }
+        ctx.p++;
+      }
+      let p = peekTable(
+        ctx,
+        k,
+        res,
+        meta,
+        isTableArray ? 2 : 1
+        /* Type.EXPLICIT */
+      );
+      if (!p) {
+        validateTablePeek(ctx, p, tmp);
+        skipping = true;
+      } else {
+        m = p[2];
+        tbl = p[1];
+      }
+    } else {
+      tmp = ctx.p;
+      let k = parseKey(ctx);
+      let p = peekTable(
+        ctx,
+        k,
+        tbl,
+        m,
+        0
+        /* Type.DOTTED */
+      );
+      if (!p && !skipping)
+        validateTablePeek(ctx, p, tmp);
+      skipVoid(ctx, true, true);
+      let v = extractValue(ctx, void 0);
+      if (p && !skipping)
+        p[1][p[0]] = v;
+    }
+    skipVoid(ctx, true);
+    if (ctx.p < toml.length && (tmp = toml.charCodeAt(ctx.p)) !== 10 && (tmp !== 13 || toml.charCodeAt(ctx.p + 1) !== 10)) {
+      TomlError.x("each key-value declaration must be followed by an end-of-line", ctx);
+    }
+    skipVoid(ctx);
+  }
+  return res;
+}
+
+// node_modules/smol-toml/dist/stringify.js
+var BARE_KEY = /^[a-z0-9-_]+$/i;
+var HAS_WELLFORMED = !!"".isWellFormed;
+function extendedTypeOf(obj) {
+  let type = typeof obj;
+  if (type === "object") {
+    if (Array.isArray(obj))
+      return "array";
+    if (typeof obj.getUTCDate === "function" && obj instanceof Date)
+      return "date";
+    if (globalThis.Temporal) {
+      if (obj.until) {
+        if (obj instanceof Temporal.ZonedDateTime)
+          return "temporal/tz+uc";
+        if (obj instanceof Temporal.PlainDateTime || obj instanceof Temporal.PlainDate)
+          return "temporal/uc";
+        if (obj instanceof Temporal.PlainTime || obj instanceof Temporal.Instant)
+          return "temporal";
+        if (obj instanceof Temporal.PlainYearMonth)
+          return "temporal/x";
+      } else if (obj.toPlainDate && obj instanceof Temporal.PlainMonthDay || obj.negated && obj instanceof Temporal.Duration) {
+        return "temporal/x";
+      }
+    }
+  }
+  return type;
+}
+function isArrayOfTables(obj) {
+  for (let i = 0; i < obj.length; i++) {
+    if (extendedTypeOf(obj[i]) !== "object")
+      return false;
+  }
+  return obj.length != 0;
+}
+function formatWellFormedStringUnchecked(s) {
+  return JSON.stringify(s).replaceAll("\x7F", "\\u007f");
+}
+function formatString(s) {
+  return formatWellFormedStringUnchecked(HAS_WELLFORMED ? s.toWellFormed() : s);
+}
+function formatKey(s) {
+  if (BARE_KEY.test(s))
+    return s;
+  if (HAS_WELLFORMED && !s.isWellFormed())
+    throw new RangeError("key contains illegal lone surrogates");
+  return formatWellFormedStringUnchecked(s);
+}
+function stringifyValue(val, type, depth, numberAsFloat, strictTemporal) {
+  if (depth === 0) {
+    throw new Error("Could not stringify the object: maximum object depth exceeded");
+  }
+  switch (type) {
+    // @ts-expect-error -- intentional fallthrough case
+    case "number":
+      if (isNaN(val))
+        return "nan";
+      if (val === Infinity)
+        return "inf";
+      if (val === -Infinity)
+        return "-inf";
+      if (Number.isInteger(val) && (numberAsFloat || !Number.isSafeInteger(val)))
+        return val.toFixed(1);
+    case "bigint":
+    case "boolean":
+    case "temporal":
+      return val.toString();
+    case "string":
+      return formatString(val);
+    case "date":
+      if (isNaN(val.getTime()))
+        throw new TypeError("cannot serialize invalid date");
+      return val.toISOString();
+    case "object":
+      return stringifyInlineTable(val, depth, numberAsFloat, strictTemporal);
+    case "array":
+      return stringifyArray(val, depth, numberAsFloat, strictTemporal);
+    // @ts-expect-error -- intentional fallthrough case
+    case "temporal/tz+uc":
+      if (strictTemporal) {
+        let tz = val.timeZoneId;
+        let tzc = tz.charCodeAt(0);
+        if (
+          // Classic offset
+          tzc !== 43 && tzc !== 45 && // Fast pre-check pass; see below for the actually accepted values
+          (tzc !== 85 && tzc !== 71 && tzc !== 90 && tzc !== 69 || // UTC and its aliases; Temporal implementations don't all canonicalise unfortunately
+          tz !== "UTC" && tz !== "UCT" && tz !== "Universal" && tz !== "Zulu" && // GMT is a TZ but it's for all intents and purposes equivalent to UTC. Safe to downgrade.
+          !tz.startsWith("GMT") && tz !== "Greenwich" && // Etc/* are all safe to downgrade to offset (either UTC, GMT, or offset)
+          !tz.startsWith("Etc/"))
+        ) {
+          throw new TypeError("Temporal objects with an IANA timezone are not allowed in Temporal strict mode");
+        }
+      }
+    case "temporal/uc":
+      if (strictTemporal && val.calendarId !== "iso8601")
+        throw new TypeError("Temporal objects with a non-default calendar are not allowed in Temporal strict mode");
+      return val.toString({
+        calendarName: "never",
+        timeZoneName: "never"
+      });
+    case "temporal/x":
+      throw new TypeError("Unsupported " + val[Symbol.toStringTag]);
+  }
+}
+function stringifyInlineTable(obj, depth, numberAsFloat, strictTemporal) {
+  let keys = Object.keys(obj);
+  if (keys.length === 0)
+    return "{}";
+  let res = "{ ";
+  for (let i = 0; i < keys.length; i++) {
+    let k = keys[i];
+    if (i)
+      res += ", ";
+    res += formatKey(k) + " = " + stringifyValue(obj[k], extendedTypeOf(obj[k]), depth - 1, numberAsFloat, strictTemporal);
+  }
+  return res + " }";
+}
+function stringifyArray(array, depth, numberAsFloat, strictTemporal) {
+  if (array.length === 0)
+    return "[]";
+  let res = "[ ";
+  for (let i = 0; i < array.length; i++) {
+    if (i)
+      res += ", ";
+    if (array[i] === null || array[i] === void 0) {
+      throw new TypeError("arrays cannot contain null or undefined values");
+    }
+    res += stringifyValue(array[i], extendedTypeOf(array[i]), depth - 1, numberAsFloat, strictTemporal);
+  }
+  return res + " ]";
+}
+function stringifyArrayTable(array, key, depth, numberAsFloat, strictTemporal) {
+  if (depth === 0) {
+    throw new Error("Could not stringify the object: maximum object depth exceeded");
+  }
+  let res = "";
+  for (let i = 0; i < array.length; i++) {
+    res += `${res && "\n"}[[${key}]]
+`;
+    res += stringifyTable(0, array[i], key, depth, numberAsFloat, strictTemporal);
+  }
+  return res;
+}
+function stringifyTable(tableKey, obj, prefix, depth, numberAsFloat, strictTemporal) {
+  if (depth === 0) {
+    throw new Error("Could not stringify the object: maximum object depth exceeded");
+  }
+  let preamble = "";
+  let tables = "";
+  let keys = Object.keys(obj);
+  for (let i = 0; i < keys.length; i++) {
+    let k = keys[i];
+    if (obj[k] !== null && obj[k] !== void 0) {
+      let type = extendedTypeOf(obj[k]);
+      if (type === "symbol" || type === "function") {
+        throw new TypeError(`cannot serialize values of type '${type}'`);
+      }
+      let key = formatKey(k);
+      if (type === "array" && isArrayOfTables(obj[k])) {
+        tables += (tables && "\n") + stringifyArrayTable(obj[k], prefix ? `${prefix}.${key}` : key, depth - 1, numberAsFloat, strictTemporal);
+      } else if (type === "object") {
+        let tblKey = prefix ? `${prefix}.${key}` : key;
+        tables += (tables && "\n") + stringifyTable(tblKey, obj[k], tblKey, depth - 1, numberAsFloat, strictTemporal);
+      } else {
+        preamble += key;
+        preamble += " = ";
+        preamble += stringifyValue(obj[k], type, depth, numberAsFloat, strictTemporal);
+        preamble += "\n";
+      }
+    }
+  }
+  if (tableKey && (preamble || !tables))
+    preamble = preamble ? `[${tableKey}]
+${preamble}` : `[${tableKey}]`;
+  return preamble && tables ? `${preamble}
+${tables}` : preamble || tables;
+}
+function stringify(obj, { maxDepth = 1e3, numbersAsFloat = false, strictTemporal = false } = {}) {
+  if (extendedTypeOf(obj) !== "object") {
+    throw new TypeError("stringify can only be called with an object");
+  }
+  let str = stringifyTable(0, obj, "", maxDepth, numbersAsFloat, strictTemporal);
+  if (str[str.length - 1] !== "\n")
+    return str + "\n";
+  return str;
+}
+
+// src/profile.ts
+var PROVIDER = "tokenplan";
+var MARKER = "# Managed by codex-desktop-tokenplan-plugin.";
+var HEADER = `${MARKER}
+# tokenplan-codex install sets the provider, catalog and refresh hook here and keeps everything else:
+# Codex writes the model you pick, hook trust and project trust into this file too.
+`;
+var isRefreshHook = (handler) => {
+  const command = String(table(handler).command ?? "");
+  return command.includes("cli.js") && /\brefresh\b/.test(command) && command.includes("--hook");
+};
+function withRefreshHook(groups, command) {
+  const list = (Array.isArray(groups) ? groups : []).map(table);
+  const ours = { type: "command", command, timeout: 15 };
+  let placed = false;
+  const kept = list.map((group) => {
+    const handlers = (Array.isArray(group.hooks) ? group.hooks : []).flatMap((handler) => {
+      if (!isRefreshHook(handler)) return [handler];
+      if (!command || placed) return [];
+      placed = true;
+      return [ours];
+    });
+    return { ...group, hooks: handlers };
+  }).filter((group) => group.hooks.length > 0);
+  if (command && !placed) kept.push({ hooks: [ours] });
+  return kept;
+}
+function applyProfile(existing, options) {
+  const profile = { ...existing };
+  profile.model_provider = PROVIDER;
+  profile.model_catalog_json = options.catalogPath;
+  profile.model_providers = {
+    ...table(profile.model_providers),
+    [PROVIDER]: {
+      name: "Tokenplan",
+      base_url: options.baseUrl,
+      wire_api: "responses",
+      requires_openai_auth: false,
+      auth: { command: "node", args: [options.cliPath, "auth"] }
+    }
+  };
+  const hooks = table(profile.hooks);
+  const sessionStart = withRefreshHook(hooks.SessionStart, options.refreshCommand);
+  const { SessionStart: _, ...otherHooks } = hooks;
+  profile.hooks = sessionStart.length > 0 ? { ...otherHooks, SessionStart: sessionStart } : otherHooks;
+  if (Object.keys(table(profile.hooks)).length === 0) delete profile.hooks;
+  if (options.refreshCommand) profile.features = { ...table(profile.features), hooks: true };
+  return profile;
+}
+function parseProfile(text) {
+  return parse(text);
+}
+function renderProfile(profile) {
+  return `${HEADER}
+${stringify(profile)}
+`;
+}
+function isManaged(text) {
+  return text.startsWith(MARKER);
+}
+
+// src/doctor.ts
+async function runDoctor(codexHome, config) {
+  const p = pathsFor(codexHome);
+  const lines = [];
+  let failed = false;
+  const credential = await readCredential(p.credential);
+  if (credential) {
+    lines.push(`PASS credential: ${p.credential}`);
+  } else {
+    lines.push(`FAIL credential: no stored credential at ${p.credential} \u2014 run install`);
+    failed = true;
+  }
+  if (credential) {
+    try {
+      const { catalog } = await fetchModels(effectiveGatewayBase(credential, config.gatewayBase), credential.api_key, 15e3);
+      lines.push(`PASS key-validates: GET /models returned ${catalog.models.length} models`);
+    } catch (error) {
+      const message = error.message;
+      if (/rejected the key|empty model catalog/.test(message)) {
+        lines.push(`FAIL key-validates: ${message}`);
+        failed = true;
+      } else {
+        lines.push(`WARN key-validates: could not check the key (${message})`);
+      }
+    }
+  } else {
+    lines.push("WARN key-validates: skipped, no credential");
+  }
+  let profileText = null;
+  try {
+    profileText = await readFile2(p.profile, "utf8");
+  } catch {
+    profileText = null;
+  }
+  if (profileText === null) {
+    lines.push(`FAIL profile: ${p.profile} is missing \u2014 run install`);
+    failed = true;
+  } else {
+    try {
+      const profile = parseProfile(profileText);
+      if (profile.model_provider === "tokenplan") {
+        lines.push(`PASS profile: ${p.profile} selects provider tokenplan`);
+      } else {
+        lines.push(`FAIL profile: ${p.profile} does not select provider tokenplan \u2014 run install`);
+        failed = true;
+      }
+      const hooks = profile.hooks !== null && typeof profile.hooks === "object" ? profile.hooks : {};
+      const state = hooks.state !== null && typeof hooks.state === "object" ? hooks.state : null;
+      if (state && Object.keys(state).length > 0) {
+        lines.push("PASS hook-trust: hook trust state is present in the profile");
+      } else if (hooks.SessionStart) {
+        lines.push("WARN hook-trust: SessionStart hook is configured but not trusted yet \u2014 run `codex -p tokenplan` once and approve it");
+      } else {
+        lines.push("WARN hook-trust: no SessionStart hook or trust state in the profile");
+      }
+    } catch (error) {
+      lines.push(`FAIL profile: ${p.profile} is not valid TOML (${error.message})`);
+      failed = true;
+    }
+  }
+  return { lines, ok: !failed };
+}
+
+// src/mcp.ts
+import { createInterface } from "node:readline";
+var TOOLS = [
+  {
+    name: "tokenplan_usage",
+    description: "Show Tokenplan subscription usage: plan, period end, weekly usage as a percent of the monthly limit (weekly cap), and monthly usage with reset dates.",
+    inputSchema: { type: "object", properties: {} }
+  },
+  {
+    name: "tokenplan_doctor",
+    description: "Check the Tokenplan Codex plugin setup: stored credential, key validation against GET /models, the tokenplan profile, and SessionStart hook trust state.",
+    inputSchema: { type: "object", properties: {} }
+  }
+];
+async function callTool(name, options) {
+  const p = pathsFor(options.codexHome);
+  if (name === "tokenplan_usage") {
+    const credential = await readCredential(p.credential);
+    if (!credential) return { text: `No stored Tokenplan credential; ${INSTALL_HINT}.`, isError: true };
+    try {
+      const usage2 = await fetchUsage(effectiveApiBase(credential, options.config.apiBase), credential.api_key);
+      return { text: formatUsage(usage2), isError: false };
+    } catch (error) {
+      return { text: error.message, isError: true };
+    }
+  }
+  if (name === "tokenplan_doctor") {
+    const result = await runDoctor(options.codexHome, options.config);
+    return { text: result.lines.join("\n"), isError: !result.ok };
+  }
+  return { text: `unknown tool: ${name}`, isError: true };
+}
+async function runMcp(options) {
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const send = (message) => process.stdout.write(`${JSON.stringify(message)}
+`);
+  for await (const line of rl) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    const method = typeof msg.method === "string" ? msg.method : "";
+    const id = msg.id;
+    const params = msg.params !== null && typeof msg.params === "object" ? msg.params : {};
+    if (method.startsWith("notifications/")) continue;
+    const reply = (result) => send({ jsonrpc: "2.0", id, result });
+    const replyError = (code, message) => send({ jsonrpc: "2.0", id, error: { code, message } });
+    try {
+      if (method === "initialize") {
+        reply({
+          protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2025-06-18",
+          capabilities: { tools: {} },
+          serverInfo: { name: "tokenplan", version: VERSION }
+        });
+      } else if (method === "ping") {
+        reply({});
+      } else if (method === "tools/list") {
+        reply({ tools: TOOLS });
+      } else if (method === "tools/call") {
+        const name = typeof params.name === "string" ? params.name : "";
+        const { text, isError } = await callTool(name, options);
+        reply({ content: [{ type: "text", text }], ...isError ? { isError: true } : {} });
+      } else if (id !== void 0) {
+        replyError(-32601, `method not found: ${method}`);
+      }
+    } catch (error) {
+      if (id !== void 0) replyError(-32603, error.message);
+    }
+  }
+}
+
+// src/trust.ts
+import { spawn as spawn2 } from "node:child_process";
+function findOurHook(value) {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findOurHook(item);
+      if (found) return found;
+    }
+    return null;
+  }
+  const obj = table(value);
+  const command = String(obj.command ?? obj.preview ?? "");
+  const key = String(obj.key ?? obj.hookKey ?? obj.stateKey ?? obj.id ?? "");
+  if (command.includes("tokenplan") && command.includes("refresh")) return obj;
+  if (key.includes("tokenplan.config.toml")) return obj;
+  for (const nested of Object.values(obj)) {
+    const found = findOurHook(nested);
+    if (found) return found;
+  }
+  return null;
+}
+function hookKeyAndHash(hook) {
+  const key = hook.key ?? hook.hookKey ?? hook.stateKey ?? hook.id ?? hook.identity;
+  const hash = hook.trustedHash ?? hook.hash ?? hook.currentHash ?? hook.computedHash ?? hook.trusted_hash;
+  if (typeof key === "string" && key !== "" && typeof hash === "string" && hash !== "") {
+    return { key, hash };
+  }
+  return null;
+}
+function tryTrustHook(cwd, timeoutMs = 1e4) {
+  return new Promise((resolve2) => {
+    let settled = false;
+    let child;
+    try {
+      const command = process.env.TOKENPLAN_CODEX_COMMAND || "codex";
+      let args = ["app-server"];
+      try {
+        const parsed = JSON.parse(process.env.TOKENPLAN_CODEX_ARGS ?? "");
+        if (Array.isArray(parsed) && parsed.every((a) => typeof a === "string")) args = parsed;
+      } catch {
+      }
+      child = spawn2(command, args, { stdio: ["pipe", "pipe", "pipe"] });
+    } catch (error) {
+      resolve2({ trusted: false, reason: error.message });
+      return;
+    }
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.kill();
+      } catch {
+      }
+      resolve2(result);
+    };
+    const timer = setTimeout(() => finish({ trusted: false, reason: "timed out after 10s" }), timeoutMs);
+    timer.unref?.();
+    let buffer = "";
+    const send = (message) => child.stdin?.write(`${JSON.stringify(message)}
+`);
+    child.on("error", (error) => finish({ trusted: false, reason: error.message }));
+    child.on("exit", () => finish({ trusted: false, reason: "codex app-server exited early" }));
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk) => {
+      buffer += chunk;
+      let newline = buffer.indexOf("\n");
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        newline = buffer.indexOf("\n");
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        handle(msg).catch((error) => finish({ trusted: false, reason: error.message }));
+      }
+    });
+    let stage = 0;
+    async function handle(msg) {
+      if (msg.error) throw new Error(typeof msg.error === "object" ? JSON.stringify(msg.error) : String(msg.error));
+      if (stage === 0 && msg.id === 1) {
+        stage = 1;
+        send({ jsonrpc: "2.0", method: "notifications/initialized", params: {} });
+        send({ jsonrpc: "2.0", id: 2, method: "hooks/list", params: { cwd } });
+        return;
+      }
+      if (stage === 1 && msg.id === 2) {
+        stage = 2;
+        const hook = findOurHook(msg.result);
+        if (!hook) throw new Error("our SessionStart hook was not returned by hooks/list");
+        const found = hookKeyAndHash(hook);
+        if (!found) throw new Error("hooks/list returned no trust key/hash for our hook");
+        send({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "config/value/write",
+          params: { keyPath: `hooks.state.${found.key}`, value: { trusted_hash: found.hash } }
+        });
+        return;
+      }
+      if (stage === 2 && msg.id === 3) {
+        finish({ trusted: true });
+      }
+    }
+    send({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { clientInfo: { name: "tokenplan-codex", version: "1.0.0" }, capabilities: {} }
+    });
+  });
+}
+
+// src/cli.ts
+var HOOK_TIMEOUT_MS = 5e3;
+var FETCH_TIMEOUT_MS = 15e3;
+var SELF_CLI = (() => {
+  const self = fileURLToPath(import.meta.url);
+  return self.endsWith("cli.js") ? self : resolve(join2(dirname2(self), "..", "dist", "cli.js"));
+})();
+var USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|auth|mcp> [options]
+
+  install (setup)  device login (or --paste), validate the key, write the credential,
+                   the model catalog and the "tokenplan" Codex profile
+  refresh          rewrite the catalog from GET /v1/models and check for a newer release
+  uninstall        remove the profile, its backup, the credential and the catalog
+  usage            print Tokenplan subscription usage (--json for the raw payload)
+  doctor           check credential, key, profile and hook trust
+  auth             print the stored api_key to stdout (the Codex provider auth command)
+  mcp              run the stdio MCP server (tokenplan_usage, tokenplan_doctor)
+
+options:
+  --paste            read the api key from stdin instead of the device flow (install)
+  --codex-home <dir> default: $CODEX_HOME or ~/.codex
+  --api-url <url>    default: $TOKENPLAN_API_URL or https://tokenplan.aipomogator.ru
+  --base-url <url>   default: $TOKENPLAN_BASE_URL or <apiBase>/v1
+`;
+var UsageError = class extends Error {
+};
+function parseArgs(argv) {
+  const options = {
+    codexHome: codexHomeOf(),
+    paste: false,
+    json: false,
+    hook: false,
+    noHook: false,
+    noTrust: false,
+    noBrowser: false
+  };
+  let command;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === void 0) continue;
+    const value = () => {
+      const next = argv[++i];
+      if (next === void 0) throw new UsageError(`${arg} needs a value`);
+      return next;
+    };
+    if (arg === "--paste") options.paste = true;
+    else if (arg === "--json") options.json = true;
+    else if (arg === "--hook") options.hook = true;
+    else if (arg === "--no-hook") options.noHook = true;
+    else if (arg === "--no-trust") options.noTrust = true;
+    else if (arg === "--no-browser") options.noBrowser = true;
+    else if (arg === "--api-url" || arg === "--api-base") options.apiBase = value();
+    else if (arg === "--base-url" || arg === "--gateway-base") options.gatewayBase = value();
+    else if (arg === "--codex-home") options.codexHome = resolve(value());
+    else if (arg === "-h" || arg === "--help") command = "help";
+    else if (!command && arg && !arg.startsWith("-")) command = arg;
+    else throw new UsageError(`unknown argument: ${arg}`);
+  }
+  return { command, options };
+}
+async function writeAtomic(path, text) {
+  await mkdir2(dirname2(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.tmp`;
+  await writeFile2(tmp, text);
+  await rename2(tmp, path);
+}
+var shellQuote = (value) => `'${value.replaceAll("'", `'\\''`)}'`;
+function refreshCommand(cliPath, codexHome) {
+  return ["node", shellQuote(cliPath), "refresh", "--hook", "--codex-home", shellQuote(codexHome)].join(" ");
+}
+async function readPastedKey() {
+  process.stderr.write("Paste your Tokenplan API key, then press Enter: ");
+  const rl = createInterface2({ input: process.stdin, output: process.stderr, terminal: false });
+  try {
+    for await (const line of rl) {
+      const key = line.trim();
+      if (key) return key;
+    }
+    throw new Error("no api key was provided on stdin");
+  } finally {
+    rl.close();
+  }
+}
+async function login(options, config) {
+  if (options.paste) {
+    const apiKey = await readPastedKey();
+    return { apiKey, tokenId: null, deviceLabel: "pasted key", justIssued: false };
+  }
+  const start = await deviceStart(config.apiBase);
+  console.log(`Open this URL in your browser and approve the device login (code ${start.userCode}):`);
+  console.log(start.verificationUrl);
+  if (!options.noBrowser && process.env.TOKENPLAN_NO_BROWSER !== "1") openBrowser(start.verificationUrl);
+  const token = await pollDeviceToken(config.apiBase, start);
+  return { apiKey: token.apiKey, tokenId: token.tokenId, deviceLabel: token.deviceLabel, justIssued: true };
+}
+async function install(options, config) {
+  const p = pathsFor(options.codexHome);
+  const loginResult = await login(options, config);
+  let models;
+  let hookCommand;
+  let credentialWritten = false;
+  const previousCredential = existsSync(p.credential) ? await readFile3(p.credential, "utf8").catch(() => null) : null;
+  try {
+    models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
+    await writeCredential(p.credential, {
+      version: 1,
+      api_key: loginResult.apiKey,
+      token_id: loginResult.tokenId,
+      device_label: loginResult.deviceLabel,
+      gateway_base: config.gatewayBase
+    });
+    credentialWritten = true;
+    if (models.catalog.models.length === 0) throw new Error("the gateway returned an empty model catalog");
+    await writeAtomic(p.catalog, `${JSON.stringify(models.catalog, null, 2)}
+`);
+    console.log(`${p.catalog}: ${models.catalog.models.length} models`);
+    const existingText = existsSync(p.profile) ? await readFile3(p.profile, "utf8") : null;
+    if (existingText !== null && !isManaged(existingText) && !existsSync(p.profileBak)) {
+      await copyFile(p.profile, p.profileBak);
+    }
+    const existing = existingText !== null && existingText.trim() !== "" ? parseProfile(existingText) : {};
+    hookCommand = options.noHook ? void 0 : refreshCommand(SELF_CLI, options.codexHome);
+    const profile = applyProfile(existing, {
+      baseUrl: config.gatewayBase,
+      catalogPath: p.catalog,
+      cliPath: SELF_CLI,
+      ...hookCommand ? { refreshCommand: hookCommand } : {}
+    });
+    await writeAtomic(p.profile, renderProfile(profile));
+  } catch (error) {
+    if (loginResult.justIssued && loginResult.tokenId) {
+      await revokeDevice(config.apiBase, loginResult.apiKey, loginResult.tokenId).catch(() => void 0);
+    }
+    if (previousCredential !== null) {
+      await writeAtomic(p.credential, previousCredential).catch(() => void 0);
+    } else if (credentialWritten) {
+      await rm(p.credential, { force: true }).catch(() => void 0);
+    }
+    throw error;
+  }
+  console.log(`${p.profile}: profile "tokenplan", provider tokenplan`);
+  let trusted = false;
+  if (hookCommand && !options.noTrust && process.env.TOKENPLAN_NO_HOOK_TRUST !== "1") {
+    const result = await tryTrustHook(process.cwd(), 1e4);
+    trusted = result.trusted;
+    if (!trusted) {
+      console.log(`hook trust could not be set automatically (${result.reason ?? "unknown"}).`);
+    }
+  }
+  if (!hookCommand) {
+    console.log("Hook trust: no SessionStart hook installed (--no-hook).");
+  } else if (trusted) {
+    console.log("Hook trust: trusted. The SessionStart hook will refresh the catalog automatically.");
+  } else {
+    console.log("Hook trust: needs manual approval. Run `codex -p tokenplan` once and approve the SessionStart hook.");
+  }
+  console.log("\nStart Codex with: codex -p tokenplan");
+}
+async function refresh(options, config) {
+  const p = pathsFor(options.codexHome);
+  const credential = await readCredential(p.credential);
+  if (!credential) throw new Error(`no stored credential at ${p.credential}; ${INSTALL_HINT}`);
+  const timeoutMs = options.hook ? HOOK_TIMEOUT_MS : FETCH_TIMEOUT_MS;
+  const { catalog } = await fetchModels(effectiveGatewayBase(credential, config.gatewayBase), credential.api_key, timeoutMs);
+  await writeAtomic(p.catalog, `${JSON.stringify(catalog, null, 2)}
+`);
+  if (!options.hook) console.log(`${p.catalog}: ${catalog.models.length} models`);
+}
+async function maybeNotifyUpdate() {
+  const notice = await newerTagNotice(VERSION).catch(() => null);
+  if (notice) process.stderr.write(`tokenplan-codex: ${notice}
+`);
+}
+async function uninstall(options) {
+  const p = pathsFor(options.codexHome);
+  if (existsSync(p.profileBak)) {
+    await copyFile(p.profileBak, p.profile);
+    await rm(p.profileBak, { force: true });
+    console.log(`restored ${p.profile} from ${p.profileBak}`);
+  } else {
+    await rm(p.profile, { force: true });
+    console.log(`removed ${p.profile}`);
+  }
+  await rm(p.tokenplanDir, { recursive: true, force: true });
+  console.log(`removed ${p.tokenplanDir}`);
+  if (process.env.TOKENPLAN_API_KEY) {
+    console.log("note: TOKENPLAN_API_KEY is still set in your environment; the env fallback key was not removed.");
+  }
+}
+async function usage(options, config) {
+  const p = pathsFor(options.codexHome);
+  const credential = await readCredential(p.credential);
+  if (!credential) throw new Error(`no stored credential at ${p.credential}; ${INSTALL_HINT}`);
+  const result = await fetchUsage(effectiveApiBase(credential, config.apiBase), credential.api_key);
+  if (options.json) console.log(JSON.stringify(result.raw, null, 2));
+  else console.log(formatUsage(result));
+}
+async function auth(options) {
+  const p = pathsFor(options.codexHome);
+  const credential = await readCredential(p.credential);
+  if (!credential) throw new Error(`no stored credential at ${p.credential}; ${INSTALL_HINT}`);
+  process.stdout.write(`${credential.api_key}
+`);
+}
+async function main(argv) {
+  let parsed;
+  try {
+    parsed = parseArgs(argv);
+  } catch (error) {
+    console.error(`tokenplan-codex: ${error.message}
+
+${USAGE}`);
+    return 2;
+  }
+  const { command, options } = parsed;
+  const config = gatewayConfig(options.apiBase, options.gatewayBase);
+  try {
+    if (command === "install" || command === "setup") await install(options, config);
+    else if (command === "refresh") {
+      await refresh(options, config);
+      await maybeNotifyUpdate();
+    } else if (command === "uninstall") await uninstall(options);
+    else if (command === "usage") await usage(options, config);
+    else if (command === "doctor") {
+      const result = await runDoctor(options.codexHome, config);
+      for (const line of result.lines) console.log(line);
+      return result.ok ? 0 : 1;
+    } else if (command === "auth") await auth(options);
+    else if (command === "mcp") await runMcp({ codexHome: options.codexHome, config });
+    else {
+      (command === "help" ? console.log : console.error)(USAGE);
+      return command === "help" ? 0 : 2;
+    }
+    return 0;
+  } catch (error) {
+    if (command === "refresh" && options.hook) return 0;
+    console.error(`tokenplan-codex: ${error.message}`);
+    return 1;
+  }
+}
+var isEntryPoint = (() => {
+  try {
+    return Boolean(process.argv[1]) && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+})();
+if (isEntryPoint) {
+  process.exitCode = await main(process.argv.slice(2));
+}
+export {
+  SELF_CLI,
+  main
+};
+/*! Bundled license information:
+
+smol-toml/dist/error.js:
+smol-toml/dist/primitive.js:
+smol-toml/dist/date.js:
+smol-toml/dist/extract.js:
+smol-toml/dist/util.js:
+smol-toml/dist/struct.js:
+smol-toml/dist/parse.js:
+smol-toml/dist/stringify.js:
+smol-toml/dist/index.js:
+  (*!
+   * Copyright (c) Squirrel Chat et al., All rights reserved.
+   * SPDX-License-Identifier: BSD-3-Clause
+   *
+   * Redistribution and use in source and binary forms, with or without
+   * modification, are permitted provided that the following conditions are met:
+   *
+   * 1. Redistributions of source code must retain the above copyright notice, this
+   *    list of conditions and the following disclaimer.
+   * 2. Redistributions in binary form must reproduce the above copyright notice,
+   *    this list of conditions and the following disclaimer in the
+   *    documentation and/or other materials provided with the distribution.
+   * 3. Neither the name of the copyright holder nor the names of its contributors
+   *    may be used to endorse or promote products derived from this software without
+   *    specific prior written permission.
+   *
+   * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+   * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+   * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+   * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+   * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+   * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+   * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+   * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+   * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+   * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+   *)
+*/

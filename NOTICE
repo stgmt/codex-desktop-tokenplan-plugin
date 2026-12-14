@@ -1,0 +1,11 @@
+codex-desktop-tokenplan-plugin
+
+This package is adapted from vultr/model-provider-codex at commit
+f7621823a4ecd72760e08b022a54384568b2d274 (https://github.com/vultr/model-provider-codex),
+used under the MIT License (see LICENSE). The profile-file writer, the
+idempotent install/refresh/uninstall shapes, the Codex catalog mapping and
+the committed-bundle test style follow that project; the Tokenplan gateway
+client, device login, credential store, usage/doctor surfaces and the
+marketplace plugin packaging are new work for Tokenplan.
+
+This project is not affiliated with or endorsed by Vultr.
