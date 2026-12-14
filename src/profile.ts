@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { parse, stringify } from "smol-toml";
 
 import { table, type Table } from "./table.ts";
@@ -86,18 +87,41 @@ function withProvider(target: Table, options: ProfileOptions): Table {
   return target;
 }
 
-// Uninstall for a config we did not back up: drop only our own keys.
-export function removeDesktopConfig(existing: Table): Table {
-  const config = { ...existing };
-  const providers = { ...table(config.model_providers) };
-  delete providers[PROVIDER];
-  if (Object.keys(providers).length > 0) config.model_providers = providers;
-  else delete config.model_providers;
-  if (config.model_provider === PROVIDER) delete config.model_provider;
-  if (typeof config.model_catalog_json === "string" && config.model_catalog_json.includes("tokenplan")) {
-    delete config.model_catalog_json;
+// Use the original only as a source of values we overwrote. Never replace
+// the current config with it: other settings may have changed since install.
+export function restoreDesktopConfig(current: Table, original: Table, installed: ProfileOptions): Table {
+  const config = { ...current };
+  const providers = table(current.model_providers);
+  const oldProviders = table(original.model_providers);
+  const provider = table(providers[PROVIDER]);
+  const expected = providerTable(installed);
+  const auth = { ...table(provider.auth) };
+  const ours = isDeepStrictEqual({ ...provider, auth }, expected);
+  if (!ours && isDeepStrictEqual(auth, expected.auth)) {
+    // Deleting the credential would break this edited provider. Stop before
+    // changing anything; the user can switch its auth or remove it explicitly.
+    throw new Error("Desktop Tokenplan provider was modified; remove or update its Tokenplan auth in config.toml before retrying uninstall");
+  }
+  const active = current.model_provider === PROVIDER;
+  if (ours) {
+    const restored = { ...providers };
+    if (Object.hasOwn(oldProviders, PROVIDER)) restored[PROVIDER] = oldProviders[PROVIDER];
+    else delete restored[PROVIDER];
+    if (Object.keys(restored).length > 0) config.model_providers = restored;
+    else delete config.model_providers;
+    if (active) restoreKey("model_provider");
+  }
+
+  if (current.model_catalog_json === installed.catalogPath) {
+    if (active && ours) restoreKey("model_catalog_json");
+    else delete config.model_catalog_json; // Do not attach the old catalog to a different provider.
   }
   return config;
+
+  function restoreKey(key: string) {
+    if (Object.hasOwn(original, key)) config[key] = original[key];
+    else delete config[key];
+  }
 }
 
 export function parseProfile(text: string): Table {

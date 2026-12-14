@@ -4,6 +4,7 @@ import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promis
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 import { codexHomeOf, effectiveApiBase, effectiveGatewayBase, pathsFor, readCredential, writeCredential, INSTALL_HINT } from "./credential.ts";
 import { runDoctor } from "./doctor.ts";
@@ -20,7 +21,8 @@ import {
   type GatewayConfig,
 } from "./gateway.ts";
 import { runMcp } from "./mcp.ts";
-import { applyDesktopConfig, applyProfile, isManaged, parseProfile, removeDesktopConfig, renderConfig, renderProfile } from "./profile.ts";
+import { applyDesktopConfig, applyProfile, isManaged, parseProfile, PROVIDER, renderConfig, renderProfile, restoreDesktopConfig } from "./profile.ts";
+import { table } from "./table.ts";
 import { tryTrustHook } from "./trust.ts";
 import { VERSION } from "./version.ts";
 
@@ -51,7 +53,7 @@ const USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|au
   install (setup)  device login (or --paste), validate the key, write the credential,
                    the model catalog and the "tokenplan" Codex profile
   refresh          rewrite the catalog from GET /v1/models and check for a newer release
-  uninstall        remove the profile, its backup, the credential and the catalog
+  uninstall        roll back Tokenplan settings and remove the credential and catalog
   usage            print Tokenplan subscription usage (--json for the raw payload)
   doctor           check credential, key, profile and hook trust
   auth             print the stored api_key to stdout (the Codex provider auth command)
@@ -254,6 +256,47 @@ async function maybeNotifyUpdate(): Promise<void> {
 
 async function uninstall(options: Options): Promise<void> {
   const p = pathsFor(options.codexHome);
+  const desktopPath = join(options.codexHome, "config.toml");
+  const desktopBak = join(options.codexHome, "config.toml.bak-tokenplan");
+  if (existsSync(desktopPath)) {
+    const text = await readFile(desktopPath, "utf8");
+    const backup = existsSync(desktopBak) ? await readFile(desktopBak, "utf8") : null;
+    // Parse before modifying any file. On invalid TOML, leave the config and
+    // recovery data intact so the user can correct the file and retry.
+    const current = text.trim() ? parseProfile(text) : {};
+    const original = backup?.trim() ? parseProfile(backup) : {};
+    const credential = await readCredential(p.credential);
+    // Codex can invoke uninstall from a different installed bundle than the
+    // one used during setup. Our marked profile records the original path.
+    let installedCli = SELF_CLI;
+    if (existsSync(p.profile)) {
+      const profile = await readFile(p.profile, "utf8");
+      if (isManaged(profile)) {
+        const parsed = parseProfile(profile);
+        const auth = table(table(table(parsed.model_providers)[PROVIDER]).auth);
+        if (auth.command === "node" && Array.isArray(auth.args) && auth.args.length === 2
+          && typeof auth.args[0] === "string" && auth.args[1] === "auth") {
+          installedCli = auth.args[0];
+        }
+      }
+    }
+    const restored = restoreDesktopConfig(current, original, {
+      baseUrl: credential?.gateway_base ?? "",
+      catalogPath: p.catalog,
+      cliPath: installedCli,
+    });
+    if (!isDeepStrictEqual(current, restored)) {
+      await writeAtomic(desktopPath, renderConfig(restored));
+      console.log(`removed Tokenplan settings from ${desktopPath}`);
+    }
+    // Keep the original snapshot for manual recovery if a managed provider
+    // was edited in place or could not be identified.
+    if (backup !== null && isDeepStrictEqual(
+      table(restored.model_providers)[PROVIDER], table(original.model_providers)[PROVIDER],
+    )) {
+      await rm(desktopBak, { force: true });
+    }
+  }
   if (existsSync(p.profileBak)) {
     // Профиль существовал до установки: возвращаем его содержимое, а не удаляем.
     await copyFile(p.profileBak, p.profile);
@@ -262,19 +305,6 @@ async function uninstall(options: Options): Promise<void> {
   } else {
     await rm(p.profile, { force: true });
     console.log(`removed ${p.profile}`);
-  }
-  const desktopPath = join(options.codexHome, "config.toml");
-  const desktopBak = join(options.codexHome, "config.toml.bak-tokenplan");
-  if (existsSync(desktopBak)) {
-    await copyFile(desktopBak, desktopPath);
-    await rm(desktopBak, { force: true });
-    console.log(`restored ${desktopPath} from ${desktopBak}`);
-  } else if (existsSync(desktopPath)) {
-    const current = await readFile(desktopPath, "utf8");
-    if (current.trim() !== "") {
-      await writeAtomic(desktopPath, renderConfig(removeDesktopConfig(parseProfile(current))));
-      console.log(`removed the tokenplan provider from ${desktopPath}`);
-    }
   }
   await rm(p.tokenplanDir, { recursive: true, force: true });
   console.log(`removed ${p.tokenplanDir}`);

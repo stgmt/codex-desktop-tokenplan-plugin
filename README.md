@@ -49,11 +49,16 @@ or the `tokenplan-codex` bin):
 | --- | --- |
 | `install` / `setup` | Device login (or `--paste`), validate key, store credential, write catalog + `tokenplan` profile, install hook |
 | `refresh` | Rewrite `~/.codex/tokenplan/models.json` from `GET /v1/models` (fail-closed: an empty/failed fetch never overwrites a good catalog) and check for a newer release tag (stderr notice only) |
-| `uninstall` | Restore the pre-install `tokenplan.config.toml` from `.bak` when one exists (otherwise remove the profile), and remove the credential file and catalog in `~/.codex/tokenplan/` |
+| `uninstall` | Restore the pre-install `tokenplan.config.toml` from `.bak` when one exists (otherwise remove the profile), roll back unchanged Tokenplan settings in Desktop's `config.toml` without restoring the whole file, and remove credentials and catalog |
 | `usage [--json]` | Print subscription usage. Weekly usage is shown honestly as a percent of the **monthly** limit with its weekly cap (50%) |
 | `doctor` | PASS/WARN/FAIL checks: credential file, key validation, profile, hook trust state |
 | `auth` | Print the stored api_key to stdout — this is the Codex provider auth command; the key is printed nowhere else |
 | `mcp` | Stdio MCP server with `tokenplan_usage` and `tokenplan_doctor` tools |
+
+Desktop uninstall preserves other TOML settings and any newer provider or
+catalog selection. TOML comments and formatting are not round-tripped when the
+file is rewritten. If an edited provider still depends on Tokenplan auth,
+uninstall stops without deleting the config, backup or credential.
 
 ## Configuration
 
