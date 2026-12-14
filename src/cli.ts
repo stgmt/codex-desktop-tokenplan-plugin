@@ -20,7 +20,7 @@ import {
   type GatewayConfig,
 } from "./gateway.ts";
 import { runMcp } from "./mcp.ts";
-import { applyProfile, isManaged, parseProfile, renderProfile } from "./profile.ts";
+import { applyDesktopConfig, applyProfile, isManaged, parseProfile, removeDesktopConfig, renderConfig, renderProfile } from "./profile.ts";
 import { tryTrustHook } from "./trust.ts";
 import { VERSION } from "./version.ts";
 
@@ -190,6 +190,19 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
       ...(hookCommand ? { refreshCommand: hookCommand } : {}),
     });
     await writeAtomic(p.profile, renderProfile(profile));
+
+    // Codex Desktop reads <CODEX_HOME>/config.toml, not the CLI profile: keep the
+    // provider there too, with a one-time backup of the owner's original file.
+    const desktopPath = join(options.codexHome, "config.toml");
+    const desktopBak = join(options.codexHome, "config.toml.bak-tokenplan");
+    const desktopText = existsSync(desktopPath) ? await readFile(desktopPath, "utf8") : null;
+    if (desktopText !== null && !existsSync(desktopBak)) await copyFile(desktopPath, desktopBak);
+    const desktopExisting = desktopText !== null && desktopText.trim() !== "" ? parseProfile(desktopText) : {};
+    await writeAtomic(desktopPath, renderConfig(applyDesktopConfig(desktopExisting, {
+      baseUrl: config.gatewayBase,
+      catalogPath: p.catalog,
+      cliPath: SELF_CLI,
+    })));
   } catch (error) {
     if (loginResult.justIssued && loginResult.tokenId) {
       await revokeDevice(config.apiBase, loginResult.apiKey, loginResult.tokenId).catch(() => undefined);
@@ -204,6 +217,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     throw error;
   }
   console.log(`${p.profile}: profile "tokenplan", provider tokenplan`);
+  console.log(`${join(options.codexHome, "config.toml")}: provider tokenplan at top level for Codex Desktop`);
 
   let trusted = false;
   if (hookCommand && !options.noTrust && process.env.TOKENPLAN_NO_HOOK_TRUST !== "1") {
@@ -248,6 +262,19 @@ async function uninstall(options: Options): Promise<void> {
   } else {
     await rm(p.profile, { force: true });
     console.log(`removed ${p.profile}`);
+  }
+  const desktopPath = join(options.codexHome, "config.toml");
+  const desktopBak = join(options.codexHome, "config.toml.bak-tokenplan");
+  if (existsSync(desktopBak)) {
+    await copyFile(desktopBak, desktopPath);
+    await rm(desktopBak, { force: true });
+    console.log(`restored ${desktopPath} from ${desktopBak}`);
+  } else if (existsSync(desktopPath)) {
+    const current = await readFile(desktopPath, "utf8");
+    if (current.trim() !== "") {
+      await writeAtomic(desktopPath, renderConfig(removeDesktopConfig(parseProfile(current))));
+      console.log(`removed the tokenplan provider from ${desktopPath}`);
+    }
   }
   await rm(p.tokenplanDir, { recursive: true, force: true });
   console.log(`removed ${p.tokenplanDir}`);

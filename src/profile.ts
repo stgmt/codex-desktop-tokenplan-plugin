@@ -50,18 +50,7 @@ function withRefreshHook(groups: unknown, command: string | undefined): Table[] 
 // Codex reads <CODEX_HOME>/<profile>.config.toml for `codex -p <profile>`.
 export function applyProfile(existing: Table, options: ProfileOptions): Table {
   const profile: Table = { ...existing };
-  profile.model_provider = PROVIDER;
-  profile.model_catalog_json = options.catalogPath;
-  profile.model_providers = {
-    ...table(profile.model_providers),
-    [PROVIDER]: {
-      name: "Tokenplan",
-      base_url: options.baseUrl,
-      wire_api: "responses",
-      requires_openai_auth: false,
-      auth: { command: "node", args: [options.cliPath, "auth"] },
-    },
-  };
+  withProvider(profile, options);
   const hooks = table(profile.hooks);
   const sessionStart = withRefreshHook(hooks.SessionStart, options.refreshCommand);
   const { SessionStart: _, ...otherHooks } = hooks;
@@ -71,12 +60,57 @@ export function applyProfile(existing: Table, options: ProfileOptions): Table {
   return profile;
 }
 
+// Codex Desktop reads <CODEX_HOME>/config.toml, not a CLI profile: the provider
+// must sit at the top level for the model picker to see the catalog.
+export function applyDesktopConfig(existing: Table, options: ProfileOptions): Table {
+  return withProvider({ ...existing }, options);
+}
+
+function providerTable(options: ProfileOptions): Table {
+  return {
+    name: "Tokenplan",
+    base_url: options.baseUrl,
+    wire_api: "responses",
+    requires_openai_auth: false,
+    auth: { command: "node", args: [options.cliPath, "auth"] },
+  };
+}
+
+function withProvider(target: Table, options: ProfileOptions): Table {
+  target.model_provider = PROVIDER;
+  target.model_catalog_json = options.catalogPath;
+  target.model_providers = {
+    ...table(target.model_providers),
+    [PROVIDER]: providerTable(options),
+  };
+  return target;
+}
+
+// Uninstall for a config we did not back up: drop only our own keys.
+export function removeDesktopConfig(existing: Table): Table {
+  const config = { ...existing };
+  const providers = { ...table(config.model_providers) };
+  delete providers[PROVIDER];
+  if (Object.keys(providers).length > 0) config.model_providers = providers;
+  else delete config.model_providers;
+  if (config.model_provider === PROVIDER) delete config.model_provider;
+  if (typeof config.model_catalog_json === "string" && config.model_catalog_json.includes("tokenplan")) {
+    delete config.model_catalog_json;
+  }
+  return config;
+}
+
 export function parseProfile(text: string): Table {
   return parse(text) as Table;
 }
 
 export function renderProfile(profile: Table): string {
   return `${HEADER}\n${stringify(profile)}\n`;
+}
+
+// The user's own config.toml keeps its own header: no plugin marker there.
+export function renderConfig(config: Table): string {
+  return `${stringify(config)}\n`;
 }
 
 export function isManaged(text: string): boolean {

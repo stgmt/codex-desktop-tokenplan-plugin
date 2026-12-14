@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { applyProfile, isManaged, parseProfile, renderProfile } from "../src/profile.ts";
+import {
+  applyDesktopConfig,
+  applyProfile,
+  isManaged,
+  parseProfile,
+  removeDesktopConfig,
+  renderProfile,
+} from "../src/profile.ts";
 
 const options = {
   baseUrl: "https://tokenplan.aipomogator.ru/v1",
@@ -102,4 +109,20 @@ test("a foreign hook whose command merely mentions refresh is preserved", () => 
 
 test("a file without the marker is not ours", () => {
   assert.equal(isManaged('model = "x"\n'), false);
+});
+
+
+test('desktop config gets the provider and loses only our keys on remove', () => {
+  const base = { model: 'gpt-x', model_provider: 'openai', model_providers: { openai: { name: 'OpenAI' } } };
+  const withTokenplan = applyDesktopConfig(base, options) as Record<string, any>;
+  assert.equal(withTokenplan.model_provider, 'tokenplan');
+  assert.equal(withTokenplan.model_catalog_json, options.catalogPath);
+  assert.deepEqual(withTokenplan.model_providers.openai, { name: 'OpenAI' });
+  assert.equal(withTokenplan.model_providers.tokenplan.wire_api, 'responses');
+
+  const cleaned = removeDesktopConfig(withTokenplan) as Record<string, any>;
+  assert.equal(cleaned.model_provider, undefined);
+  assert.equal(cleaned.model_catalog_json, undefined);
+  assert.deepEqual(cleaned.model_providers, { openai: { name: 'OpenAI' } });
+  assert.equal(cleaned.model, 'gpt-x');
 });

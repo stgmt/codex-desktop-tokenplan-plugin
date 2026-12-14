@@ -1421,18 +1421,7 @@ function withRefreshHook(groups, command) {
 }
 function applyProfile(existing, options) {
   const profile = { ...existing };
-  profile.model_provider = PROVIDER;
-  profile.model_catalog_json = options.catalogPath;
-  profile.model_providers = {
-    ...table(profile.model_providers),
-    [PROVIDER]: {
-      name: "Tokenplan",
-      base_url: options.baseUrl,
-      wire_api: "responses",
-      requires_openai_auth: false,
-      auth: { command: "node", args: [options.cliPath, "auth"] }
-    }
-  };
+  withProvider(profile, options);
   const hooks = table(profile.hooks);
   const sessionStart = withRefreshHook(hooks.SessionStart, options.refreshCommand);
   const { SessionStart: _, ...otherHooks } = hooks;
@@ -1441,12 +1430,49 @@ function applyProfile(existing, options) {
   if (options.refreshCommand) profile.features = { ...table(profile.features), hooks: true };
   return profile;
 }
+function applyDesktopConfig(existing, options) {
+  return withProvider({ ...existing }, options);
+}
+function providerTable(options) {
+  return {
+    name: "Tokenplan",
+    base_url: options.baseUrl,
+    wire_api: "responses",
+    requires_openai_auth: false,
+    auth: { command: "node", args: [options.cliPath, "auth"] }
+  };
+}
+function withProvider(target, options) {
+  target.model_provider = PROVIDER;
+  target.model_catalog_json = options.catalogPath;
+  target.model_providers = {
+    ...table(target.model_providers),
+    [PROVIDER]: providerTable(options)
+  };
+  return target;
+}
+function removeDesktopConfig(existing) {
+  const config = { ...existing };
+  const providers = { ...table(config.model_providers) };
+  delete providers[PROVIDER];
+  if (Object.keys(providers).length > 0) config.model_providers = providers;
+  else delete config.model_providers;
+  if (config.model_provider === PROVIDER) delete config.model_provider;
+  if (typeof config.model_catalog_json === "string" && config.model_catalog_json.includes("tokenplan")) {
+    delete config.model_catalog_json;
+  }
+  return config;
+}
 function parseProfile(text) {
   return parse(text);
 }
 function renderProfile(profile) {
   return `${HEADER}
 ${stringify(profile)}
+`;
+}
+function renderConfig(config) {
+  return `${stringify(config)}
 `;
 }
 function isManaged(text) {
@@ -1837,6 +1863,16 @@ async function install(options, config) {
       ...hookCommand ? { refreshCommand: hookCommand } : {}
     });
     await writeAtomic(p.profile, renderProfile(profile));
+    const desktopPath = join2(options.codexHome, "config.toml");
+    const desktopBak = join2(options.codexHome, "config.toml.bak-tokenplan");
+    const desktopText = existsSync(desktopPath) ? await readFile3(desktopPath, "utf8") : null;
+    if (desktopText !== null && !existsSync(desktopBak)) await copyFile(desktopPath, desktopBak);
+    const desktopExisting = desktopText !== null && desktopText.trim() !== "" ? parseProfile(desktopText) : {};
+    await writeAtomic(desktopPath, renderConfig(applyDesktopConfig(desktopExisting, {
+      baseUrl: config.gatewayBase,
+      catalogPath: p.catalog,
+      cliPath: SELF_CLI
+    })));
   } catch (error) {
     if (loginResult.justIssued && loginResult.tokenId) {
       await revokeDevice(config.apiBase, loginResult.apiKey, loginResult.tokenId).catch(() => void 0);
@@ -1849,6 +1885,7 @@ async function install(options, config) {
     throw error;
   }
   console.log(`${p.profile}: profile "tokenplan", provider tokenplan`);
+  console.log(`${join2(options.codexHome, "config.toml")}: provider tokenplan at top level for Codex Desktop`);
   let trusted = false;
   if (hookCommand && !options.noTrust && process.env.TOKENPLAN_NO_HOOK_TRUST !== "1") {
     const result = await tryTrustHook(process.cwd(), 1e4);
@@ -1890,6 +1927,19 @@ async function uninstall(options) {
   } else {
     await rm(p.profile, { force: true });
     console.log(`removed ${p.profile}`);
+  }
+  const desktopPath = join2(options.codexHome, "config.toml");
+  const desktopBak = join2(options.codexHome, "config.toml.bak-tokenplan");
+  if (existsSync(desktopBak)) {
+    await copyFile(desktopBak, desktopPath);
+    await rm(desktopBak, { force: true });
+    console.log(`restored ${desktopPath} from ${desktopBak}`);
+  } else if (existsSync(desktopPath)) {
+    const current = await readFile3(desktopPath, "utf8");
+    if (current.trim() !== "") {
+      await writeAtomic(desktopPath, renderConfig(removeDesktopConfig(parseProfile(current))));
+      console.log(`removed the tokenplan provider from ${desktopPath}`);
+    }
   }
   await rm(p.tokenplanDir, { recursive: true, force: true });
   console.log(`removed ${p.tokenplanDir}`);
