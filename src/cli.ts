@@ -204,6 +204,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
       baseUrl: config.gatewayBase,
       catalogPath: p.catalog,
       cliPath: SELF_CLI,
+      ...(hookCommand ? { refreshCommand: hookCommand } : {}),
     })));
   } catch (error) {
     if (loginResult.justIssued && loginResult.tokenId) {
@@ -223,7 +224,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
 
   let trusted = false;
   if (hookCommand && !options.noTrust && process.env.TOKENPLAN_NO_HOOK_TRUST !== "1") {
-    const result = await tryTrustHook(process.cwd(), 10_000);
+    const result = await tryTrustHook(process.cwd(), 10_000, options.codexHome);
     trusted = result.trusted;
     if (!trusted) {
       console.log(`hook trust could not be set automatically (${result.reason ?? "unknown"}).`);

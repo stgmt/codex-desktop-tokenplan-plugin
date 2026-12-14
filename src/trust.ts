@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 
+import { isRefreshHook } from "./profile.ts";
 import { table, type Table } from "./table.ts";
 
 export interface TrustResult {
@@ -18,7 +19,7 @@ function findOurHook(value: unknown): Table | null {
   const obj = table(value);
   const command = String(obj.command ?? obj.preview ?? "");
   const key = String(obj.key ?? obj.hookKey ?? obj.stateKey ?? obj.id ?? "");
-  if (command.includes("tokenplan") && command.includes("refresh")) return obj;
+  if (isRefreshHook(obj) || (command.includes("tokenplan") && command.includes("refresh"))) return obj;
   if (key.includes("tokenplan.config.toml")) return obj;
   for (const nested of Object.values(obj)) {
     const found = findOurHook(nested);
@@ -41,7 +42,7 @@ function hookKeyAndHash(hook: Table): { key: string; hash: string } | null {
 // Best-effort programmatic hook trust via `codex app-server` stdio JSON-RPC:
 // initialize -> notifications/initialized -> hooks/list -> config/value/write.
 // Any failure is reported to the caller, which prints the manual instruction.
-export function tryTrustHook(cwd: string, timeoutMs = 10_000): Promise<TrustResult> {
+export function tryTrustHook(cwd: string, timeoutMs = 10_000, codexHome?: string): Promise<TrustResult> {
   return new Promise((resolve) => {
     let settled = false;
     let child: ReturnType<typeof spawn>;
@@ -55,7 +56,10 @@ export function tryTrustHook(cwd: string, timeoutMs = 10_000): Promise<TrustResu
       } catch {
         // остаётся дефолт app-server
       }
-      child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
+      child = spawn(command, args, {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, ...(codexHome ? { CODEX_HOME: codexHome } : {}) },
+      });
     } catch (error) {
       resolve({ trusted: false, reason: (error as Error).message });
       return;

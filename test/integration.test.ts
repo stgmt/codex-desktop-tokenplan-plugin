@@ -427,6 +427,26 @@ test("generated SessionStart hook command refreshes the catalog in the installed
   }
 });
 
+test("Desktop install adds the SessionStart hook to config.toml and uninstall removes it", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-hook-desktop-"));
+  const path = join(home, "config.toml");
+  try {
+    writeFileSync(path, 'model_provider = "original"\n');
+    const installed = await runCliEnv(home, ["install", "--paste"], {}, API_KEY + "\n");
+    assert.equal(installed.code, 0, installed.stderr);
+    const config = parseProfile(readFileSync(path, "utf8")) as Record<string, any>;
+    const command = String(config.hooks.SessionStart[0].hooks[0].command);
+    assert.match(command, /refresh --hook --codex-home/);
+    const removed = await runCli(home, "uninstall");
+    assert.equal(removed.code, 0, removed.stderr);
+    const after = parseProfile(readFileSync(path, "utf8")) as Record<string, any>;
+    assert.equal(after.hooks, undefined);
+    assert.equal(after.model_provider, "original");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("Desktop uninstall restores only still-owned settings", async () => {
   const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-restore-desktop-"));
   const path = join(home, "config.toml");
@@ -627,6 +647,7 @@ function writeFakeCodex(mode: "ok" | "exit"): { dir: string; logPath: string; sc
     'import { appendFileSync } from "node:fs";',
     'import { createInterface } from "node:readline";',
     'const log = (v) => appendFileSync(process.env.FAKE_CODEX_LOG, JSON.stringify(v) + "\\n");',
+    'log({ event: "start", codexHome: process.env.CODEX_HOME ?? null });',
     'if (process.env.FAKE_CODEX_MODE === "exit") { log({ event: "exit" }); process.exit(1); }',
     "const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });",
     "for await (const line of rl) {",
@@ -657,6 +678,8 @@ test("install trusts the SessionStart hook through the app-server RPC", async ()
     assert.equal(res.code, 0, res.stderr);
     assert.match(res.stdout, /Hook trust: trusted/);
     const events = readFileSync(fake.logPath, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, any>);
+    const start = events.find((e) => e.event === "start");
+    assert.equal(start?.codexHome, home, "trust RPC must run against the installed CODEX_HOME");
     const methods = events.map((e) => e.method);
     assert.ok(methods.indexOf("notifications/initialized") >= 0 && methods.indexOf("notifications/initialized") < methods.indexOf("hooks/list"), "initialized must precede hooks/list");
     const write = events.find((e) => e.method === "config/value/write");

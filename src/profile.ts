@@ -52,19 +52,26 @@ function withRefreshHook(groups: unknown, command: string | undefined): Table[] 
 export function applyProfile(existing: Table, options: ProfileOptions): Table {
   const profile: Table = { ...existing };
   withProvider(profile, options);
-  const hooks = table(profile.hooks);
-  const sessionStart = withRefreshHook(hooks.SessionStart, options.refreshCommand);
-  const { SessionStart: _, ...otherHooks } = hooks;
-  profile.hooks = sessionStart.length > 0 ? { ...otherHooks, SessionStart: sessionStart } : otherHooks;
-  if (Object.keys(table(profile.hooks)).length === 0) delete profile.hooks;
-  if (options.refreshCommand) profile.features = { ...table(profile.features), hooks: true };
+  withSessionStartHook(profile, options.refreshCommand);
   return profile;
 }
 
 // Codex Desktop reads <CODEX_HOME>/config.toml, not a CLI profile: the provider
-// must sit at the top level for the model picker to see the catalog.
+// must sit at the top level for the model picker to see the catalog, and the
+// SessionStart refresh hook must live there too for Desktop sessions to run it.
 export function applyDesktopConfig(existing: Table, options: ProfileOptions): Table {
-  return withProvider({ ...existing }, options);
+  const config = withProvider({ ...existing }, options);
+  withSessionStartHook(config, options.refreshCommand);
+  return config;
+}
+
+function withSessionStartHook(target: Table, refreshCommand: string | undefined): void {
+  const hooks = table(target.hooks);
+  const sessionStart = withRefreshHook(hooks.SessionStart, refreshCommand);
+  const { SessionStart: _, ...otherHooks } = hooks;
+  target.hooks = sessionStart.length > 0 ? { ...otherHooks, SessionStart: sessionStart } : otherHooks;
+  if (Object.keys(table(target.hooks)).length === 0) delete target.hooks;
+  if (refreshCommand) target.features = { ...table(target.features), hooks: true };
 }
 
 function providerTable(options: ProfileOptions): Table {
@@ -115,6 +122,15 @@ export function restoreDesktopConfig(current: Table, original: Table, installed:
   if (current.model_catalog_json === installed.catalogPath) {
     if (active && ours) restoreKey("model_catalog_json");
     else delete config.model_catalog_json; // Do not attach the old catalog to a different provider.
+  }
+
+  const hooks = table(config.hooks);
+  const sessionStart = withRefreshHook(hooks.SessionStart, undefined);
+  if (sessionStart.length > 0) config.hooks = { ...hooks, SessionStart: sessionStart };
+  else {
+    const { SessionStart: _, ...otherHooks } = hooks;
+    if (Object.keys(otherHooks).length > 0) config.hooks = otherHooks;
+    else delete config.hooks;
   }
   return config;
 
