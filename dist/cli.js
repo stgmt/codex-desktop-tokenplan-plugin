@@ -6,6 +6,7 @@ import { copyFile, mkdir as mkdir2, readFile as readFile3, rename as rename2, rm
 import { dirname as dirname2, join as join2, resolve } from "node:path";
 import { createInterface as createInterface2 } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual as isDeepStrictEqual2 } from "node:util";
 
 // src/credential.ts
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -450,6 +451,9 @@ async function newerTagNotice(currentVersion) {
     return null;
   }
 }
+
+// src/profile.ts
+import { isDeepStrictEqual } from "node:util";
 
 // node_modules/smol-toml/dist/error.js
 function getLineColFromPtr(string, ptr) {
@@ -1451,17 +1455,35 @@ function withProvider(target, options) {
   };
   return target;
 }
-function removeDesktopConfig(existing) {
-  const config = { ...existing };
-  const providers = { ...table(config.model_providers) };
-  delete providers[PROVIDER];
-  if (Object.keys(providers).length > 0) config.model_providers = providers;
-  else delete config.model_providers;
-  if (config.model_provider === PROVIDER) delete config.model_provider;
-  if (typeof config.model_catalog_json === "string" && config.model_catalog_json.includes("tokenplan")) {
-    delete config.model_catalog_json;
+function restoreDesktopConfig(current, original, installed) {
+  const config = { ...current };
+  const providers = table(current.model_providers);
+  const oldProviders = table(original.model_providers);
+  const provider = table(providers[PROVIDER]);
+  const expected = providerTable(installed);
+  const auth2 = { ...table(provider.auth) };
+  const ours = isDeepStrictEqual({ ...provider, auth: auth2 }, expected);
+  if (!ours && isDeepStrictEqual(auth2, expected.auth)) {
+    throw new Error("Desktop Tokenplan provider was modified; remove or update its Tokenplan auth in config.toml before retrying uninstall");
+  }
+  const active = current.model_provider === PROVIDER;
+  if (ours) {
+    const restored = { ...providers };
+    if (Object.hasOwn(oldProviders, PROVIDER)) restored[PROVIDER] = oldProviders[PROVIDER];
+    else delete restored[PROVIDER];
+    if (Object.keys(restored).length > 0) config.model_providers = restored;
+    else delete config.model_providers;
+    if (active) restoreKey("model_provider");
+  }
+  if (current.model_catalog_json === installed.catalogPath) {
+    if (active && ours) restoreKey("model_catalog_json");
+    else delete config.model_catalog_json;
   }
   return config;
+  function restoreKey(key) {
+    if (Object.hasOwn(original, key)) config[key] = original[key];
+    else delete config[key];
+  }
 }
 function parseProfile(text) {
   return parse(text);
@@ -1746,7 +1768,7 @@ var USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|auth
   install (setup)  device login (or --paste), validate the key, write the credential,
                    the model catalog and the "tokenplan" Codex profile
   refresh          rewrite the catalog from GET /v1/models and check for a newer release
-  uninstall        remove the profile, its backup, the credential and the catalog
+  uninstall        roll back Tokenplan settings and remove the credential and catalog
   usage            print Tokenplan subscription usage (--json for the raw payload)
   doctor           check credential, key, profile and hook trust
   auth             print the stored api_key to stdout (the Codex provider auth command)
@@ -1920,6 +1942,41 @@ async function maybeNotifyUpdate() {
 }
 async function uninstall(options) {
   const p = pathsFor(options.codexHome);
+  const desktopPath = join2(options.codexHome, "config.toml");
+  const desktopBak = join2(options.codexHome, "config.toml.bak-tokenplan");
+  if (existsSync(desktopPath)) {
+    const text = await readFile3(desktopPath, "utf8");
+    const backup = existsSync(desktopBak) ? await readFile3(desktopBak, "utf8") : null;
+    const current = text.trim() ? parseProfile(text) : {};
+    const original = backup?.trim() ? parseProfile(backup) : {};
+    const credential = await readCredential(p.credential);
+    let installedCli = SELF_CLI;
+    if (existsSync(p.profile)) {
+      const profile = await readFile3(p.profile, "utf8");
+      if (isManaged(profile)) {
+        const parsed = parseProfile(profile);
+        const auth2 = table(table(table(parsed.model_providers)[PROVIDER]).auth);
+        if (auth2.command === "node" && Array.isArray(auth2.args) && auth2.args.length === 2 && typeof auth2.args[0] === "string" && auth2.args[1] === "auth") {
+          installedCli = auth2.args[0];
+        }
+      }
+    }
+    const restored = restoreDesktopConfig(current, original, {
+      baseUrl: credential?.gateway_base ?? "",
+      catalogPath: p.catalog,
+      cliPath: installedCli
+    });
+    if (!isDeepStrictEqual2(current, restored)) {
+      await writeAtomic(desktopPath, renderConfig(restored));
+      console.log(`removed Tokenplan settings from ${desktopPath}`);
+    }
+    if (backup !== null && isDeepStrictEqual2(
+      table(restored.model_providers)[PROVIDER],
+      table(original.model_providers)[PROVIDER]
+    )) {
+      await rm(desktopBak, { force: true });
+    }
+  }
   if (existsSync(p.profileBak)) {
     await copyFile(p.profileBak, p.profile);
     await rm(p.profileBak, { force: true });
@@ -1927,19 +1984,6 @@ async function uninstall(options) {
   } else {
     await rm(p.profile, { force: true });
     console.log(`removed ${p.profile}`);
-  }
-  const desktopPath = join2(options.codexHome, "config.toml");
-  const desktopBak = join2(options.codexHome, "config.toml.bak-tokenplan");
-  if (existsSync(desktopBak)) {
-    await copyFile(desktopBak, desktopPath);
-    await rm(desktopBak, { force: true });
-    console.log(`restored ${desktopPath} from ${desktopBak}`);
-  } else if (existsSync(desktopPath)) {
-    const current = await readFile3(desktopPath, "utf8");
-    if (current.trim() !== "") {
-      await writeAtomic(desktopPath, renderConfig(removeDesktopConfig(parseProfile(current))));
-      console.log(`removed the tokenplan provider from ${desktopPath}`);
-    }
   }
   await rm(p.tokenplanDir, { recursive: true, force: true });
   console.log(`removed ${p.tokenplanDir}`);

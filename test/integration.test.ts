@@ -427,6 +427,89 @@ test("generated SessionStart hook command refreshes the catalog in the installed
   }
 });
 
+test("Desktop uninstall restores only still-owned settings", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-restore-desktop-"));
+  const path = join(home, "config.toml");
+  const original = 'model_provider = "original"\nmodel_catalog_json = "original.json"\n';
+  try {
+    writeFileSync(path, original);
+    const installed = await runCliEnv(home, ["install", "--paste", "--no-hook"], {}, API_KEY + "\n");
+    assert.equal(installed.code, 0, installed.stderr);
+    writeFileSync(path, readFileSync(path, "utf8") + '\n[mcp_servers.after_install]\ncommand = "example"\n');
+    const removed = await runCli(home, "uninstall");
+    assert.equal(removed.code, 0, removed.stderr);
+    const config = parseProfile(readFileSync(path, "utf8"));
+    assert.equal(config.model_provider, "original");
+    assert.equal(config.model_catalog_json, "original.json");
+    assert.equal(config.model_providers, undefined);
+    assert.deepEqual(JSON.parse(JSON.stringify(config.mcp_servers)), { after_install: { command: "example" } });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Desktop uninstall keeps a later provider selection and its catalog", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-switch-desktop-"));
+  const path = join(home, "config.toml");
+  try {
+    writeFileSync(path, 'model_provider = "original"\nmodel_catalog_json = "original.json"\n');
+    const installed = await runCliEnv(home, ["install", "--paste", "--no-hook"], {}, API_KEY + "\n");
+    assert.equal(installed.code, 0, installed.stderr);
+    writeFileSync(path, readFileSync(path, "utf8")
+      .replace(/^model_provider = .*$/m, 'model_provider = "later"')
+      .replace(/^model_catalog_json = .*$/m, 'model_catalog_json = "my-tokenplan-notes.json"')
+      + '\n[model_providers.later]\nname = "Later"\n');
+    const removed = await runCli(home, "uninstall");
+    assert.equal(removed.code, 0, removed.stderr);
+    const config = parseProfile(readFileSync(path, "utf8"));
+    assert.equal(config.model_provider, "later");
+    assert.equal(config.model_catalog_json, "my-tokenplan-notes.json");
+    assert.deepEqual(JSON.parse(JSON.stringify(config.model_providers)), { later: { name: "Later" } });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Desktop uninstall does not delete auth for an edited provider", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-edited-desktop-"));
+  const path = join(home, "config.toml");
+  try {
+    writeFileSync(path, 'model_provider = "original"\n');
+    const installed = await runCliEnv(home, ["install", "--paste", "--no-hook"], {}, API_KEY + "\n");
+    assert.equal(installed.code, 0, installed.stderr);
+    const edited = readFileSync(path, "utf8").replace(/^name = .*$/m, 'name = "Edited provider"');
+    writeFileSync(path, edited);
+    const result = await runCli(home, "uninstall");
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /provider was modified/);
+    assert.equal(readFileSync(path, "utf8"), edited);
+    assert.ok(existsSync(join(home, "tokenplan", "credential.json")));
+    assert.ok(existsSync(join(home, "config.toml.bak-tokenplan")));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Desktop uninstall fails safely when current TOML cannot be read", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-invalid-desktop-"));
+  const path = join(home, "config.toml");
+  try {
+    const original = 'model_provider = "original"\n';
+    const invalid = 'broken = [[[';
+    writeFileSync(path, original);
+    const installed = await runCliEnv(home, ["install", "--paste", "--no-hook"], {}, API_KEY + "\n");
+    assert.equal(installed.code, 0, installed.stderr);
+    writeFileSync(path, invalid);
+    assert.notEqual((await runCli(home, "uninstall")).code, 0);
+    assert.equal(readFileSync(path, "utf8"), invalid);
+    assert.equal(readFileSync(join(home, "config.toml.bak-tokenplan"), "utf8"), original);
+    assert.ok(existsSync(join(home, "tokenplan.config.toml")));
+    assert.ok(existsSync(join(home, "tokenplan", "credential.json")));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("uninstall restores the pre-existing profile from backup", async () => {
   const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-restore-profile-"));
   const profilePath = join(home, "tokenplan.config.toml");
