@@ -112,17 +112,31 @@ test("a file without the marker is not ours", () => {
 });
 
 
-test('desktop config gets the provider and loses only our keys on remove', () => {
+test('desktop config gets the provider, the refresh hook and loses only our keys on remove', () => {
   const base = { model: 'gpt-x', model_provider: 'openai', model_providers: { openai: { name: 'OpenAI' } } };
   const withTokenplan = applyDesktopConfig(base, options) as Record<string, any>;
   assert.equal(withTokenplan.model_provider, 'tokenplan');
   assert.equal(withTokenplan.model_catalog_json, options.catalogPath);
   assert.deepEqual(withTokenplan.model_providers.openai, { name: 'OpenAI' });
   assert.equal(withTokenplan.model_providers.tokenplan.wire_api, 'responses');
+  assert.equal(withTokenplan.hooks.SessionStart[0].hooks[0].command, options.refreshCommand);
+  assert.equal(withTokenplan.features.hooks, true);
 
   const cleaned = restoreDesktopConfig(withTokenplan, base, options) as Record<string, any>;
   assert.equal(cleaned.model_provider, 'openai');
   assert.equal(cleaned.model_catalog_json, undefined);
   assert.deepEqual(cleaned.model_providers, { openai: { name: 'OpenAI' } });
+  assert.equal(cleaned.hooks, undefined);
   assert.equal(cleaned.model, 'gpt-x');
+});
+
+test('desktop config keeps a foreign SessionStart hook and removes only ours', () => {
+  const foreign = { type: 'command', command: 'echo keep me' };
+  const base = { hooks: { SessionStart: [{ hooks: [foreign] }] } };
+  const withTokenplan = applyDesktopConfig(base, options) as Record<string, any>;
+  assert.equal(withTokenplan.hooks.SessionStart.length, 2);
+  assert.deepEqual(withTokenplan.hooks.SessionStart[0].hooks, [foreign]);
+  assert.deepEqual(withTokenplan.hooks.SessionStart[1].hooks, [{ type: 'command', command: options.refreshCommand, timeout: 15 }]);
+  const cleaned = restoreDesktopConfig(withTokenplan, base, options) as Record<string, any>;
+  assert.deepEqual(cleaned.hooks.SessionStart, [{ hooks: [foreign] }]);
 });

@@ -1426,16 +1426,21 @@ function withRefreshHook(groups, command) {
 function applyProfile(existing, options) {
   const profile = { ...existing };
   withProvider(profile, options);
-  const hooks = table(profile.hooks);
-  const sessionStart = withRefreshHook(hooks.SessionStart, options.refreshCommand);
-  const { SessionStart: _, ...otherHooks } = hooks;
-  profile.hooks = sessionStart.length > 0 ? { ...otherHooks, SessionStart: sessionStart } : otherHooks;
-  if (Object.keys(table(profile.hooks)).length === 0) delete profile.hooks;
-  if (options.refreshCommand) profile.features = { ...table(profile.features), hooks: true };
+  withSessionStartHook(profile, options.refreshCommand);
   return profile;
 }
 function applyDesktopConfig(existing, options) {
-  return withProvider({ ...existing }, options);
+  const config = withProvider({ ...existing }, options);
+  withSessionStartHook(config, options.refreshCommand);
+  return config;
+}
+function withSessionStartHook(target, refreshCommand2) {
+  const hooks = table(target.hooks);
+  const sessionStart = withRefreshHook(hooks.SessionStart, refreshCommand2);
+  const { SessionStart: _, ...otherHooks } = hooks;
+  target.hooks = sessionStart.length > 0 ? { ...otherHooks, SessionStart: sessionStart } : otherHooks;
+  if (Object.keys(table(target.hooks)).length === 0) delete target.hooks;
+  if (refreshCommand2) target.features = { ...table(target.features), hooks: true };
 }
 function providerTable(options) {
   return {
@@ -1478,6 +1483,14 @@ function restoreDesktopConfig(current, original, installed) {
   if (current.model_catalog_json === installed.catalogPath) {
     if (active && ours) restoreKey("model_catalog_json");
     else delete config.model_catalog_json;
+  }
+  const hooks = table(config.hooks);
+  const sessionStart = withRefreshHook(hooks.SessionStart, void 0);
+  if (sessionStart.length > 0) config.hooks = { ...hooks, SessionStart: sessionStart };
+  else {
+    const { SessionStart: _, ...otherHooks } = hooks;
+    if (Object.keys(otherHooks).length > 0) config.hooks = otherHooks;
+    else delete config.hooks;
   }
   return config;
   function restoreKey(key) {
@@ -1652,7 +1665,7 @@ function findOurHook(value) {
   const obj = table(value);
   const command = String(obj.command ?? obj.preview ?? "");
   const key = String(obj.key ?? obj.hookKey ?? obj.stateKey ?? obj.id ?? "");
-  if (command.includes("tokenplan") && command.includes("refresh")) return obj;
+  if (isRefreshHook(obj) || command.includes("tokenplan") && command.includes("refresh")) return obj;
   if (key.includes("tokenplan.config.toml")) return obj;
   for (const nested of Object.values(obj)) {
     const found = findOurHook(nested);
@@ -1668,7 +1681,7 @@ function hookKeyAndHash(hook) {
   }
   return null;
 }
-function tryTrustHook(cwd, timeoutMs = 1e4) {
+function tryTrustHook(cwd, timeoutMs = 1e4, codexHome) {
   return new Promise((resolve2) => {
     let settled = false;
     let child;
@@ -1680,7 +1693,10 @@ function tryTrustHook(cwd, timeoutMs = 1e4) {
         if (Array.isArray(parsed) && parsed.every((a) => typeof a === "string")) args = parsed;
       } catch {
       }
-      child = spawn2(command, args, { stdio: ["pipe", "pipe", "pipe"] });
+      child = spawn2(command, args, {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, ...codexHome ? { CODEX_HOME: codexHome } : {} }
+      });
     } catch (error) {
       resolve2({ trusted: false, reason: error.message });
       return;
@@ -1893,7 +1909,8 @@ async function install(options, config) {
     await writeAtomic(desktopPath, renderConfig(applyDesktopConfig(desktopExisting, {
       baseUrl: config.gatewayBase,
       catalogPath: p.catalog,
-      cliPath: SELF_CLI
+      cliPath: SELF_CLI,
+      ...hookCommand ? { refreshCommand: hookCommand } : {}
     })));
   } catch (error) {
     if (loginResult.justIssued && loginResult.tokenId) {
@@ -1910,7 +1927,7 @@ async function install(options, config) {
   console.log(`${join2(options.codexHome, "config.toml")}: provider tokenplan at top level for Codex Desktop`);
   let trusted = false;
   if (hookCommand && !options.noTrust && process.env.TOKENPLAN_NO_HOOK_TRUST !== "1") {
-    const result = await tryTrustHook(process.cwd(), 1e4);
+    const result = await tryTrustHook(process.cwd(), 1e4, options.codexHome);
     trusted = result.trusted;
     if (!trusted) {
       console.log(`hook trust could not be set automatically (${result.reason ?? "unknown"}).`);
