@@ -225,7 +225,7 @@ function toCodexCatalog(payload) {
 }
 
 // src/version.ts
-var VERSION = "1.2.0";
+var VERSION = "1.3.0";
 
 // src/gateway.ts
 var DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
@@ -1595,25 +1595,51 @@ async function runDoctor(codexHome, config) {
 
 // src/mcp.ts
 import { createInterface } from "node:readline";
+var USAGE_WIDGET_URI = "ui://tokenplan/usage";
 var TOOLS = [
   {
     name: "tokenplan_usage",
     description: "Show Tokenplan subscription usage: plan, period end, weekly usage as a percent of the monthly limit (weekly cap), and monthly usage with reset dates.",
-    inputSchema: { type: "object", properties: {} }
+    inputSchema: { type: "object", properties: {} },
+    _meta: {
+      "ui/resourceUri": USAGE_WIDGET_URI,
+      "openai/outputTemplate": USAGE_WIDGET_URI,
+      ui: { resourceUri: USAGE_WIDGET_URI },
+      "openai/ui": { preferredModelDisplayMode: "inline", resourceUri: USAGE_WIDGET_URI }
+    }
   },
   {
     name: "tokenplan_doctor",
-    description: "Check the Tokenplan Codex plugin setup: stored credential, key validation against GET /models, the tokenplan profile, and SessionStart hook trust state.",
+    description: "Check the Tokenplan Codex plugin setup: stored credential, key validation against GET /models, and the tokenplan profile.",
     inputSchema: { type: "object", properties: {} }
   }
 ];
+var escapeHtml = (value) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+var clampPercent = (value) => value === void 0 ? 0 : Math.min(100, Math.max(0, value));
+function usageWindowRow(label, w) {
+  const used = clampPercent(w.usedPercent);
+  const cap = w.limitPercent;
+  const capLine = cap !== void 0 && cap < 100 ? `<span class="cap" style="left:${cap}%" title="\u043F\u043E\u0442\u043E\u043B\u043E\u043A ${formatPercent(cap)}%"></span>` : "";
+  const reset = w.resetsAt ? ` \xB7 \u0441\u0431\u0440\u043E\u0441 ${escapeHtml(w.resetsAt.slice(0, 10))}` : "";
+  const capText = cap !== void 0 ? ` (\u043F\u043E\u0442\u043E\u043B\u043E\u043A ${formatPercent(cap)}%)` : "";
+  return `<div class="row"><div class="rowhead"><span>${label}</span><span class="pct">${formatPercent(w.usedPercent)}%${capText}</span></div><div class="track"><div class="fill" style="width:${used}%"></div>${capLine}</div><div class="reset">\u043C\u0435\u0441\u044F\u0447\u043D\u043E\u0433\u043E \u043B\u0438\u043C\u0438\u0442\u0430${reset}</div></div>`;
+}
+function buildUsageWidgetHtml(usage2) {
+  const plan = usage2.plan ? `\u041F\u043B\u0430\u043D: ${escapeHtml(usage2.plan)}` : "Tokenplan";
+  const period = usage2.periodEnd ? `<div class="foot">\u041F\u0435\u0440\u0438\u043E\u0434 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 \u0434\u043E ${escapeHtml(usage2.periodEnd.slice(0, 10))}</div>` : "";
+  return `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;font-family:-apple-system,"Segoe UI",Roboto,sans-serif;background:#171717;color:#e5e5e5}.card{background:#1f1f1f;border:1px solid #333;border-radius:12px;padding:14px 16px;max-width:480px}.head{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px}.title{font-size:15px;font-weight:600}.plan{font-size:12px;color:#a3a3a3}.row{margin:10px 0}.rowhead{display:flex;justify-content:space-between;font-size:13px;margin-bottom:5px}.pct{color:#d4d4d4}.track{position:relative;height:10px;background:#2e2e2e;border-radius:5px;overflow:hidden}.fill{height:100%;background:#4ade80;border-radius:5px}.cap{position:absolute;top:0;bottom:0;width:2px;background:#facc15}.reset{font-size:11px;color:#8a8a8a;margin-top:4px}.foot{font-size:11px;color:#8a8a8a;margin-top:10px}</style></head><body><div class="card"><div class="head"><span class="title">Tokenplan usage</span><span class="plan">${plan}</span></div>` + usageWindowRow("\u041D\u0435\u0434\u0435\u043B\u044F", usage2.weekly) + usageWindowRow("\u041C\u0435\u0441\u044F\u0446", usage2.monthly) + period + `</div></body></html>`;
+}
+async function fetchCurrentUsage(options) {
+  const p = pathsFor(options.codexHome);
+  const credential = await readCredential(p.credential);
+  if (!credential) throw new Error(`No stored Tokenplan credential; ${INSTALL_HINT}.`);
+  return fetchUsage(effectiveApiBase(credential, options.config.apiBase), credential.api_key);
+}
 async function callTool(name, options) {
   const p = pathsFor(options.codexHome);
   if (name === "tokenplan_usage") {
-    const credential = await readCredential(p.credential);
-    if (!credential) return { text: `No stored Tokenplan credential; ${INSTALL_HINT}.`, isError: true };
     try {
-      const usage2 = await fetchUsage(effectiveApiBase(credential, options.config.apiBase), credential.api_key);
+      const usage2 = await fetchCurrentUsage(options);
       return { text: formatUsage(usage2), isError: false };
     } catch (error) {
       return { text: error.message, isError: true };
@@ -1648,7 +1674,7 @@ async function runMcp(options) {
       if (method === "initialize") {
         reply({
           protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2025-06-18",
-          capabilities: { tools: {} },
+          capabilities: { tools: {}, resources: {} },
           serverInfo: { name: "tokenplan", version: VERSION }
         });
       } else if (method === "ping") {
@@ -1659,6 +1685,23 @@ async function runMcp(options) {
         const name = typeof params.name === "string" ? params.name : "";
         const { text, isError } = await callTool(name, options);
         reply({ content: [{ type: "text", text }], ...isError ? { isError: true } : {} });
+      } else if (method === "resources/list") {
+        reply({
+          resources: [{
+            uri: USAGE_WIDGET_URI,
+            name: "Tokenplan usage",
+            description: "Visual Tokenplan usage scale (weekly and monthly windows).",
+            mimeType: "text/html"
+          }]
+        });
+      } else if (method === "resources/read") {
+        const uri = typeof params.uri === "string" ? params.uri : "";
+        if (uri !== USAGE_WIDGET_URI) {
+          replyError(-32002, `resource not found: ${uri}`);
+        } else {
+          const usage2 = await fetchCurrentUsage(options);
+          reply({ contents: [{ uri, mimeType: "text/html", text: buildUsageWidgetHtml(usage2) }] });
+        }
       } else if (id !== void 0) {
         replyError(-32601, `method not found: ${method}`);
       }
