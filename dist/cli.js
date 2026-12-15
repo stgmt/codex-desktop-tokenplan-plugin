@@ -1831,7 +1831,7 @@ async function install(options, config) {
   const loginResult = await login(options, config);
   let models;
   let credentialWritten = false;
-  let shimDir = null;
+  let shimExePath = null;
   let shimEnvSet = false;
   let shimNote = "";
   const previousCredential = existsSync(p.credential) ? await readFile3(p.credential, "utf8").catch(() => null) : null;
@@ -1876,16 +1876,23 @@ async function install(options, config) {
     } else if (!existsSync(SELF_SHIM)) {
       shimNote = `merged-picker shim binary not found at ${SELF_SHIM}; reinstall the plugin`;
     } else {
-      shimDir = join2(p.tokenplanDir, "shim");
-      await mkdir2(shimDir, { recursive: true });
-      await copyFile(SELF_SHIM, join2(shimDir, "codex.exe"));
-      const current = userEnvValue("CODEX_CLI_PATH");
-      if (current !== null && current.toLowerCase() !== shimDir.toLowerCase()) {
-        shimNote = `CODEX_CLI_PATH is already set to ${current}; left unchanged \u2014 set it to ${shimDir} yourself for the merged picker`;
-      } else if (userEnvSet("CODEX_CLI_PATH", shimDir)) {
-        shimEnvSet = true;
-      } else {
-        shimNote = `could not set CODEX_CLI_PATH to ${shimDir}; set it yourself for the merged picker`;
+      try {
+        const shimDir = join2(p.tokenplanDir, "shim");
+        await mkdir2(shimDir, { recursive: true });
+        const dest = join2(shimDir, `codex-${VERSION}.exe`);
+        await copyFile(SELF_SHIM, dest);
+        shimExePath = dest;
+        const current = userEnvValue("CODEX_CLI_PATH");
+        const ours = current !== null && (current.toLowerCase() === dest.toLowerCase() || current.toLowerCase() === shimDir.toLowerCase());
+        if (current !== null && !ours) {
+          shimNote = `CODEX_CLI_PATH is already set to ${current}; left unchanged \u2014 set it to ${dest} yourself for the merged picker`;
+        } else if (userEnvSet("CODEX_CLI_PATH", dest)) {
+          shimEnvSet = true;
+        } else {
+          shimNote = `could not set CODEX_CLI_PATH to ${dest}; set it yourself for the merged picker`;
+        }
+      } catch (error) {
+        shimNote = `merged-picker shim install failed (${error.message}); the provider still works per chat without it`;
       }
     }
   } catch (error) {
@@ -1901,8 +1908,8 @@ async function install(options, config) {
   }
   console.log(`${p.profile}: profile "tokenplan", provider tokenplan`);
   console.log(`${join2(options.codexHome, "config.toml")}: provider tokenplan added; native default unchanged`);
-  if (shimEnvSet && shimDir) {
-    console.log(`CODEX_CLI_PATH: ${shimDir} (merged model picker for Codex Desktop)`);
+  if (shimEnvSet && shimExePath) {
+    console.log(`CODEX_CLI_PATH: ${shimExePath} (merged model picker for Codex Desktop)`);
   } else if (shimNote) {
     console.log(shimNote);
   }
@@ -1972,17 +1979,23 @@ async function uninstall(options) {
   }
   if (process.platform === "win32") {
     const shimDir = join2(p.tokenplanDir, "shim");
+    const shimExe = join2(shimDir, `codex-${VERSION}.exe`);
     const current = userEnvValue("CODEX_CLI_PATH");
-    if (current !== null && current.toLowerCase() === shimDir.toLowerCase()) {
+    const ours = current !== null && (current.toLowerCase() === shimDir.toLowerCase() || current.toLowerCase() === shimExe.toLowerCase());
+    if (ours) {
       if (userEnvSet("CODEX_CLI_PATH", null)) {
-        console.log(`removed CODEX_CLI_PATH (${shimDir})`);
+        console.log(`removed CODEX_CLI_PATH (${current})`);
       } else {
-        console.log(`note: could not unset CODEX_CLI_PATH (${shimDir}); remove it manually`);
+        console.log(`note: could not unset CODEX_CLI_PATH (${current}); remove it manually`);
       }
     }
   }
-  await rm(p.tokenplanDir, { recursive: true, force: true });
-  console.log(`removed ${p.tokenplanDir}`);
+  try {
+    await rm(p.tokenplanDir, { recursive: true, force: true });
+    console.log(`removed ${p.tokenplanDir}`);
+  } catch (error) {
+    console.log(`note: could not remove ${p.tokenplanDir} (${error.message}); close Codex Desktop and remove it manually`);
+  }
   if (process.env.TOKENPLAN_API_KEY) {
     console.log("note: TOKENPLAN_API_KEY is still set in your environment; the env fallback key was not removed.");
   }
