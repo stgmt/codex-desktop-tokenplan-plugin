@@ -225,7 +225,7 @@ function toCodexCatalog(payload) {
 }
 
 // src/version.ts
-var VERSION = "1.3.3";
+var VERSION = "1.3.4";
 
 // src/gateway.ts
 var DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
