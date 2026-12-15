@@ -127,6 +127,7 @@ async function main() {
       TOKENPLAN_API_URL: STAND,
       TOKENPLAN_NO_BROWSER: "1",
       TOKENPLAN_NO_HOOK_TRUST: "1",
+      TOKENPLAN_NO_SHIM: "1",
       TOKENPLAN_NO_UPDATE_CHECK: "1",
     };
     const installer = spawn(process.execPath, [join(PLUGIN_DIR, "dist", "cli.js"), "install"], { env, stdio: ["ignore", "pipe", "pipe"] });

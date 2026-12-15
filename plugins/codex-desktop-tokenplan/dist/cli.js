@@ -3,6 +3,7 @@
 // src/cli.ts
 import { existsSync, realpathSync } from "node:fs";
 import { copyFile, mkdir as mkdir2, readFile as readFile3, rename as rename2, rm, writeFile as writeFile2 } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
 import { dirname as dirname2, join as join2, resolve } from "node:path";
 import { createInterface as createInterface2 } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -224,7 +225,7 @@ function toCodexCatalog(payload) {
 }
 
 // src/version.ts
-var VERSION = "1.0.0";
+var VERSION = "1.2.0";
 
 // src/gateway.ts
 var DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
@@ -1400,7 +1401,7 @@ function stringify(obj, { maxDepth = 1e3, numbersAsFloat = false, strictTemporal
 var PROVIDER = "tokenplan";
 var MARKER = "# Managed by codex-desktop-tokenplan-plugin.";
 var HEADER = `${MARKER}
-# tokenplan-codex install sets the provider, catalog and refresh hook here and keeps everything else:
+# tokenplan-codex install sets the provider here and keeps everything else:
 # Codex writes the model you pick, hook trust and project trust into this file too.
 `;
 var isRefreshHook = (handler) => {
@@ -1425,35 +1426,51 @@ function withRefreshHook(groups, command) {
 }
 function applyProfile(existing, options) {
   const profile = { ...existing };
+  profile.model_provider = PROVIDER;
+  if (options.catalogPath && profile.model_catalog_json === options.catalogPath) {
+    delete profile.model_catalog_json;
+  }
   withProvider(profile, options);
   withSessionStartHook(profile, options.refreshCommand);
   return profile;
 }
-function applyDesktopConfig(existing, options) {
-  const config = withProvider({ ...existing }, options);
-  withSessionStartHook(config, options.refreshCommand);
+function applyDesktopProvider(existing, options) {
+  const config = { ...existing };
+  if (config.model_provider === PROVIDER) delete config.model_provider;
+  if (options.catalogPath && config.model_catalog_json === options.catalogPath) {
+    delete config.model_catalog_json;
+  }
+  withProvider(config, options);
+  removeRefreshHook(config);
   return config;
 }
-function withSessionStartHook(target, refreshCommand2) {
+function removeRefreshHook(target) {
   const hooks = table(target.hooks);
-  const sessionStart = withRefreshHook(hooks.SessionStart, refreshCommand2);
+  const sessionStart = withRefreshHook(hooks.SessionStart, void 0);
+  const { SessionStart: _, ...otherHooks } = hooks;
+  if (sessionStart.length > 0) target.hooks = { ...otherHooks, SessionStart: sessionStart };
+  else if (Object.keys(otherHooks).length > 0) target.hooks = otherHooks;
+  else delete target.hooks;
+}
+function withSessionStartHook(target, refreshCommand) {
+  const hooks = table(target.hooks);
+  const sessionStart = withRefreshHook(hooks.SessionStart, refreshCommand);
   const { SessionStart: _, ...otherHooks } = hooks;
   target.hooks = sessionStart.length > 0 ? { ...otherHooks, SessionStart: sessionStart } : otherHooks;
   if (Object.keys(table(target.hooks)).length === 0) delete target.hooks;
-  if (refreshCommand2) target.features = { ...table(target.features), hooks: true };
+  if (refreshCommand) target.features = { ...table(target.features), hooks: true };
 }
 function providerTable(options) {
   return {
     name: "Tokenplan",
     base_url: options.baseUrl,
+    model_catalog_url: options.catalogUrl,
     wire_api: "responses",
     requires_openai_auth: false,
     auth: { command: "node", args: [options.cliPath, "auth"] }
   };
 }
 function withProvider(target, options) {
-  target.model_provider = PROVIDER;
-  target.model_catalog_json = options.catalogPath;
   target.model_providers = {
     ...table(target.model_providers),
     [PROVIDER]: providerTable(options)
@@ -1478,11 +1495,10 @@ function restoreDesktopConfig(current, original, installed) {
     else delete restored[PROVIDER];
     if (Object.keys(restored).length > 0) config.model_providers = restored;
     else delete config.model_providers;
-    if (active) restoreKey("model_provider");
   }
+  if (active) restoreKey("model_provider");
   if (current.model_catalog_json === installed.catalogPath) {
-    if (active && ours) restoreKey("model_catalog_json");
-    else delete config.model_catalog_json;
+    restoreKey("model_catalog_json");
   }
   const hooks = table(config.hooks);
   const sessionStart = withRefreshHook(hooks.SessionStart, void 0);
@@ -1567,7 +1583,7 @@ async function runDoctor(codexHome, config) {
       } else if (hooks.SessionStart) {
         lines.push("WARN hook-trust: SessionStart hook is configured but not trusted yet \u2014 run `codex -p tokenplan` once and approve it");
       } else {
-        lines.push("WARN hook-trust: no SessionStart hook or trust state in the profile");
+        lines.push("PASS hook-trust: no SessionStart hook (the catalog is served by the gateway)");
       }
     } catch (error) {
       lines.push(`FAIL profile: ${p.profile} is not valid TOML (${error.message})`);
@@ -1652,131 +1668,6 @@ async function runMcp(options) {
   }
 }
 
-// src/trust.ts
-import { spawn as spawn2 } from "node:child_process";
-function findOurHook(value) {
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const found = findOurHook(item);
-      if (found) return found;
-    }
-    return null;
-  }
-  const obj = table(value);
-  const command = String(obj.command ?? obj.preview ?? "");
-  const key = String(obj.key ?? obj.hookKey ?? obj.stateKey ?? obj.id ?? "");
-  if (isRefreshHook(obj) || command.includes("tokenplan") && command.includes("refresh")) return obj;
-  if (key.includes("tokenplan.config.toml")) return obj;
-  for (const nested of Object.values(obj)) {
-    const found = findOurHook(nested);
-    if (found) return found;
-  }
-  return null;
-}
-function hookKeyAndHash(hook) {
-  const key = hook.key ?? hook.hookKey ?? hook.stateKey ?? hook.id ?? hook.identity;
-  const hash = hook.trustedHash ?? hook.hash ?? hook.currentHash ?? hook.computedHash ?? hook.trusted_hash;
-  if (typeof key === "string" && key !== "" && typeof hash === "string" && hash !== "") {
-    return { key, hash };
-  }
-  return null;
-}
-function tryTrustHook(cwd, timeoutMs = 1e4, codexHome) {
-  return new Promise((resolve2) => {
-    let settled = false;
-    let child;
-    try {
-      const command = process.env.TOKENPLAN_CODEX_COMMAND || "codex";
-      let args = ["app-server"];
-      try {
-        const parsed = JSON.parse(process.env.TOKENPLAN_CODEX_ARGS ?? "");
-        if (Array.isArray(parsed) && parsed.every((a) => typeof a === "string")) args = parsed;
-      } catch {
-      }
-      child = spawn2(command, args, {
-        stdio: ["pipe", "pipe", "pipe"],
-        env: { ...process.env, ...codexHome ? { CODEX_HOME: codexHome } : {} }
-      });
-    } catch (error) {
-      resolve2({ trusted: false, reason: error.message });
-      return;
-    }
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try {
-        child.kill();
-      } catch {
-      }
-      resolve2(result);
-    };
-    const timer = setTimeout(() => finish({ trusted: false, reason: "timed out after 10s" }), timeoutMs);
-    timer.unref?.();
-    let buffer = "";
-    const send = (message) => child.stdin?.write(`${JSON.stringify(message)}
-`);
-    child.on("error", (error) => finish({ trusted: false, reason: error.message }));
-    child.on("exit", () => finish({ trusted: false, reason: "codex app-server exited early" }));
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk) => {
-      buffer += chunk;
-      let newline = buffer.indexOf("\n");
-      while (newline >= 0) {
-        const line = buffer.slice(0, newline).trim();
-        buffer = buffer.slice(newline + 1);
-        newline = buffer.indexOf("\n");
-        if (!line) continue;
-        let msg;
-        try {
-          msg = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        handle(msg).catch((error) => finish({ trusted: false, reason: error.message }));
-      }
-    });
-    let stage = 0;
-    async function handle(msg) {
-      if (msg.error) throw new Error(typeof msg.error === "object" ? JSON.stringify(msg.error) : String(msg.error));
-      if (stage === 0 && msg.id === 1) {
-        stage = 1;
-        send({ jsonrpc: "2.0", method: "notifications/initialized", params: {} });
-        send({ jsonrpc: "2.0", id: 2, method: "hooks/list", params: { cwd } });
-        return;
-      }
-      if (stage === 1 && msg.id === 2) {
-        stage = 2;
-        const hook = findOurHook(msg.result);
-        if (!hook) throw new Error("our SessionStart hook was not returned by hooks/list");
-        const found = hookKeyAndHash(hook);
-        if (!found) throw new Error("hooks/list returned no trust key/hash for our hook");
-        send({
-          jsonrpc: "2.0",
-          id: 3,
-          method: "config/value/write",
-          params: {
-            // The key is a file path with dots; it must stay one quoted segment.
-            keyPath: `hooks.state."${found.key.replace(/\\/g, "\\\\")}"`,
-            value: { trusted_hash: found.hash },
-            mergeStrategy: "replace"
-          }
-        });
-        return;
-      }
-      if (stage === 2 && msg.id === 3) {
-        finish({ trusted: true });
-      }
-    }
-    send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: { clientInfo: { name: "tokenplan-codex", version: "1.0.0" }, capabilities: {} }
-    });
-  });
-}
-
 // src/cli.ts
 var HOOK_TIMEOUT_MS = 5e3;
 var FETCH_TIMEOUT_MS = 15e3;
@@ -1784,19 +1675,22 @@ var SELF_CLI = (() => {
   const self = fileURLToPath(import.meta.url);
   return self.endsWith("cli.js") ? self : resolve(join2(dirname2(self), "..", "dist", "cli.js"));
 })();
+var SELF_SHIM = join2(dirname2(SELF_CLI), "..", "shim", "codex.exe");
 var USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|auth|mcp> [options]
 
   install (setup)  device login (or --paste), validate the key, write the credential,
-                   the model catalog and the "tokenplan" Codex profile
+                   the model catalog and the "tokenplan" provider (native default untouched);
+                   on Windows also installs the merged-picker shim via CODEX_CLI_PATH
   refresh          rewrite the catalog from GET /v1/models and check for a newer release
   uninstall        roll back Tokenplan settings and remove the credential and catalog
   usage            print Tokenplan subscription usage (--json for the raw payload)
-  doctor           check credential, key, profile and hook trust
+  doctor           check credential, key and profile
   auth             print the stored api_key to stdout (the Codex provider auth command)
   mcp              run the stdio MCP server (tokenplan_usage, tokenplan_doctor)
 
 options:
   --paste            read the api key from stdin instead of the device flow (install)
+  --no-shim          do not install the merged-picker shim or set CODEX_CLI_PATH (install)
   --codex-home <dir> default: $CODEX_HOME or ~/.codex
   --api-url <url>    default: $TOKENPLAN_API_URL or https://tokenplan.aipomogator.ru
   --base-url <url>   default: $TOKENPLAN_BASE_URL or <apiBase>/v1
@@ -1811,6 +1705,7 @@ function parseArgs(argv) {
     hook: false,
     noHook: false,
     noTrust: false,
+    noShim: false,
     noBrowser: false
   };
   let command;
@@ -1827,6 +1722,7 @@ function parseArgs(argv) {
     else if (arg === "--hook") options.hook = true;
     else if (arg === "--no-hook") options.noHook = true;
     else if (arg === "--no-trust") options.noTrust = true;
+    else if (arg === "--no-shim") options.noShim = true;
     else if (arg === "--no-browser") options.noBrowser = true;
     else if (arg === "--api-url" || arg === "--api-base") options.apiBase = value();
     else if (arg === "--base-url" || arg === "--gateway-base") options.gatewayBase = value();
@@ -1843,9 +1739,24 @@ async function writeAtomic(path, text) {
   await writeFile2(tmp, text);
   await rename2(tmp, path);
 }
-var shellQuote = (value) => `'${value.replaceAll("'", `'\\''`)}'`;
-function refreshCommand(cliPath, codexHome) {
-  return ["node", shellQuote(cliPath), "refresh", "--hook", "--codex-home", shellQuote(codexHome)].join(" ");
+function userEnvValue(name) {
+  if (process.platform !== "win32") return process.env[name] ?? null;
+  const command = `[Environment]::GetEnvironmentVariable('${name}','User')`;
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], { encoding: "utf8" });
+  const value = (result.stdout ?? "").trim();
+  return value === "" ? null : value;
+}
+function userEnvSet(name, value) {
+  if (process.platform !== "win32") {
+    if (value === null) delete process.env[name];
+    else process.env[name] = value;
+    return true;
+  }
+  const quote = (s) => `'${s.replaceAll("'", "''")}'`;
+  const rhs = value === null ? "$null" : quote(value);
+  const command = `[Environment]::SetEnvironmentVariable(${quote(name)}, ${rhs}, 'User')`;
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], { encoding: "utf8" });
+  return result.status === 0;
 }
 async function readPastedKey() {
   process.stderr.write("Paste your Tokenplan API key, then press Enter: ");
@@ -1876,8 +1787,10 @@ async function install(options, config) {
   const p = pathsFor(options.codexHome);
   const loginResult = await login(options, config);
   let models;
-  let hookCommand;
   let credentialWritten = false;
+  let shimDir = null;
+  let shimEnvSet = false;
+  let shimNote = "";
   const previousCredential = existsSync(p.credential) ? await readFile3(p.credential, "utf8").catch(() => null) : null;
   try {
     models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
@@ -1898,25 +1811,40 @@ async function install(options, config) {
       await copyFile(p.profile, p.profileBak);
     }
     const existing = existingText !== null && existingText.trim() !== "" ? parseProfile(existingText) : {};
-    hookCommand = options.noHook ? void 0 : refreshCommand(SELF_CLI, options.codexHome);
-    const profile = applyProfile(existing, {
+    const catalogUrl = `${config.gatewayBase.replace(/\/+$/, "")}/codex/models`;
+    const profileOptions = {
       baseUrl: config.gatewayBase,
       catalogPath: p.catalog,
-      cliPath: SELF_CLI,
-      ...hookCommand ? { refreshCommand: hookCommand } : {}
-    });
+      catalogUrl,
+      cliPath: SELF_CLI
+    };
+    const profile = applyProfile(existing, profileOptions);
     await writeAtomic(p.profile, renderProfile(profile));
     const desktopPath = join2(options.codexHome, "config.toml");
     const desktopBak = join2(options.codexHome, "config.toml.bak-tokenplan");
     const desktopText = existsSync(desktopPath) ? await readFile3(desktopPath, "utf8") : null;
     if (desktopText !== null && !existsSync(desktopBak)) await copyFile(desktopPath, desktopBak);
     const desktopExisting = desktopText !== null && desktopText.trim() !== "" ? parseProfile(desktopText) : {};
-    await writeAtomic(desktopPath, renderConfig(applyDesktopConfig(desktopExisting, {
-      baseUrl: config.gatewayBase,
-      catalogPath: p.catalog,
-      cliPath: SELF_CLI,
-      ...hookCommand ? { refreshCommand: hookCommand } : {}
-    })));
+    await writeAtomic(desktopPath, renderConfig(applyDesktopProvider(desktopExisting, profileOptions)));
+    if (process.platform !== "win32") {
+      shimNote = "merged-picker shim is Windows-only; the provider still works per chat";
+    } else if (options.noShim || process.env.TOKENPLAN_NO_SHIM === "1") {
+      shimNote = "merged-picker shim skipped (--no-shim)";
+    } else if (!existsSync(SELF_SHIM)) {
+      shimNote = `merged-picker shim binary not found at ${SELF_SHIM}; reinstall the plugin`;
+    } else {
+      shimDir = join2(p.tokenplanDir, "shim");
+      await mkdir2(shimDir, { recursive: true });
+      await copyFile(SELF_SHIM, join2(shimDir, "codex.exe"));
+      const current = userEnvValue("CODEX_CLI_PATH");
+      if (current !== null && current.toLowerCase() !== shimDir.toLowerCase()) {
+        shimNote = `CODEX_CLI_PATH is already set to ${current}; left unchanged \u2014 set it to ${shimDir} yourself for the merged picker`;
+      } else if (userEnvSet("CODEX_CLI_PATH", shimDir)) {
+        shimEnvSet = true;
+      } else {
+        shimNote = `could not set CODEX_CLI_PATH to ${shimDir}; set it yourself for the merged picker`;
+      }
+    }
   } catch (error) {
     if (loginResult.justIssued && loginResult.tokenId) {
       await revokeDevice(config.apiBase, loginResult.apiKey, loginResult.tokenId).catch(() => void 0);
@@ -1929,23 +1857,14 @@ async function install(options, config) {
     throw error;
   }
   console.log(`${p.profile}: profile "tokenplan", provider tokenplan`);
-  console.log(`${join2(options.codexHome, "config.toml")}: provider tokenplan at top level for Codex Desktop`);
-  let trusted = false;
-  if (hookCommand && !options.noTrust && process.env.TOKENPLAN_NO_HOOK_TRUST !== "1") {
-    const result = await tryTrustHook(process.cwd(), 1e4, options.codexHome);
-    trusted = result.trusted;
-    if (!trusted) {
-      console.log(`hook trust could not be set automatically (${result.reason ?? "unknown"}).`);
-    }
+  console.log(`${join2(options.codexHome, "config.toml")}: provider tokenplan added; native default unchanged`);
+  if (shimEnvSet && shimDir) {
+    console.log(`CODEX_CLI_PATH: ${shimDir} (merged model picker for Codex Desktop)`);
+  } else if (shimNote) {
+    console.log(shimNote);
   }
-  if (!hookCommand) {
-    console.log("Hook trust: no SessionStart hook installed (--no-hook).");
-  } else if (trusted) {
-    console.log("Hook trust: trusted. The SessionStart hook will refresh the catalog automatically.");
-  } else {
-    console.log("Hook trust: needs manual approval. Run `codex -p tokenplan` once and approve the SessionStart hook.");
-  }
-  console.log("\nStart Codex with: codex -p tokenplan");
+  console.log("\nRestart Codex Desktop to apply the merged picker, then pick a Tokenplan model in a new chat.");
+  console.log("Start Codex CLI with: codex -p tokenplan");
 }
 async function refresh(options, config) {
   const p = pathsFor(options.codexHome);
@@ -1986,6 +1905,7 @@ async function uninstall(options) {
     const restored = restoreDesktopConfig(current, original, {
       baseUrl: credential?.gateway_base ?? "",
       catalogPath: p.catalog,
+      catalogUrl: credential?.gateway_base ? `${credential.gateway_base.replace(/\/+$/, "")}/codex/models` : "",
       cliPath: installedCli
     });
     if (!isDeepStrictEqual2(current, restored)) {
@@ -2006,6 +1926,17 @@ async function uninstall(options) {
   } else {
     await rm(p.profile, { force: true });
     console.log(`removed ${p.profile}`);
+  }
+  if (process.platform === "win32") {
+    const shimDir = join2(p.tokenplanDir, "shim");
+    const current = userEnvValue("CODEX_CLI_PATH");
+    if (current !== null && current.toLowerCase() === shimDir.toLowerCase()) {
+      if (userEnvSet("CODEX_CLI_PATH", null)) {
+        console.log(`removed CODEX_CLI_PATH (${shimDir})`);
+      } else {
+        console.log(`note: could not unset CODEX_CLI_PATH (${shimDir}); remove it manually`);
+      }
+    }
   }
   await rm(p.tokenplanDir, { recursive: true, force: true });
   console.log(`removed ${p.tokenplanDir}`);

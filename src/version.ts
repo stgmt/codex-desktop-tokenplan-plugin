@@ -1,2 +1,2 @@
 // Kept equal to package.json by test. A constant, because the bundle runs without package.json.
-export const VERSION = "1.0.0";
+export const VERSION = "1.2.0";

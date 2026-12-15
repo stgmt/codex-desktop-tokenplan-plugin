@@ -64,7 +64,7 @@ export async function runDoctor(codexHome: string, config: GatewayConfig): Promi
       } else if (hooks.SessionStart) {
         lines.push("WARN hook-trust: SessionStart hook is configured but not trusted yet — run `codex -p tokenplan` once and approve it");
       } else {
-        lines.push("WARN hook-trust: no SessionStart hook or trust state in the profile");
+        lines.push("PASS hook-trust: no SessionStart hook (the catalog is served by the gateway)");
       }
     } catch (error) {
       lines.push(`FAIL profile: ${p.profile} is not valid TOML (${(error as Error).message})`);

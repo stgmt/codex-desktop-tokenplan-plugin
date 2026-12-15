@@ -8,13 +8,16 @@ export const PROVIDER = "tokenplan";
 export const MARKER = "# Managed by codex-desktop-tokenplan-plugin.";
 
 const HEADER = `${MARKER}
-# tokenplan-codex install sets the provider, catalog and refresh hook here and keeps everything else:
+# tokenplan-codex install sets the provider here and keeps everything else:
 # Codex writes the model you pick, hook trust and project trust into this file too.
 `;
 
 export interface ProfileOptions {
   baseUrl: string;
   catalogPath: string;
+  // Gateway Codex-format catalog endpoint (model_catalog_url). App-server
+  // fetches the provider catalog itself; no local catalog file is configured.
+  catalogUrl: string;
   // Absolute path to the bundled cli.js the provider auth command runs.
   cliPath: string;
   // The refresh command the SessionStart hook runs. Omitted: our hook is removed.
@@ -51,18 +54,41 @@ function withRefreshHook(groups: unknown, command: string | undefined): Table[] 
 // Codex reads <CODEX_HOME>/<profile>.config.toml for `codex -p <profile>`.
 export function applyProfile(existing: Table, options: ProfileOptions): Table {
   const profile: Table = { ...existing };
+  // The profile layer selects our provider for CLI runs. A stale
+  // model_catalog_json pointing at our old local catalog file is dropped:
+  // the catalog now comes from the gateway per provider.
+  profile.model_provider = PROVIDER;
+  if (options.catalogPath && profile.model_catalog_json === options.catalogPath) {
+    delete profile.model_catalog_json;
+  }
   withProvider(profile, options);
   withSessionStartHook(profile, options.refreshCommand);
   return profile;
 }
 
-// Codex Desktop reads <CODEX_HOME>/config.toml, not a CLI profile: the provider
-// must sit at the top level for the model picker to see the catalog, and the
-// SessionStart refresh hook must live there too for Desktop sessions to run it.
-export function applyDesktopConfig(existing: Table, options: ProfileOptions): Table {
-  const config = withProvider({ ...existing }, options);
-  withSessionStartHook(config, options.refreshCommand);
+// Codex Desktop reads <CODEX_HOME>/config.toml. The native provider stays
+// the default: we only add our provider table (the merged picker is the
+// shim's job, see shim/). Footprint of the old install — top-level
+// model_provider/model_catalog_json and our SessionStart hook — is removed
+// when it still carries our previously installed values.
+export function applyDesktopProvider(existing: Table, options: ProfileOptions): Table {
+  const config: Table = { ...existing };
+  if (config.model_provider === PROVIDER) delete config.model_provider;
+  if (options.catalogPath && config.model_catalog_json === options.catalogPath) {
+    delete config.model_catalog_json;
+  }
+  withProvider(config, options);
+  removeRefreshHook(config);
   return config;
+}
+
+function removeRefreshHook(target: Table): void {
+  const hooks = table(target.hooks);
+  const sessionStart = withRefreshHook(hooks.SessionStart, undefined);
+  const { SessionStart: _, ...otherHooks } = hooks;
+  if (sessionStart.length > 0) target.hooks = { ...otherHooks, SessionStart: sessionStart };
+  else if (Object.keys(otherHooks).length > 0) target.hooks = otherHooks;
+  else delete target.hooks;
 }
 
 function withSessionStartHook(target: Table, refreshCommand: string | undefined): void {
@@ -78,6 +104,7 @@ function providerTable(options: ProfileOptions): Table {
   return {
     name: "Tokenplan",
     base_url: options.baseUrl,
+    model_catalog_url: options.catalogUrl,
     wire_api: "responses",
     requires_openai_auth: false,
     auth: { command: "node", args: [options.cliPath, "auth"] },
@@ -85,8 +112,6 @@ function providerTable(options: ProfileOptions): Table {
 }
 
 function withProvider(target: Table, options: ProfileOptions): Table {
-  target.model_provider = PROVIDER;
-  target.model_catalog_json = options.catalogPath;
   target.model_providers = {
     ...table(target.model_providers),
     [PROVIDER]: providerTable(options),
@@ -116,12 +141,14 @@ export function restoreDesktopConfig(current: Table, original: Table, installed:
     else delete restored[PROVIDER];
     if (Object.keys(restored).length > 0) config.model_providers = restored;
     else delete config.model_providers;
-    if (active) restoreKey("model_provider");
   }
 
+  // Top level: only values that are still ours (old installs, or a default
+  // the user later switched to Tokenplan in Desktop settings) return to the
+  // pre-install original. A later foreign selection stays untouched.
+  if (active) restoreKey("model_provider");
   if (current.model_catalog_json === installed.catalogPath) {
-    if (active && ours) restoreKey("model_catalog_json");
-    else delete config.model_catalog_json; // Do not attach the old catalog to a different provider.
+    restoreKey("model_catalog_json");
   }
 
   const hooks = table(config.hooks);
