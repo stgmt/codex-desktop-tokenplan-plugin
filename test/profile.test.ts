@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  applyDesktopConfig,
+  applyDesktopProvider,
   applyProfile,
   isManaged,
   parseProfile,
@@ -13,6 +13,7 @@ import {
 const options = {
   baseUrl: "https://tokenplan.aipomogator.ru/v1",
   catalogPath: "/home/u/.codex/tokenplan/models.json",
+  catalogUrl: "https://tokenplan.aipomogator.ru/v1/codex/models",
   cliPath: "/pkg/dist/cli.js",
   refreshCommand: "node '/pkg/dist/cli.js' refresh --hook --codex-home '/home/u/.codex'",
 };
@@ -22,7 +23,8 @@ test("a new profile selects the provider, catalog and auth command, and refreshe
   const text = renderProfile(applyProfile({}, options));
   assert.ok(isManaged(text));
   assert.match(text, /model_provider = "tokenplan"/);
-  assert.match(text, /model_catalog_json = "\/home\/u\/\.codex\/tokenplan\/models\.json"/);
+  assert.match(text, /model_catalog_url = "https:\/\/tokenplan\.aipomogator\.ru\/v1\/codex\/models"/);
+  assert.ok(!text.includes("model_catalog_json"));
   assert.match(text, /wire_api = "responses"/);
   assert.match(text, /requires_openai_auth = false/);
   assert.match(text, /command = "node"/);
@@ -30,11 +32,11 @@ test("a new profile selects the provider, catalog and auth command, and refreshe
   // smol-toml parses into null-prototype objects; normalize before comparing.
   assert.deepEqual(JSON.parse(JSON.stringify(parseProfile(text))), {
     model_provider: "tokenplan",
-    model_catalog_json: "/home/u/.codex/tokenplan/models.json",
     model_providers: {
       tokenplan: {
         name: "Tokenplan",
         base_url: "https://tokenplan.aipomogator.ru/v1",
+        model_catalog_url: "https://tokenplan.aipomogator.ru/v1/codex/models",
         wire_api: "responses",
         requires_openai_auth: false,
         auth: { command: "node", args: ["/pkg/dist/cli.js", "auth"] },
@@ -65,7 +67,8 @@ test("reinstalling keeps what Codex and the user wrote", () => {
   const profile = applyProfile(codexWrote, options);
   assert.equal(profile.model, "tp-model-1");
   assert.equal(profile.model_reasoning_effort, "high");
-  assert.equal(profile.model_catalog_json, options.catalogPath);
+  // A foreign catalog path is not ours: left alone. Ours is dropped (gateway catalog).
+  assert.equal(profile.model_catalog_json, "/old/models.json");
   assert.deepEqual(profile.projects, codexWrote.projects);
   assert.deepEqual(profile.features, { hooks: true, goals: true });
   const hooks = profile.hooks as typeof codexWrote.hooks;
@@ -77,6 +80,7 @@ test("reinstalling keeps what Codex and the user wrote", () => {
   assert.deepEqual((profile.model_providers as Record<string, unknown>).tokenplan, {
     name: "Tokenplan",
     base_url: options.baseUrl,
+    model_catalog_url: options.catalogUrl,
     wire_api: "responses",
     requires_openai_auth: false,
     auth: { command: "node", args: [options.cliPath, "auth"] },
@@ -112,15 +116,16 @@ test("a file without the marker is not ours", () => {
 });
 
 
-test('desktop config gets the provider, the refresh hook and loses only our keys on remove', () => {
+test('desktop config gains only the provider table and keeps the native default', () => {
   const base = { model: 'gpt-x', model_provider: 'openai', model_providers: { openai: { name: 'OpenAI' } } };
-  const withTokenplan = applyDesktopConfig(base, options) as Record<string, any>;
-  assert.equal(withTokenplan.model_provider, 'tokenplan');
-  assert.equal(withTokenplan.model_catalog_json, options.catalogPath);
+  const withTokenplan = applyDesktopProvider(base, options) as Record<string, any>;
+  assert.equal(withTokenplan.model_provider, 'openai');
+  assert.equal(withTokenplan.model_catalog_json, undefined);
   assert.deepEqual(withTokenplan.model_providers.openai, { name: 'OpenAI' });
   assert.equal(withTokenplan.model_providers.tokenplan.wire_api, 'responses');
-  assert.equal(withTokenplan.hooks.SessionStart[0].hooks[0].command, options.refreshCommand);
-  assert.equal(withTokenplan.features.hooks, true);
+  assert.equal(withTokenplan.model_providers.tokenplan.model_catalog_url, options.catalogUrl);
+  assert.equal(withTokenplan.hooks, undefined);
+  assert.equal(withTokenplan.features, undefined);
 
   const cleaned = restoreDesktopConfig(withTokenplan, base, options) as Record<string, any>;
   assert.equal(cleaned.model_provider, 'openai');
@@ -130,13 +135,29 @@ test('desktop config gets the provider, the refresh hook and loses only our keys
   assert.equal(cleaned.model, 'gpt-x');
 });
 
+test('desktop install migrates away the old global takeover and our hook', () => {
+  const oldInstall = {
+    model: 'gpt-x',
+    model_provider: 'tokenplan',
+    model_catalog_json: options.catalogPath,
+    hooks: { SessionStart: [{ hooks: [ours] }] },
+  };
+  const migrated = applyDesktopProvider(oldInstall, options) as Record<string, any>;
+  assert.equal(migrated.model_provider, undefined);
+  assert.equal(migrated.model_catalog_json, undefined);
+  assert.equal(migrated.hooks, undefined);
+  assert.equal(migrated.model, 'gpt-x');
+  assert.equal(migrated.model_providers.tokenplan.model_catalog_url, options.catalogUrl);
+});
+
 test('desktop config keeps a foreign SessionStart hook and removes only ours', () => {
   const foreign = { type: 'command', command: 'echo keep me' };
   const base = { hooks: { SessionStart: [{ hooks: [foreign] }] } };
-  const withTokenplan = applyDesktopConfig(base, options) as Record<string, any>;
-  assert.equal(withTokenplan.hooks.SessionStart.length, 2);
-  assert.deepEqual(withTokenplan.hooks.SessionStart[0].hooks, [foreign]);
-  assert.deepEqual(withTokenplan.hooks.SessionStart[1].hooks, [{ type: 'command', command: options.refreshCommand, timeout: 15 }]);
+  const withTokenplan = applyDesktopProvider(base, options) as Record<string, any>;
+  assert.deepEqual(withTokenplan.hooks.SessionStart, [{ hooks: [foreign] }]);
+  const withOurs = { hooks: { SessionStart: [{ hooks: [foreign] }, { hooks: [ours] }] } };
+  const migrated = applyDesktopProvider(withOurs, options) as Record<string, any>;
+  assert.deepEqual(migrated.hooks.SessionStart, [{ hooks: [foreign] }]);
   const cleaned = restoreDesktopConfig(withTokenplan, base, options) as Record<string, any>;
   assert.deepEqual(cleaned.hooks.SessionStart, [{ hooks: [foreign] }]);
 });

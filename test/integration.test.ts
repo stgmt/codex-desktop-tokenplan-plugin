@@ -122,7 +122,7 @@ function runCli(codexHome: string, ...args: string[]): Promise<{ code: number; s
 
 function runCliEnv(codexHome: string, args: string[], overrides: Record<string, string>, input = ""): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: codexHome, TOKENPLAN_API_URL: apiBase, TOKENPLAN_NO_BROWSER: "1", TOKENPLAN_NO_HOOK_TRUST: "1", TOKENPLAN_NO_UPDATE_CHECK: "1", ...overrides };
+    const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: codexHome, TOKENPLAN_API_URL: apiBase, TOKENPLAN_NO_BROWSER: "1", TOKENPLAN_NO_HOOK_TRUST: "1", TOKENPLAN_NO_SHIM: "1", TOKENPLAN_NO_UPDATE_CHECK: "1", ...overrides };
     delete env.TOKENPLAN_BASE_URL;
     delete env.TOKENPLAN_API_KEY;
     const child = spawn(process.execPath, [CLI, ...args], { env, stdio: ["pipe", "pipe", "pipe"] });
@@ -145,7 +145,7 @@ test("install (device flow through a bare 429), usage, auth, mcp and uninstall",
     assert.equal(installed.code, 0, installed.stderr);
     assert.ok(!installed.stdout.includes(API_KEY), "install stdout must not contain the api key");
     assert.ok(!installed.stderr.includes(API_KEY), "install stderr must not contain the api key");
-    assert.match(installed.stdout, /needs manual approval/);
+    assert.match(installed.stdout, /Restart Codex Desktop/);
 
     const credentialPath = join(home, "tokenplan", "credential.json");
     assert.ok(existsSync(credentialPath));
@@ -169,10 +169,11 @@ test("install (device flow through a bare 429), usage, auth, mcp and uninstall",
     assert.ok(!profileText.includes(API_KEY), "profile must not contain the api key");
     const profile = parseProfile(profileText);
     assert.equal(profile.model_provider, "tokenplan");
-    assert.equal(profile.model_catalog_json, catalogPath);
+    assert.equal(profile.model_catalog_json, undefined);
     const provider = (profile.model_providers as Record<string, Record<string, unknown>>).tokenplan!;
     assert.equal(provider.wire_api, "responses");
     assert.equal(provider.requires_openai_auth, false);
+    assert.equal(provider.model_catalog_url, `${apiBase}/v1/codex/models`);
     assert.deepEqual(JSON.parse(JSON.stringify(provider.auth)), { command: "node", args: [CLI, "auth"] });
 
     const usage = await runCli(home, "usage");
@@ -394,53 +395,38 @@ test("failed reinstall after login restores the previous credential", async () =
   }
 });
 
-test("generated SessionStart hook command refreshes the catalog in the installed home", async () => {
-  const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-hookcmd-"));
-  const otherHome = mkdtempSync(join(tmpdir(), "tokenplan-codex-hookcmd-other-"));
+test("install writes no SessionStart hook; refresh rewrites the catalog file", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-refresh-"));
   try {
     assert.equal((await runCli(home, "install")).code, 0);
     const profile = parseProfile(readFileSync(join(home, "tokenplan.config.toml"), "utf8")) as Record<string, any>;
-    const command = String(profile.hooks.SessionStart[0].hooks[0].command);
-    assert.match(command, /^node '[^']*cli\.js' refresh --hook --codex-home '[^']+'$/, "hook command shape");
-    const tokens = [...command.matchAll(/'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2]!);
+    assert.equal(profile.hooks, undefined);
     modelId = "tp-model-3";
-    const res = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
-      const child = spawn(tokens[0]!, tokens.slice(1), {
-        env: { ...process.env, CODEX_HOME: otherHome, TOKENPLAN_API_URL: apiBase, TOKENPLAN_NO_UPDATE_CHECK: "1" },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      let stdout = "";
-      let stderr = "";
-      child.stdout.setEncoding("utf8");
-      child.stderr.setEncoding("utf8");
-      child.stdout.on("data", (c: string) => (stdout += c));
-      child.stderr.on("data", (c: string) => (stderr += c));
-      child.on("error", reject);
-      child.on("close", (code) => resolve({ code: code ?? -1, stdout, stderr }));
-    });
+    const res = await runCli(home, "refresh");
     assert.equal(res.code, 0, res.stderr);
-    assert.ok(readFileSync(join(home, "tokenplan", "models.json"), "utf8").includes("tp-model-3"), "--codex-home must target the installed home, not the env default");
+    assert.ok(readFileSync(join(home, "tokenplan", "models.json"), "utf8").includes("tp-model-3"), "refresh must rewrite the catalog in the installed home");
   } finally {
     modelId = "tp-model-1";
     rmSync(home, { recursive: true, force: true });
-    rmSync(otherHome, { recursive: true, force: true });
   }
 });
 
-test("Desktop install adds the SessionStart hook to config.toml and uninstall removes it", async () => {
-  const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-hook-desktop-"));
+test("Desktop install adds only the provider table; uninstall removes only it", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-desktop-"));
   const path = join(home, "config.toml");
   try {
     writeFileSync(path, 'model_provider = "original"\n');
     const installed = await runCliEnv(home, ["install", "--paste"], {}, API_KEY + "\n");
     assert.equal(installed.code, 0, installed.stderr);
     const config = parseProfile(readFileSync(path, "utf8")) as Record<string, any>;
-    const command = String(config.hooks.SessionStart[0].hooks[0].command);
-    assert.match(command, /refresh --hook --codex-home/);
+    assert.equal(config.model_provider, "original", "native default must stay untouched");
+    assert.equal(config.model_catalog_json, undefined);
+    assert.equal(config.hooks, undefined);
+    assert.equal(config.model_providers.tokenplan.model_catalog_url, `${apiBase}/v1/codex/models`);
     const removed = await runCli(home, "uninstall");
     assert.equal(removed.code, 0, removed.stderr);
     const after = parseProfile(readFileSync(path, "utf8")) as Record<string, any>;
-    assert.equal(after.hooks, undefined);
+    assert.equal(after.model_providers, undefined);
     assert.equal(after.model_provider, "original");
   } finally {
     rmSync(home, { recursive: true, force: true });
@@ -475,6 +461,10 @@ test("Desktop uninstall keeps a later provider selection and its catalog", async
     writeFileSync(path, 'model_provider = "original"\nmodel_catalog_json = "original.json"\n');
     const installed = await runCliEnv(home, ["install", "--paste", "--no-hook"], {}, API_KEY + "\n");
     assert.equal(installed.code, 0, installed.stderr);
+    // Install must not touch the pre-existing top-level keys at all.
+    const afterInstall = parseProfile(readFileSync(path, "utf8")) as Record<string, any>;
+    assert.equal(afterInstall.model_provider, "original");
+    assert.equal(afterInstall.model_catalog_json, "original.json");
     writeFileSync(path, readFileSync(path, "utf8")
       .replace(/^model_provider = .*$/m, 'model_provider = "later"')
       .replace(/^model_catalog_json = .*$/m, 'model_catalog_json = "my-tokenplan-notes.json"')
@@ -636,78 +626,5 @@ test("install --paste with immediate EOF fails and stores nothing", async () => 
     assert.equal(existsSync(join(home, "tokenplan", "credential.json")), false);
   } finally {
     rmSync(home, { recursive: true, force: true });
-  }
-});
-
-function writeFakeCodex(mode: "ok" | "exit"): { dir: string; logPath: string; scriptPath: string } {
-  const dir = mkdtempSync(join(tmpdir(), "fake-codex-"));
-  const logPath = join(dir, "log.jsonl");
-  const scriptPath = join(dir, "fake-codex.mjs");
-  const src = [
-    'import { appendFileSync } from "node:fs";',
-    'import { createInterface } from "node:readline";',
-    'const log = (v) => appendFileSync(process.env.FAKE_CODEX_LOG, JSON.stringify(v) + "\\n");',
-    'log({ event: "start", codexHome: process.env.CODEX_HOME ?? null });',
-    'if (process.env.FAKE_CODEX_MODE === "exit") { log({ event: "exit" }); process.exit(1); }',
-    "const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });",
-    "for await (const line of rl) {",
-    "  if (!line.trim()) continue;",
-    "  const msg = JSON.parse(line);",
-    '  log({ event: "msg", method: msg.method ?? null, id: msg.id ?? null, params: msg.params ?? null });',
-    '  if (msg.method === "initialize") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");',
-    '  else if (msg.method === "hooks/list") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { hooks: [{ key: "C:\\\\x\\\\config.toml:session_start:0:0", trustedHash: "abc123hash", command: "node tokenplan refresh --hook" }] } }) + "\\n");',
-    '  else if (msg.method === "config/value/write") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");',
-    "}",
-    "",
-  ].join("\n");
-  writeFileSync(scriptPath, src);
-  return { dir, logPath, scriptPath };
-}
-
-test("install trusts the SessionStart hook through the app-server RPC", async () => {
-  const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-trust-"));
-  const fake = writeFakeCodex("ok");
-  try {
-    const res = await runCliEnv(home, ["install"], {
-      TOKENPLAN_NO_HOOK_TRUST: "0",
-      TOKENPLAN_CODEX_COMMAND: process.execPath,
-      TOKENPLAN_CODEX_ARGS: JSON.stringify([fake.scriptPath, "app-server"]),
-      FAKE_CODEX_LOG: fake.logPath,
-      FAKE_CODEX_MODE: "ok",
-    });
-    assert.equal(res.code, 0, res.stderr);
-    assert.match(res.stdout, /Hook trust: trusted/);
-    const events = readFileSync(fake.logPath, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, any>);
-    const start = events.find((e) => e.event === "start");
-    assert.equal(start?.codexHome, home, "trust RPC must run against the installed CODEX_HOME");
-    const methods = events.map((e) => e.method);
-    assert.ok(methods.indexOf("notifications/initialized") >= 0 && methods.indexOf("notifications/initialized") < methods.indexOf("hooks/list"), "initialized must precede hooks/list");
-    const write = events.find((e) => e.method === "config/value/write");
-    assert.ok(write, "config/value/write must be sent");
-    assert.equal(write.params.keyPath, 'hooks.state."C:\\\\x\\\\config.toml:session_start:0:0"');
-    assert.equal(write.params.value.trusted_hash, "abc123hash");
-    assert.equal(write.params.mergeStrategy, "replace");
-  } finally {
-    rmSync(home, { recursive: true, force: true });
-    rmSync(fake.dir, { recursive: true, force: true });
-  }
-});
-
-test("install with an exiting fake codex falls back to the manual instruction", async () => {
-  const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-trust-exit-"));
-  const fake = writeFakeCodex("exit");
-  try {
-    const res = await runCliEnv(home, ["install"], {
-      TOKENPLAN_NO_HOOK_TRUST: "0",
-      TOKENPLAN_CODEX_COMMAND: process.execPath,
-      TOKENPLAN_CODEX_ARGS: JSON.stringify([fake.scriptPath, "app-server"]),
-      FAKE_CODEX_LOG: fake.logPath,
-      FAKE_CODEX_MODE: "exit",
-    });
-    assert.equal(res.code, 0, res.stderr);
-    assert.match(res.stdout, /needs manual approval/);
-  } finally {
-    rmSync(home, { recursive: true, force: true });
-    rmSync(fake.dir, { recursive: true, force: true });
   }
 });

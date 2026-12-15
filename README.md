@@ -4,10 +4,16 @@ Tokenplan provider for Codex Desktop: subscription login, catalog, separate usag
 
 This package connects Codex Desktop/CLI to the Tokenplan gateway: it signs
 you in with the gateway device flow (or a pasted key), stores the issued key
-in one credential file, writes the live model catalog and a `tokenplan`
-Codex profile (`wire_api = "responses"`, key delivered by the plugin's `auth`
-command), and exposes Tokenplan usage as an MCP tool (`tokenplan_usage`)
-plus a `tokenplan_doctor` check.
+in one credential file, adds a `tokenplan` provider (`wire_api = "responses"`,
+key delivered by the plugin's `auth` command, catalog served by the gateway
+itself) and a `tokenplan` Codex profile, and exposes Tokenplan usage as an
+MCP tool (`tokenplan_usage`) plus a `tokenplan_doctor` check.
+
+Your native ChatGPT login stays the default. A small local shim (pointed to
+by the user environment variable `CODEX_CLI_PATH`) merges Tokenplan models
+into the Desktop model picker next to the native ones and routes a new chat
+to the provider of the model you picked; subscription traffic itself stays
+inside the genuine Codex binary.
 
 ## Install
 
@@ -30,15 +36,20 @@ plus a `tokenplan_doctor` check.
    before anything is stored; on failure nothing is written (a just-issued
    device key is revoked again to free the slot).
 
-3. Start Codex with the profile: `codex -p tokenplan`.
+3. Restart Codex Desktop. Tokenplan models now sit in the same model
+   picker as native ChatGPT models: pick one in a new chat and the chat
+   runs on Tokenplan; native chats are untouched. A thread keeps the
+   provider it started with — switching providers applies to new chats.
 
-Setup also installs a SessionStart hook that refreshes the model catalog.
-It tries to trust the hook programmatically via `codex app-server`; if that
-fails it prints the manual step: run `codex -p tokenplan` once and approve
-the SessionStart hook. Install always prints an explicit `Hook trust:` line
-before the final `Start Codex with: codex -p tokenplan` instruction — one of
-`trusted`, `needs manual approval`, or `no SessionStart hook installed
-(--no-hook)`.
+On Windows, setup also copies the merged-picker shim (`shim/codex.exe`
+from this bundle) to `~/.codex/tokenplan/shim/` and sets the user
+environment variable `CODEX_CLI_PATH` to that directory. If
+`CODEX_CLI_PATH` already points somewhere else, setup leaves it unchanged
+and tells you. `--no-shim` skips this step (the provider still works per
+chat via the `tokenplan` profile). Uninstall removes the variable again
+when it still points at our shim.
+
+Start Codex CLI with the profile: `codex -p tokenplan`.
 
 ## Commands
 
@@ -47,11 +58,11 @@ or the `tokenplan-codex` bin):
 
 | Command | What it does |
 | --- | --- |
-| `install` / `setup` | Device login (or `--paste`), validate key, store credential, write catalog + `tokenplan` profile, install hook |
+| `install` / `setup` | Device login (or `--paste`), validate key, store credential, write catalog + `tokenplan` profile + provider table (native default untouched), install merged-picker shim on Windows (`--no-shim` opts out) |
 | `refresh` | Rewrite `~/.codex/tokenplan/models.json` from `GET /v1/models` (fail-closed: an empty/failed fetch never overwrites a good catalog) and check for a newer release tag (stderr notice only) |
-| `uninstall` | Restore the pre-install `tokenplan.config.toml` from `.bak` when one exists (otherwise remove the profile), roll back unchanged Tokenplan settings in Desktop's `config.toml` without restoring the whole file, and remove credentials and catalog |
+| `uninstall` | Restore the pre-install `tokenplan.config.toml` from `.bak` when one exists (otherwise remove the profile), roll back unchanged Tokenplan settings in Desktop's `config.toml` without restoring the whole file, remove the shim and its `CODEX_CLI_PATH`, and remove credentials and catalog |
 | `usage [--json]` | Print subscription usage. Weekly usage is shown honestly as a percent of the **monthly** limit with its weekly cap (50%) |
-| `doctor` | PASS/WARN/FAIL checks: credential file, key validation, profile, hook trust state |
+| `doctor` | PASS/WARN/FAIL checks: credential file, key validation, profile |
 | `auth` | Print the stored api_key to stdout — this is the Codex provider auth command; the key is printed nowhere else |
 | `mcp` | Stdio MCP server with `tokenplan_usage` and `tokenplan_doctor` tools |
 
@@ -72,6 +83,10 @@ Files written under `$CODEX_HOME`:
 - `tokenplan/credential.json` — `{version, api_key, token_id, device_label, gateway_base}`,
   owner-only (`0600`, directory `0700`) where the OS supports it
 - `tokenplan/models.json` — Codex model catalog mapped from `GET /v1/models`
+  (kept fresh by `refresh`; the configured catalog itself is served by the
+  gateway at `<base_url>/codex/models`)
+- `tokenplan/shim/codex.exe` — merged-picker shim copy (Windows), pointed to
+  by the user `CODEX_CLI_PATH` variable
 - `tokenplan.config.toml` — the `tokenplan` profile (previous file backed up to `.bak`)
 - `tokenplan.config.toml.bak` — backup of the previous profile, if any
 
@@ -82,7 +97,10 @@ This directory will become the standalone public repository
 repository's root:
 
 - `src/` — installer sources (`cli.ts` entry, gateway client, profile
-  writer, catalog mapper, credential store, hook trust, MCP server)
+  writer, catalog mapper, credential store, MCP server)
+- `shim/` — merged-picker shim sources (`main.go`) and the built Windows
+  binary (`codex.exe`, copied into the plugin package by the build;
+  rebuild with `go build` inside `shim/`)
 - `dist/cli.js` — committed bundled CLI (also copied by the build into
   `plugins/codex-desktop-tokenplan/dist/cli.js`)
 - `plugins/codex-desktop-tokenplan/` — the Codex plugin package
