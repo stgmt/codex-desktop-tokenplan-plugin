@@ -298,7 +298,7 @@ func fetchUsageBanner() (usageBanner, error) {
 		return usageBanner{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+cred.APIKey)
-	req.Header.Set("User-Agent", "tokenplan-shim/1.3.2")
+	req.Header.Set("User-Agent", "tokenplan-shim/1.3.3")
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -403,6 +403,7 @@ type shimServer struct {
 	bannerSeen   map[string]bool // thread ids already bannered this session
 	lastBanner   time.Time       // time of the last usage banner emitted
 	forkSeq      int
+	forkPending  int // thread/fork requests in flight (suppress fork thread/started)
 
 	aliasesPath string
 }
@@ -535,8 +536,14 @@ func (s *shimServer) resolveThread(guiID, intendedModel string, allowFork bool) 
 	if !switchable(provider, target) {
 		return realID, provider
 	}
+	s.mu.Lock()
+	s.forkPending++
+	s.mu.Unlock()
 	newReal, ok := s.forkThread(realID, target, intendedModel)
 	if !ok {
+		s.mu.Lock()
+		s.forkPending--
+		s.mu.Unlock()
 		logf("fork-alias: fork failed gui=%s target=%s model=%s; forwarding unchanged", guiID, target, intendedModel)
 		return realID, provider
 	}
@@ -549,6 +556,9 @@ func (s *shimServer) resolveThread(guiID, intendedModel string, allowFork bool) 
 	if err := s.saveAliases(); err != nil {
 		logf("fork-alias: persist failed: %v", err)
 	}
+	s.mu.Lock()
+	s.forkPending--
+	s.mu.Unlock()
 	logf("fork-alias: gui %s -> real %s provider %s (model %s)", guiID, newReal, target, intendedModel)
 	return newReal, target
 }
@@ -946,17 +956,33 @@ func (s *shimServer) settingsUpdateLine(line []byte, msg rpcMessage, params map[
 	if guiID == "" {
 		return line
 	}
-	if m := paramString(params, "model"); m != "" {
+	model := paramString(params, "model")
+	if model != "" {
 		s.mu.Lock()
-		s.pendingModel[guiID] = m
+		s.pendingModel[guiID] = model
 		s.mu.Unlock()
 	}
-	realID, _ := s.resolveThread(guiID, "", false)
-	if realID == guiID {
+	realID, provider := s.resolveThread(guiID, "", false)
+	changed := false
+	// A model from another provider must not be applied to the current real
+	// thread: it would leave that thread with an invalid provider/model pair.
+	// The turn/start handler forks the thread with the picked model instead.
+	if model != "" && provider != "" {
+		target := targetProviderFor(model, provider, s.catalog.slugSet())
+		if switchable(provider, target) {
+			delete(params, "model")
+			changed = true
+			logf("settings/update: deferred cross-provider model %s (gui=%s provider=%s)", model, guiID, provider)
+		}
+	}
+	if realID != guiID {
+		b, _ := json.Marshal(realID)
+		params["threadId"] = b
+		changed = true
+	}
+	if !changed {
 		return line
 	}
-	b, _ := json.Marshal(realID)
-	params["threadId"] = b
 	if out := rebuildLine(msg.ID, "thread/settings/update", params); out != nil {
 		return out
 	}
@@ -1006,6 +1032,42 @@ func (s *shimServer) serverLine(line []byte) []byte {
 	var msg rpcMessage
 	if err := json.Unmarshal(line, &msg); err != nil {
 		return line
+	}
+	if msg.Method == "thread/started" {
+		id := ""
+		var started struct {
+			Thread struct {
+				ID string `json:"id"`
+			} `json:"thread"`
+		}
+		if json.Unmarshal(msg.Params, &started) == nil {
+			id = started.Thread.ID
+		}
+		s.mu.Lock()
+		pending := s.forkPending > 0
+		known := false
+		if id != "" {
+			for _, entry := range s.aliases {
+				if entry.Real == id {
+					known = true
+					break
+				}
+				for _, fork := range entry.Forks {
+					if fork == id {
+						known = true
+						break
+					}
+				}
+				if known {
+					break
+				}
+			}
+		}
+		s.mu.Unlock()
+		if pending || (id != "" && known) {
+			logf("thread/started: suppressed fork %s (pending=%v)", id, pending)
+			return nil
+		}
 	}
 	if len(msg.ID) > 0 {
 		key := idKey(msg.ID)
@@ -1227,27 +1289,54 @@ func (s *shimServer) filterThreadList(line []byte, msg rpcMessage) []byte {
 	if len(rev) == 0 {
 		return nil
 	}
+	s.mu.Lock()
+	aliases := make(map[string]aliasEntry, len(s.aliases))
+	for gui, entry := range s.aliases {
+		aliases[gui] = entry
+	}
+	s.mu.Unlock()
 	var result struct {
 		Data []map[string]any `json:"data"`
 	}
 	if err := json.Unmarshal(msg.Result, &result); err != nil {
 		return nil
 	}
-	kept := result.Data[:0]
-	changed := false
-	for _, item := range result.Data {
-		id := ""
+	itemID := func(item map[string]any) string {
 		if v, ok := item["id"].(string); ok {
-			id = v
+			return v
 		}
 		if th, ok := item["thread"].(map[string]any); ok {
 			if v, ok := th["id"].(string); ok {
-				id = v
+				return v
 			}
 		}
+		return ""
+	}
+	byID := make(map[string]map[string]any, len(result.Data))
+	for _, item := range result.Data {
+		if id := itemID(item); id != "" {
+			byID[id] = item
+		}
+	}
+	kept := result.Data[:0]
+	changed := false
+	for _, item := range result.Data {
+		id := itemID(item)
 		if _, isFork := rev[id]; isFork {
 			changed = true
 			continue
+		}
+		// The GUI thread id stays stable, but its metadata must reflect the
+		// current real fork so the sidebar shows the right provider/model.
+		if entry, ok := aliases[id]; ok {
+			if realItem, ok := byID[entry.Real]; ok {
+				for _, field := range []string{"modelProvider", "model", "reasoningEffort", "preview", "updatedAt", "recencyAt", "status"} {
+					if v, ok := realItem[field]; ok {
+						item[field] = v
+						changed = true
+					}
+				}
+			}
 		}
 		kept = append(kept, item)
 	}
