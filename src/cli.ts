@@ -2,7 +2,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -38,6 +38,17 @@ export const SELF_CLI = (() => {
 
 // Merged-picker shim binary shipped next to dist/ (see shim/main.go).
 const SELF_SHIM = join(dirname(SELF_CLI), "..", "shim", "codex.exe");
+
+// A CODEX_CLI_PATH value is ours when it points into our shim directory and
+// names a shim binary we installed (versioned codex-<ver>.exe or the older
+// codex.exe). A foreign CLI override is never touched.
+function isOurShimPath(value: string | null, shimDir: string): boolean {
+  if (value === null) return false;
+  const dir = dirname(value).toLowerCase();
+  if (dir !== shimDir.toLowerCase()) return false;
+  const name = basename(value).toLowerCase();
+  return name === "codex.exe" || /^codex-[\w.-]+\.exe$/.test(name);
+}
 
 export interface Options {
   codexHome: string;
@@ -254,7 +265,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
         shimExePath = dest;
         const current = userEnvValue("CODEX_CLI_PATH");
         const ours = current !== null &&
-          (current.toLowerCase() === dest.toLowerCase() || current.toLowerCase() === shimDir.toLowerCase());
+          (current.toLowerCase() === dest.toLowerCase() || isOurShimPath(current, shimDir));
         if (current !== null && !ours) {
           shimNote = `CODEX_CLI_PATH is already set to ${current}; left unchanged — set it to ${dest} yourself for the merged picker`;
         } else if (userEnvSet("CODEX_CLI_PATH", dest)) {
@@ -360,10 +371,8 @@ async function uninstall(options: Options): Promise<void> {
   }
   if (process.platform === "win32") {
     const shimDir = join(p.tokenplanDir, "shim");
-    const shimExe = join(shimDir, `codex-${VERSION}.exe`);
     const current = userEnvValue("CODEX_CLI_PATH");
-    const ours = current !== null &&
-      (current.toLowerCase() === shimDir.toLowerCase() || current.toLowerCase() === shimExe.toLowerCase());
+    const ours = isOurShimPath(current, shimDir);
     if (ours) {
       if (userEnvSet("CODEX_CLI_PATH", null)) {
         console.log(`removed CODEX_CLI_PATH (${current})`);

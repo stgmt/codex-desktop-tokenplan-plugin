@@ -4,7 +4,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { copyFile, mkdir as mkdir2, readFile as readFile3, rename as rename2, rm, writeFile as writeFile2 } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
-import { dirname as dirname2, join as join2, resolve } from "node:path";
+import { basename, dirname as dirname2, join as join2, resolve } from "node:path";
 import { createInterface as createInterface2 } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual as isDeepStrictEqual2 } from "node:util";
@@ -225,7 +225,7 @@ function toCodexCatalog(payload) {
 }
 
 // src/version.ts
-var VERSION = "1.3.0";
+var VERSION = "1.3.2";
 
 // src/gateway.ts
 var DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
@@ -1719,6 +1719,13 @@ var SELF_CLI = (() => {
   return self.endsWith("cli.js") ? self : resolve(join2(dirname2(self), "..", "dist", "cli.js"));
 })();
 var SELF_SHIM = join2(dirname2(SELF_CLI), "..", "shim", "codex.exe");
+function isOurShimPath(value, shimDir) {
+  if (value === null) return false;
+  const dir = dirname2(value).toLowerCase();
+  if (dir !== shimDir.toLowerCase()) return false;
+  const name = basename(value).toLowerCase();
+  return name === "codex.exe" || /^codex-[\w.-]+\.exe$/.test(name);
+}
 var USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|auth|mcp> [options]
 
   install (setup)  device login (or --paste), validate the key, write the credential,
@@ -1883,7 +1890,7 @@ async function install(options, config) {
         await copyFile(SELF_SHIM, dest);
         shimExePath = dest;
         const current = userEnvValue("CODEX_CLI_PATH");
-        const ours = current !== null && (current.toLowerCase() === dest.toLowerCase() || current.toLowerCase() === shimDir.toLowerCase());
+        const ours = current !== null && (current.toLowerCase() === dest.toLowerCase() || isOurShimPath(current, shimDir));
         if (current !== null && !ours) {
           shimNote = `CODEX_CLI_PATH is already set to ${current}; left unchanged \u2014 set it to ${dest} yourself for the merged picker`;
         } else if (userEnvSet("CODEX_CLI_PATH", dest)) {
@@ -1979,9 +1986,8 @@ async function uninstall(options) {
   }
   if (process.platform === "win32") {
     const shimDir = join2(p.tokenplanDir, "shim");
-    const shimExe = join2(shimDir, `codex-${VERSION}.exe`);
     const current = userEnvValue("CODEX_CLI_PATH");
-    const ours = current !== null && (current.toLowerCase() === shimDir.toLowerCase() || current.toLowerCase() === shimExe.toLowerCase());
+    const ours = isOurShimPath(current, shimDir);
     if (ours) {
       if (userEnvSet("CODEX_CLI_PATH", null)) {
         console.log(`removed CODEX_CLI_PATH (${current})`);

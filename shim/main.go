@@ -7,7 +7,11 @@
 //   - phase 2: when a picked model belongs to another provider than the
 //     thread's, the shim forks the thread with the target provider (resume
 //     refuses provider changes server-side) and aliases the GUI thread id to
-//     the fork, rewriting ids in both directions so the GUI keeps one thread.
+//     the fork, rewriting ids in both directions so the GUI keeps one thread;
+//   - a deterministic usage banner: after initialize and each thread/start
+//     the shim synthesizes a configWarning notification carrying the
+//     Tokenplan usage scale (Desktop renders it as a banner; no model turn
+//     is involved and subscription credentials stay inside the real binary).
 //
 // Subscription credentials stay inside the genuine binary: the shim never
 // sees or presents ChatGPT tokens. Everything else is forwarded as-is;
@@ -243,6 +247,135 @@ func loadCatalogFile() []tpModel {
 	return models
 }
 
+// --- usage banner source (configWarning notification) ---
+
+type usageBanner struct {
+	summary string
+	details string
+}
+
+type usageSource struct {
+	mu        sync.Mutex
+	cached    usageBanner
+	hasValue  bool
+	fetchedAt time.Time
+	nextRetry time.Time
+}
+
+func formatUsagePercent(value float64) string {
+	if value == float64(int64(value)) {
+		return fmt.Sprintf("%.0f", value)
+	}
+	return fmt.Sprintf("%.1f", value)
+}
+
+// fetchUsageBanner reads GET {api_base}/api/client/usage with the plugin
+// credential (never the ChatGPT token). The api base is gateway_base minus
+// its /v1 suffix, or TOKENPLAN_API_URL when set.
+func fetchUsageBanner() (usageBanner, error) {
+	credPath := filepath.Join(codexHome(), "tokenplan", "credential.json")
+	raw, err := os.ReadFile(credPath)
+	if err != nil {
+		return usageBanner{}, err
+	}
+	var cred struct {
+		APIKey      string `json:"api_key"`
+		GatewayBase string `json:"gateway_base"`
+	}
+	if err := json.Unmarshal(raw, &cred); err != nil || strings.TrimSpace(cred.APIKey) == "" {
+		return usageBanner{}, fmt.Errorf("credential unusable")
+	}
+	apiBase := strings.TrimSpace(os.Getenv("TOKENPLAN_API_URL"))
+	if apiBase == "" {
+		apiBase = strings.TrimRight(strings.TrimSpace(cred.GatewayBase), "/")
+		apiBase = strings.TrimSuffix(apiBase, "/v1")
+	}
+	if apiBase == "" {
+		return usageBanner{}, fmt.Errorf("api base unknown")
+	}
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(apiBase, "/")+"/api/client/usage", nil)
+	if err != nil {
+		return usageBanner{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+cred.APIKey)
+	req.Header.Set("User-Agent", "tokenplan-shim/1.3.2")
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return usageBanner{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return usageBanner{}, fmt.Errorf("usage answered %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return usageBanner{}, err
+	}
+	var doc struct {
+		Account struct {
+			Plan string `json:"plan"`
+		} `json:"account"`
+		Weekly struct {
+			UsedPercent  float64 `json:"used_percent"`
+			LimitPercent float64 `json:"limit_percent"`
+			ResetsAt     string  `json:"resets_at"`
+		} `json:"weekly"`
+		Monthly struct {
+			UsedPercent  float64 `json:"used_percent"`
+			LimitPercent float64 `json:"limit_percent"`
+			ResetsAt     string  `json:"resets_at"`
+		} `json:"monthly"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return usageBanner{}, err
+	}
+	week := fmt.Sprintf("неделя %s%% (потолок %s%% от месячного лимита)", formatUsagePercent(doc.Weekly.UsedPercent), formatUsagePercent(doc.Weekly.LimitPercent))
+	month := fmt.Sprintf("месяц %s%%", formatUsagePercent(doc.Monthly.UsedPercent))
+	summary := "Tokenplan usage: " + week + " · " + month
+	details := "Расход Tokenplan отдельный от ChatGPT. "
+	if doc.Account.Plan != "" {
+		details += "План: " + doc.Account.Plan + ". "
+	}
+	if doc.Weekly.ResetsAt != "" {
+		details += "Сброс недели: " + shortDate(doc.Weekly.ResetsAt) + ". "
+	}
+	if doc.Monthly.ResetsAt != "" {
+		details += "Сброс месяца: " + shortDate(doc.Monthly.ResetsAt) + "."
+	}
+	return usageBanner{summary: summary, details: strings.TrimSpace(details)}, nil
+}
+
+func shortDate(value string) string {
+	if len(value) >= 10 {
+		return value[:10]
+	}
+	return value
+}
+
+func (s *usageSource) get() (usageBanner, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if s.hasValue && now.Sub(s.fetchedAt) < 5*time.Minute {
+		return s.cached, true
+	}
+	if now.Before(s.nextRetry) {
+		return s.cached, s.hasValue
+	}
+	banner, err := fetchUsageBanner()
+	if err != nil {
+		logf("usage banner: fetch failed: %v", err)
+		s.nextRetry = now.Add(time.Minute)
+		return s.cached, s.hasValue
+	}
+	s.cached = banner
+	s.hasValue = true
+	s.fetchedAt = now
+	logf("usage banner: fetched (%s)", banner.summary)
+	return s.cached, true
+}
+
 // --- fork-aliasing state ---
 
 type aliasEntry struct {
@@ -253,8 +386,10 @@ type aliasEntry struct {
 
 type shimServer struct {
 	catalog *catalogSource
+	usage   *usageSource
 	stdin   io.WriteCloser
 	writeMu sync.Mutex
+	outMu   sync.Mutex
 
 	mu           sync.Mutex
 	aliases      map[string]aliasEntry // GUI thread id -> current real thread
@@ -263,6 +398,10 @@ type shimServer struct {
 	pendingMerge map[string]bool       // request id -> merge tokenplan models into model/list
 	pendingList  map[string]bool       // request id -> filter fork doubles from thread/list
 	pendingShim  map[string]chan []byte
+	initIDs      map[string]bool // initialize request ids awaiting a response
+	startIDs     map[string]bool // thread/start request ids awaiting a response
+	bannerSeen   map[string]bool // thread ids already bannered this session
+	lastBanner   time.Time       // time of the last usage banner emitted
 	forkSeq      int
 
 	aliasesPath string
@@ -271,12 +410,16 @@ type shimServer struct {
 func newShimServer(catalog *catalogSource) *shimServer {
 	s := &shimServer{
 		catalog:      catalog,
+		usage:        &usageSource{},
 		aliases:      map[string]aliasEntry{},
 		providers:    map[string]string{},
 		pendingModel: map[string]string{},
 		pendingMerge: map[string]bool{},
 		pendingList:  map[string]bool{},
 		pendingShim:  map[string]chan []byte{},
+		initIDs:      map[string]bool{},
+		startIDs:     map[string]bool{},
+		bannerSeen:   map[string]bool{},
 		aliasesPath:  filepath.Join(codexHome(), "tokenplan", "shim-aliases.json"),
 	}
 	s.loadAliases()
@@ -619,7 +762,7 @@ func main() {
 			line, err := reader.ReadBytes('\n')
 			if len(line) > 0 {
 				if out := server.serverLine(line); out != nil {
-					os.Stdout.Write(out)
+					server.emitToClient(out)
 				}
 			}
 			if err != nil {
@@ -655,13 +798,21 @@ func (s *shimServer) clientLine(line []byte) []byte {
 	switch msg.Method {
 	case "model/list":
 		if len(msg.ID) > 0 {
-			mergeable := true
-			if p := paramString(params, "modelProvider"); p != "" && p != openaiProviderID {
-				mergeable = false
-			}
+			provider := paramString(params, "modelProvider")
+			// Every Tokplan-capable picker must show the same merged list:
+			// native ChatGPT models plus Tokenplan models. When Desktop asks
+			// for the tokenplan provider (a Tokenplan thread), fetch the
+			// native catalog from the real server and merge Tokenplan into it.
+			mergeable := provider == "" || provider == openaiProviderID || provider == tokenplanProviderID
 			s.mu.Lock()
 			s.pendingMerge[idKey(msg.ID)] = mergeable
 			s.mu.Unlock()
+			if provider == tokenplanProviderID {
+				params["modelProvider"] = json.RawMessage(`"openai"`)
+				if out := rebuildLine(msg.ID, "model/list", params); out != nil {
+					return out
+				}
+			}
 		}
 		return line
 	case "thread/list":
@@ -671,7 +822,22 @@ func (s *shimServer) clientLine(line []byte) []byte {
 			s.mu.Unlock()
 		}
 		return line
+	case "initialize":
+		if len(msg.ID) > 0 {
+			s.mu.Lock()
+			s.initIDs[idKey(msg.ID)] = true
+			s.mu.Unlock()
+		}
+		return line
+	case "initialized", "notifications/initialized":
+		s.emitUsageBannerAsync()
+		return line
 	case "thread/start":
+		if len(msg.ID) > 0 {
+			s.mu.Lock()
+			s.startIDs[idKey(msg.ID)] = true
+			s.mu.Unlock()
+		}
 		return s.threadStartLine(line, msg, params)
 	case "turn/start":
 		return s.turnStartLine(line, msg, params)
@@ -875,6 +1041,14 @@ func (s *shimServer) serverLine(line []byte) []byte {
 		if trackedList {
 			delete(s.pendingList, key)
 		}
+		_, trackedInit := s.initIDs[key]
+		if trackedInit {
+			delete(s.initIDs, key)
+		}
+		_, trackedStart := s.startIDs[key]
+		if trackedStart {
+			delete(s.startIDs, key)
+		}
 		s.mu.Unlock()
 		if trackedMerge && mergeable {
 			if merged := s.mergeModelList(current, msg); merged != nil {
@@ -885,6 +1059,9 @@ func (s *shimServer) serverLine(line []byte) []byte {
 			if filtered := s.filterThreadList(current, msg); filtered != nil {
 				current = filtered
 			}
+		}
+		if (trackedInit || trackedStart) && len(msg.Result) > 0 {
+			s.emitUsageBannerAsync()
 		}
 	}
 	rev := s.reverseAliases()
@@ -908,6 +1085,53 @@ func (s *shimServer) serverLine(line []byte) []byte {
 		}
 	}
 	return current
+}
+
+func (s *shimServer) emitToClient(line []byte) {
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	_, _ = os.Stdout.Write(line)
+}
+
+// emitUsageBannerAsync fetches the Tokenplan usage with the plugin
+// credential (not the ChatGPT token) and sends a synthesized configWarning
+// notification to Desktop. It is deterministic (no model turn) and
+// fail-open: network errors simply produce no banner. Cooldown prevents
+// duplicate banners when Desktop starts several threads at once.
+func (s *shimServer) emitUsageBannerAsync() {
+	go func() {
+		s.mu.Lock()
+		recent := time.Since(s.lastBanner) < 30*time.Second
+		s.mu.Unlock()
+		if recent {
+			return
+		}
+		banner, ok := s.usage.get()
+		if !ok || banner.summary == "" {
+			return
+		}
+		s.mu.Lock()
+		if time.Since(s.lastBanner) < 30*time.Second {
+			s.mu.Unlock()
+			return
+		}
+		s.lastBanner = time.Now()
+		s.mu.Unlock()
+		notification := map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "configWarning",
+			"params": map[string]any{
+				"summary": banner.summary,
+				"details": banner.details,
+			},
+		}
+		raw, err := json.Marshal(notification)
+		if err != nil {
+			return
+		}
+		s.emitToClient(append(raw, '\n'))
+		logf("usage banner: emitted configWarning")
+	}()
 }
 
 func (s *shimServer) mergeModelList(line []byte, msg rpcMessage) []byte {
