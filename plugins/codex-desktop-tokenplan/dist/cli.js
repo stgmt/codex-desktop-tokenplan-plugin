@@ -2,9 +2,9 @@
 
 // src/cli.ts
 import { existsSync, realpathSync } from "node:fs";
-import { copyFile, mkdir as mkdir2, readFile as readFile3, rename as rename2, rm, writeFile as writeFile2 } from "node:fs/promises";
+import { copyFile, mkdir as mkdir3, readFile as readFile4, rename as rename2, rm as rm2, writeFile as writeFile3 } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
-import { basename, dirname as dirname2, join as join2, resolve } from "node:path";
+import { basename, dirname as dirname2, join as join3, resolve } from "node:path";
 import { createInterface as createInterface2 } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual as isDeepStrictEqual2 } from "node:util";
@@ -67,8 +67,50 @@ async function writeCredential(path, credential) {
 }
 var INSTALL_HINT = "run install first: node dist/cli.js install";
 
+// src/usage-prompt.ts
+import { mkdir as mkdir2, readFile as readFile2, rm, writeFile as writeFile2 } from "node:fs/promises";
+import { join as join2 } from "node:path";
+var USAGE_PROMPT_MARKER = 'x-tokenplan-managed: "tokenplanusage-v1"';
+var USAGE_PROMPT_CONTENT = `---
+description: Show Tokenplan subscription usage (week/month limits and reset dates)
+${USAGE_PROMPT_MARKER}
+---
+Call the Tokenplan MCP tool \`tokenplan_usage\` now and show its returned text to the user verbatim. Use only the Tokenplan usage tool; do not use built-in Codex usage or invent values.
+`;
+function usagePromptPath(codexHome) {
+  return join2(codexHome, "prompts", "tokenplanusage.md");
+}
+async function installUsagePrompt(codexHome) {
+  const path = usagePromptPath(codexHome);
+  let existing = null;
+  try {
+    existing = await readFile2(path, "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  if (existing !== null && !existing.includes(USAGE_PROMPT_MARKER)) {
+    return "kept-foreign";
+  }
+  await mkdir2(join2(codexHome, "prompts"), { recursive: true });
+  await writeFile2(path, USAGE_PROMPT_CONTENT, { mode: 420 });
+  return existing === null ? "installed" : "updated";
+}
+async function removeUsagePrompt(codexHome) {
+  const path = usagePromptPath(codexHome);
+  let existing;
+  try {
+    existing = await readFile2(path, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return "absent";
+    throw error;
+  }
+  if (!existing.includes(USAGE_PROMPT_MARKER)) return "kept-foreign";
+  await rm(path, { force: true });
+  return "removed";
+}
+
 // src/doctor.ts
-import { readFile as readFile2 } from "node:fs/promises";
+import { readFile as readFile3 } from "node:fs/promises";
 
 // src/gateway.ts
 import { spawn } from "node:child_process";
@@ -225,7 +267,7 @@ function toCodexCatalog(payload) {
 }
 
 // src/version.ts
-var VERSION = "1.3.4";
+var VERSION = "1.3.5";
 
 // src/gateway.ts
 var DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
@@ -1560,7 +1602,7 @@ async function runDoctor(codexHome, config) {
   }
   let profileText = null;
   try {
-    profileText = await readFile2(p.profile, "utf8");
+    profileText = await readFile3(p.profile, "utf8");
   } catch {
     profileText = null;
   }
@@ -1716,9 +1758,9 @@ var HOOK_TIMEOUT_MS = 5e3;
 var FETCH_TIMEOUT_MS = 15e3;
 var SELF_CLI = (() => {
   const self = fileURLToPath(import.meta.url);
-  return self.endsWith("cli.js") ? self : resolve(join2(dirname2(self), "..", "dist", "cli.js"));
+  return self.endsWith("cli.js") ? self : resolve(join3(dirname2(self), "..", "dist", "cli.js"));
 })();
-var SELF_SHIM = join2(dirname2(SELF_CLI), "..", "shim", "codex.exe");
+var SELF_SHIM = join3(dirname2(SELF_CLI), "..", "shim", "codex.exe");
 function isOurShimPath(value, shimDir) {
   if (value === null) return false;
   const dir = dirname2(value).toLowerCase();
@@ -1784,9 +1826,9 @@ function parseArgs(argv) {
   return { command, options };
 }
 async function writeAtomic(path, text) {
-  await mkdir2(dirname2(path), { recursive: true });
+  await mkdir3(dirname2(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
-  await writeFile2(tmp, text);
+  await writeFile3(tmp, text);
   await rename2(tmp, path);
 }
 function userEnvValue(name) {
@@ -1841,7 +1883,8 @@ async function install(options, config) {
   let shimExePath = null;
   let shimEnvSet = false;
   let shimNote = "";
-  const previousCredential = existsSync(p.credential) ? await readFile3(p.credential, "utf8").catch(() => null) : null;
+  let promptNote = "";
+  const previousCredential = existsSync(p.credential) ? await readFile4(p.credential, "utf8").catch(() => null) : null;
   try {
     models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
     await writeCredential(p.credential, {
@@ -1856,7 +1899,7 @@ async function install(options, config) {
     await writeAtomic(p.catalog, `${JSON.stringify(models.catalog, null, 2)}
 `);
     console.log(`${p.catalog}: ${models.catalog.models.length} models`);
-    const existingText = existsSync(p.profile) ? await readFile3(p.profile, "utf8") : null;
+    const existingText = existsSync(p.profile) ? await readFile4(p.profile, "utf8") : null;
     if (existingText !== null && !isManaged(existingText) && !existsSync(p.profileBak)) {
       await copyFile(p.profile, p.profileBak);
     }
@@ -1870,12 +1913,22 @@ async function install(options, config) {
     };
     const profile = applyProfile(existing, profileOptions);
     await writeAtomic(p.profile, renderProfile(profile));
-    const desktopPath = join2(options.codexHome, "config.toml");
-    const desktopBak = join2(options.codexHome, "config.toml.bak-tokenplan");
-    const desktopText = existsSync(desktopPath) ? await readFile3(desktopPath, "utf8") : null;
+    const desktopPath = join3(options.codexHome, "config.toml");
+    const desktopBak = join3(options.codexHome, "config.toml.bak-tokenplan");
+    const desktopText = existsSync(desktopPath) ? await readFile4(desktopPath, "utf8") : null;
     if (desktopText !== null && !existsSync(desktopBak)) await copyFile(desktopPath, desktopBak);
     const desktopExisting = desktopText !== null && desktopText.trim() !== "" ? parseProfile(desktopText) : {};
     await writeAtomic(desktopPath, renderConfig(applyDesktopProvider(desktopExisting, profileOptions)));
+    try {
+      const promptResult = await installUsagePrompt(options.codexHome);
+      if (promptResult === "kept-foreign") {
+        promptNote = `usage prompt ${usagePromptPath(options.codexHome)} is foreign and was left unchanged`;
+      } else {
+        console.log(`${usagePromptPath(options.codexHome)}: usage slash command /prompts:tokenplanusage`);
+      }
+    } catch (error) {
+      promptNote = `usage prompt install failed (${error.message})`;
+    }
     if (process.platform !== "win32") {
       shimNote = "merged-picker shim is Windows-only; the provider still works per chat";
     } else if (options.noShim || process.env.TOKENPLAN_NO_SHIM === "1") {
@@ -1884,9 +1937,9 @@ async function install(options, config) {
       shimNote = `merged-picker shim binary not found at ${SELF_SHIM}; reinstall the plugin`;
     } else {
       try {
-        const shimDir = join2(p.tokenplanDir, "shim");
-        await mkdir2(shimDir, { recursive: true });
-        const dest = join2(shimDir, `codex-${VERSION}.exe`);
+        const shimDir = join3(p.tokenplanDir, "shim");
+        await mkdir3(shimDir, { recursive: true });
+        const dest = join3(shimDir, `codex-${VERSION}.exe`);
         await copyFile(SELF_SHIM, dest);
         shimExePath = dest;
         const current = userEnvValue("CODEX_CLI_PATH");
@@ -1909,17 +1962,18 @@ async function install(options, config) {
     if (previousCredential !== null) {
       await writeAtomic(p.credential, previousCredential).catch(() => void 0);
     } else if (credentialWritten) {
-      await rm(p.credential, { force: true }).catch(() => void 0);
+      await rm2(p.credential, { force: true }).catch(() => void 0);
     }
     throw error;
   }
   console.log(`${p.profile}: profile "tokenplan", provider tokenplan`);
-  console.log(`${join2(options.codexHome, "config.toml")}: provider tokenplan added; native default unchanged`);
+  console.log(`${join3(options.codexHome, "config.toml")}: provider tokenplan added; native default unchanged`);
   if (shimEnvSet && shimExePath) {
     console.log(`CODEX_CLI_PATH: ${shimExePath} (merged model picker for Codex Desktop)`);
   } else if (shimNote) {
     console.log(shimNote);
   }
+  if (promptNote) console.log(promptNote);
   console.log("\nRestart Codex Desktop to apply the merged picker, then pick a Tokenplan model in a new chat.");
   console.log("Start Codex CLI with: codex -p tokenplan");
 }
@@ -1940,17 +1994,17 @@ async function maybeNotifyUpdate() {
 }
 async function uninstall(options) {
   const p = pathsFor(options.codexHome);
-  const desktopPath = join2(options.codexHome, "config.toml");
-  const desktopBak = join2(options.codexHome, "config.toml.bak-tokenplan");
+  const desktopPath = join3(options.codexHome, "config.toml");
+  const desktopBak = join3(options.codexHome, "config.toml.bak-tokenplan");
   if (existsSync(desktopPath)) {
-    const text = await readFile3(desktopPath, "utf8");
-    const backup = existsSync(desktopBak) ? await readFile3(desktopBak, "utf8") : null;
+    const text = await readFile4(desktopPath, "utf8");
+    const backup = existsSync(desktopBak) ? await readFile4(desktopBak, "utf8") : null;
     const current = text.trim() ? parseProfile(text) : {};
     const original = backup?.trim() ? parseProfile(backup) : {};
     const credential = await readCredential(p.credential);
     let installedCli = SELF_CLI;
     if (existsSync(p.profile)) {
-      const profile = await readFile3(p.profile, "utf8");
+      const profile = await readFile4(p.profile, "utf8");
       if (isManaged(profile)) {
         const parsed = parseProfile(profile);
         const auth2 = table(table(table(parsed.model_providers)[PROVIDER]).auth);
@@ -1973,19 +2027,19 @@ async function uninstall(options) {
       table(restored.model_providers)[PROVIDER],
       table(original.model_providers)[PROVIDER]
     )) {
-      await rm(desktopBak, { force: true });
+      await rm2(desktopBak, { force: true });
     }
   }
   if (existsSync(p.profileBak)) {
     await copyFile(p.profileBak, p.profile);
-    await rm(p.profileBak, { force: true });
+    await rm2(p.profileBak, { force: true });
     console.log(`restored ${p.profile} from ${p.profileBak}`);
   } else {
-    await rm(p.profile, { force: true });
+    await rm2(p.profile, { force: true });
     console.log(`removed ${p.profile}`);
   }
   if (process.platform === "win32") {
-    const shimDir = join2(p.tokenplanDir, "shim");
+    const shimDir = join3(p.tokenplanDir, "shim");
     const current = userEnvValue("CODEX_CLI_PATH");
     const ours = isOurShimPath(current, shimDir);
     if (ours) {
@@ -1997,7 +2051,17 @@ async function uninstall(options) {
     }
   }
   try {
-    await rm(p.tokenplanDir, { recursive: true, force: true });
+    const promptResult = await removeUsagePrompt(options.codexHome);
+    if (promptResult === "removed") {
+      console.log(`removed ${usagePromptPath(options.codexHome)}`);
+    } else if (promptResult === "kept-foreign") {
+      console.log(`kept foreign ${usagePromptPath(options.codexHome)}`);
+    }
+  } catch (error) {
+    console.log(`note: could not remove usage prompt (${error.message})`);
+  }
+  try {
+    await rm2(p.tokenplanDir, { recursive: true, force: true });
     console.log(`removed ${p.tokenplanDir}`);
   } catch (error) {
     console.log(`note: could not remove ${p.tokenplanDir} (${error.message}); close Codex Desktop and remove it manually`);

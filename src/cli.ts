@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
 import { codexHomeOf, effectiveApiBase, effectiveGatewayBase, pathsFor, readCredential, writeCredential, INSTALL_HINT } from "./credential.ts";
+import { installUsagePrompt, removeUsagePrompt, usagePromptPath } from "./usage-prompt.ts";
 import { runDoctor } from "./doctor.ts";
 import {
   deviceStart,
@@ -199,6 +200,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
   let shimExePath: string | null = null;
   let shimEnvSet = false;
   let shimNote = "";
+  let promptNote = "";
   const previousCredential = existsSync(p.credential) ? await readFile(p.credential, "utf8").catch(() => null) : null;
   try {
     models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
@@ -242,6 +244,20 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     if (desktopText !== null && !existsSync(desktopBak)) await copyFile(desktopPath, desktopBak);
     const desktopExisting = desktopText !== null && desktopText.trim() !== "" ? parseProfile(desktopText) : {};
     await writeAtomic(desktopPath, renderConfig(applyDesktopProvider(desktopExisting, profileOptions)));
+
+    // Codex Desktop custom prompt for the usage slash command. Codex shows
+    // custom prompts as /prompts:<file-name>; an arbitrary /tokenplanusage
+    // cannot be registered by a plugin.
+    try {
+      const promptResult = await installUsagePrompt(options.codexHome);
+      if (promptResult === "kept-foreign") {
+        promptNote = `usage prompt ${usagePromptPath(options.codexHome)} is foreign and was left unchanged`;
+      } else {
+        console.log(`${usagePromptPath(options.codexHome)}: usage slash command /prompts:tokenplanusage`);
+      }
+    } catch (error) {
+      promptNote = `usage prompt install failed (${(error as Error).message})`;
+    }
 
     // Merged picker: Desktop spawns its app-server binary through
     // CODEX_CLI_PATH. Point it at our shim copy; the genuine binary and the
@@ -297,6 +313,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
   } else if (shimNote) {
     console.log(shimNote);
   }
+  if (promptNote) console.log(promptNote);
   console.log("\nRestart Codex Desktop to apply the merged picker, then pick a Tokenplan model in a new chat.");
   console.log("Start Codex CLI with: codex -p tokenplan");
 }
@@ -380,6 +397,16 @@ async function uninstall(options: Options): Promise<void> {
         console.log(`note: could not unset CODEX_CLI_PATH (${current}); remove it manually`);
       }
     }
+  }
+  try {
+    const promptResult = await removeUsagePrompt(options.codexHome);
+    if (promptResult === "removed") {
+      console.log(`removed ${usagePromptPath(options.codexHome)}`);
+    } else if (promptResult === "kept-foreign") {
+      console.log(`kept foreign ${usagePromptPath(options.codexHome)}`);
+    }
+  } catch (error) {
+    console.log(`note: could not remove usage prompt (${(error as Error).message})`);
   }
   try {
     await rm(p.tokenplanDir, { recursive: true, force: true });

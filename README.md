@@ -9,6 +9,11 @@ key delivered by the plugin's `auth` command, catalog served by the gateway
 itself) and a `tokenplan` Codex profile, and exposes Tokenplan usage as an
 MCP tool (`tokenplan_usage`) plus a `tokenplan_doctor` check.
 
+Installing also writes `~/.codex/prompts/tokenplanusage.md`. Codex Desktop
+shows it in the slash menu as `/prompts:tokenplanusage`; selecting it asks the
+model to call `tokenplan_usage` and print the result. Codex does not allow a
+plugin to register an arbitrary `/tokenplanusage` slash command.
+
 Your native ChatGPT login stays the default. A small local shim (pointed to
 by the user environment variable `CODEX_CLI_PATH`) merges Tokenplan models
 into the Desktop model picker next to the native ones and routes a new chat
