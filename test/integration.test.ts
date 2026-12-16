@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -122,7 +122,7 @@ function runCli(codexHome: string, ...args: string[]): Promise<{ code: number; s
 
 function runCliEnv(codexHome: string, args: string[], overrides: Record<string, string>, input = ""): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: codexHome, TOKENPLAN_API_URL: apiBase, TOKENPLAN_NO_BROWSER: "1", TOKENPLAN_NO_HOOK_TRUST: "1", TOKENPLAN_NO_SHIM: "1", TOKENPLAN_NO_UPDATE_CHECK: "1", ...overrides };
+    const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: codexHome, TOKENPLAN_API_URL: apiBase, TOKENPLAN_NO_BROWSER: "1", TOKENPLAN_NO_HOOK_TRUST: "1", TOKENPLAN_NO_SHIM: "1", TOKENPLAN_NO_HUD: "1", TOKENPLAN_NO_UPDATE_CHECK: "1", ...overrides };
     delete env.TOKENPLAN_BASE_URL;
     delete env.TOKENPLAN_API_KEY;
     const child = spawn(process.execPath, [CLI, ...args], { env, stdio: ["pipe", "pipe", "pipe"] });
@@ -140,6 +140,12 @@ function runCliEnv(codexHome: string, args: string[], overrides: Record<string, 
 
 test("install (device flow through a bare 429), usage, auth, usage prompt and uninstall", async () => {
   const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-"));
+  // Bundled HUD exe stub next to dist/cli.js (real exe in dev trees is backed
+  // up and restored); install must copy it and tolerate the stub not running.
+  const hudStub = fileURLToPath(new URL("../dist/hud/codex-hud.exe", import.meta.url));
+  const hudStubBackup = existsSync(hudStub) ? readFileSync(hudStub) : null;
+  mkdirSync(join(hudStub, ".."), { recursive: true });
+  writeFileSync(hudStub, Buffer.alloc(0));
   try {
     const installed = await runCli(home, "install");
     assert.equal(installed.code, 0, installed.stderr);
@@ -151,6 +157,9 @@ test("install (device flow through a bare 429), usage, auth, usage prompt and un
     const promptText = readFileSync(promptPath, "utf8");
     assert.match(promptText, /node ".*cli\.js" usage/);
     assert.ok(!/tokenplan_usage|mcp/i.test(promptText), "usage prompt must not rely on MCP");
+    const hudExePath = join(home, "tokenplan", "hud", "codex-hud.exe");
+    assert.ok(existsSync(hudExePath), "bundled HUD exe must be copied by install");
+    assert.match(installed.stdout, /Tokenplan HUD pill installed/);
 
     const credentialPath = join(home, "tokenplan", "credential.json");
     assert.ok(existsSync(credentialPath));
@@ -202,6 +211,8 @@ test("install (device flow through a bare 429), usage, auth, usage prompt and un
     assert.equal(existsSync(promptPath), false);
     assert.equal(existsSync(join(home, "tokenplan")), false);
   } finally {
+    if (hudStubBackup !== null) writeFileSync(hudStub, hudStubBackup);
+    else rmSync(join(hudStub, ".."), { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });
   }
 });

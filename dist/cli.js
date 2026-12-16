@@ -3,7 +3,7 @@
 // src/cli.ts
 import { existsSync, realpathSync } from "node:fs";
 import { copyFile, mkdir as mkdir3, readFile as readFile4, rename as rename2, rm as rm2, writeFile as writeFile3 } from "node:fs/promises";
-import { spawnSync } from "node:child_process";
+import { spawn as spawn2, spawnSync } from "node:child_process";
 import { basename, dirname as dirname2, join as join3, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -272,7 +272,7 @@ function toCodexCatalog(payload) {
 }
 
 // src/version.ts
-var VERSION = "1.3.6";
+var VERSION = "1.3.7";
 
 // src/gateway.ts
 var DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
@@ -1648,6 +1648,7 @@ var SELF_CLI = (() => {
   return self.endsWith("cli.js") ? self : resolve(join3(dirname2(self), "..", "dist", "cli.js"));
 })();
 var SELF_SHIM = join3(dirname2(SELF_CLI), "..", "shim", "codex.exe");
+var SELF_HUD = join3(dirname2(SELF_CLI), "hud", "codex-hud.exe");
 function isOurShimPath(value, shimDir) {
   if (value === null) return false;
   const dir = dirname2(value).toLowerCase();
@@ -1770,6 +1771,7 @@ async function install(options, config) {
   let shimEnvSet = false;
   let shimNote = "";
   let promptNote = "";
+  let hudNote = "";
   const previousCredential = existsSync(p.credential) ? await readFile4(p.credential, "utf8").catch(() => null) : null;
   try {
     models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
@@ -1816,6 +1818,33 @@ async function install(options, config) {
       promptNote = `usage prompt install failed (${error.message})`;
     }
     if (process.platform !== "win32") {
+      hudNote = "HUD pill is Windows-only; the provider still works per chat";
+    } else if (!existsSync(SELF_HUD)) {
+      hudNote = `HUD binary not bundled at ${SELF_HUD}; pill skipped, reinstall the plugin`;
+    } else {
+      try {
+        const hudDir = join3(p.tokenplanDir, "hud");
+        await mkdir3(hudDir, { recursive: true });
+        const hudDest = join3(hudDir, "codex-hud.exe");
+        await copyFile(SELF_HUD, hudDest);
+        if (process.env.TOKENPLAN_NO_HUD === "1") {
+          console.log(`${hudDest}: Tokenplan HUD pill installed (start skipped, TOKENPLAN_NO_HUD=1)`);
+        } else {
+          try {
+            const child = spawn2(hudDest, [], { detached: true, stdio: "ignore", windowsHide: true });
+            child.on("error", () => void 0);
+            child.unref();
+            console.log(`${hudDest}: Tokenplan HUD pill installed and started (restart Codex Desktop if it is already running)`);
+          } catch (spawnError) {
+            hudNote = `HUD pill installed at ${hudDest} but start failed (${spawnError.message})`;
+            console.log(`${hudDest}: Tokenplan HUD pill installed (start failed, see note below)`);
+          }
+        }
+      } catch (error) {
+        hudNote = `HUD pill install failed (${error.message}); the provider still works per chat`;
+      }
+    }
+    if (process.platform !== "win32") {
       shimNote = "merged-picker shim is Windows-only; the provider still works per chat";
     } else if (options.noShim || process.env.TOKENPLAN_NO_SHIM === "1") {
       shimNote = "merged-picker shim skipped (--no-shim)";
@@ -1860,6 +1889,7 @@ async function install(options, config) {
     console.log(shimNote);
   }
   if (promptNote) console.log(promptNote);
+  if (hudNote) console.log(hudNote);
   console.log("\nRestart Codex Desktop to apply the merged picker, then pick a Tokenplan model in a new chat.");
   console.log("Start Codex CLI with: codex -p tokenplan");
 }
@@ -1945,6 +1975,16 @@ async function uninstall(options) {
     }
   } catch (error) {
     console.log(`note: could not remove usage prompt (${error.message})`);
+  }
+  const hudExe = join3(p.tokenplanDir, "hud", "codex-hud.exe");
+  if (existsSync(hudExe)) {
+    try {
+      const stopped = spawnSync(hudExe, ["--stop"], { timeout: 3e4, windowsHide: true });
+      if (stopped.error) throw stopped.error;
+      console.log(`stopped Tokenplan HUD pill (${hudExe})`);
+    } catch (error) {
+      console.log(`note: could not stop Tokenplan HUD pill (${error.message})`);
+    }
   }
   try {
     await rm2(p.tokenplanDir, { recursive: true, force: true });

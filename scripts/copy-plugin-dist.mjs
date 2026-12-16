@@ -12,3 +12,19 @@ if (existsSync(shimSource)) {
   mkdirSync(shimTargetDir, { recursive: true });
   copyFileSync(shimSource, join(shimTargetDir, "codex.exe"));
 }
+// HUD fork exe (hud/ submodule build, DEC-CODEX-HUD-FORK): bundled next to
+// dist/cli.js so the installer can copy and start it. Source precedence:
+// TOKENPLAN_HUD_EXE env, then hud/dist/ (submodule build output).
+const hudCandidates = [
+  process.env.TOKENPLAN_HUD_EXE,
+  join(root, "hud", "dist", "codex-hud.exe"),
+].filter(Boolean);
+const hudSource = hudCandidates.find((candidate) => existsSync(candidate));
+if (hudSource) {
+  const hudRootDist = join(root, "dist", "hud");
+  const hudPluginDist = join(targetDir, "hud");
+  mkdirSync(hudRootDist, { recursive: true });
+  mkdirSync(hudPluginDist, { recursive: true });
+  copyFileSync(hudSource, join(hudRootDist, "codex-hud.exe"));
+  copyFileSync(hudSource, join(hudPluginDist, "codex-hud.exe"));
+}

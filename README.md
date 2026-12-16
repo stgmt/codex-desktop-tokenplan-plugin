@@ -13,6 +13,12 @@ Installing also writes `~/.codex/prompts/tokenplanusage.md`. Codex Desktop
 shows it in the slash menu as `/prompts:tokenplanusage`; selecting it asks the
 model to run the bundled `usage` CLI command and print the result. Codex does
 not allow a plugin to register an arbitrary `/tokenplanusage` slash command.
+When the bundled HUD exe is present (`dist/hud/codex-hud.exe`, built from the
+`hud/` submodule fork), install also copies it to `~/.codex/tokenplan/hud/`
+and starts it detached: the HUD daemon launches Codex Desktop with CDP and
+injects only the Russian Tokenplan pill in chat (no top bar). Set
+`TOKENPLAN_NO_HUD=1` to copy without starting. Uninstall stops the HUD pill
+ (`--stop`) before removing Tokenplan files.
 
 Your native ChatGPT login stays the default. A small local shim (pointed to
 by the user environment variable `CODEX_CLI_PATH`) merges Tokenplan models

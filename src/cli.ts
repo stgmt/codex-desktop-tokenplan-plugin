@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { existsSync, realpathSync } from "node:fs";
 import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -38,6 +38,10 @@ export const SELF_CLI = (() => {
 
 // Merged-picker shim binary shipped next to dist/ (see shim/main.go).
 const SELF_SHIM = join(dirname(SELF_CLI), "..", "shim", "codex.exe");
+
+// HUD fork binary shipped next to dist/ (hud/ submodule build, DEC-CODEX-HUD-FORK):
+// pill-only Russian Tokenplan usage HUD injected into Codex Desktop via CDP.
+const SELF_HUD = join(dirname(SELF_CLI), "hud", "codex-hud.exe");
 
 // A CODEX_CLI_PATH value is ours when it points into our shim directory and
 // names a shim binary we installed (versioned codex-<ver>.exe or the older
@@ -199,6 +203,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
   let shimEnvSet = false;
   let shimNote = "";
   let promptNote = "";
+  let hudNote = "";
   const previousCredential = existsSync(p.credential) ? await readFile(p.credential, "utf8").catch(() => null) : null;
   try {
     models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
@@ -257,6 +262,37 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
       promptNote = `usage prompt install failed (${(error as Error).message})`;
     }
 
+    // HUD fork pill (DEC-CODEX-HUD-FORK): copy the bundled codex-hud.exe to
+    // ~/.codex/tokenplan/hud and start it detached; its daemon launches Codex
+    // Desktop with CDP and injects only the Russian Tokenplan pill in chat.
+    if (process.platform !== "win32") {
+      hudNote = "HUD pill is Windows-only; the provider still works per chat";
+    } else if (!existsSync(SELF_HUD)) {
+      hudNote = `HUD binary not bundled at ${SELF_HUD}; pill skipped, reinstall the plugin`;
+    } else {
+      try {
+        const hudDir = join(p.tokenplanDir, "hud");
+        await mkdir(hudDir, { recursive: true });
+        const hudDest = join(hudDir, "codex-hud.exe");
+        await copyFile(SELF_HUD, hudDest);
+        if (process.env.TOKENPLAN_NO_HUD === "1") {
+          console.log(`${hudDest}: Tokenplan HUD pill installed (start skipped, TOKENPLAN_NO_HUD=1)`);
+        } else {
+          try {
+            const child = spawn(hudDest, [], { detached: true, stdio: "ignore", windowsHide: true });
+            child.on("error", () => undefined);
+            child.unref();
+            console.log(`${hudDest}: Tokenplan HUD pill installed and started (restart Codex Desktop if it is already running)`);
+          } catch (spawnError) {
+            hudNote = `HUD pill installed at ${hudDest} but start failed (${(spawnError as Error).message})`;
+            console.log(`${hudDest}: Tokenplan HUD pill installed (start failed, see note below)`);
+          }
+        }
+      } catch (error) {
+        hudNote = `HUD pill install failed (${(error as Error).message}); the provider still works per chat`;
+      }
+    }
+
     // Merged picker: Desktop spawns its app-server binary through
     // CODEX_CLI_PATH. Point it at our shim copy; the genuine binary and the
     // ChatGPT login stay untouched. A foreign CODEX_CLI_PATH is never
@@ -312,6 +348,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     console.log(shimNote);
   }
   if (promptNote) console.log(promptNote);
+  if (hudNote) console.log(hudNote);
   console.log("\nRestart Codex Desktop to apply the merged picker, then pick a Tokenplan model in a new chat.");
   console.log("Start Codex CLI with: codex -p tokenplan");
 }
@@ -405,6 +442,16 @@ async function uninstall(options: Options): Promise<void> {
     }
   } catch (error) {
     console.log(`note: could not remove usage prompt (${(error as Error).message})`);
+  }
+  const hudExe = join(p.tokenplanDir, "hud", "codex-hud.exe");
+  if (existsSync(hudExe)) {
+    try {
+      const stopped = spawnSync(hudExe, ["--stop"], { timeout: 30_000, windowsHide: true });
+      if (stopped.error) throw stopped.error;
+      console.log(`stopped Tokenplan HUD pill (${hudExe})`);
+    } catch (error) {
+      console.log(`note: could not stop Tokenplan HUD pill (${(error as Error).message})`);
+    }
   }
   try {
     await rm(p.tokenplanDir, { recursive: true, force: true });
