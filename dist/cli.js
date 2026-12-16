@@ -1826,6 +1826,12 @@ async function install(options, config) {
         const hudDir = join3(p.tokenplanDir, "hud");
         await mkdir3(hudDir, { recursive: true });
         const hudDest = join3(hudDir, "codex-hud.exe");
+        if (existsSync(hudDest)) {
+          try {
+            spawnSync(hudDest, ["--stop"], { timeout: 3e4, windowsHide: true });
+          } catch {
+          }
+        }
         await copyFile(SELF_HUD, hudDest);
         if (process.env.TOKENPLAN_NO_HUD === "1") {
           console.log(`${hudDest}: Tokenplan HUD pill installed (start skipped, TOKENPLAN_NO_HUD=1)`);

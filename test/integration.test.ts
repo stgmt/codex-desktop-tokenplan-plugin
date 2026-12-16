@@ -146,6 +146,8 @@ test("install (device flow through a bare 429), usage, auth, usage prompt and un
   const hudStubBackup = existsSync(hudStub) ? readFileSync(hudStub) : null;
   mkdirSync(join(hudStub, ".."), { recursive: true });
   writeFileSync(hudStub, Buffer.alloc(0));
+  mkdirSync(join(home, "tokenplan", "hud"), { recursive: true });
+  writeFileSync(join(home, "tokenplan", "hud", "codex-hud.exe"), "old-daemon");
   try {
     const installed = await runCli(home, "install");
     assert.equal(installed.code, 0, installed.stderr);
@@ -160,6 +162,7 @@ test("install (device flow through a bare 429), usage, auth, usage prompt and un
     const hudExePath = join(home, "tokenplan", "hud", "codex-hud.exe");
     assert.ok(existsSync(hudExePath), "bundled HUD exe must be copied by install");
     assert.match(installed.stdout, /Tokenplan HUD pill installed/);
+    assert.equal(readFileSync(hudExePath).length, 0, "previous HUD exe must be replaced on reinstall");
 
     const credentialPath = join(home, "tokenplan", "credential.json");
     assert.ok(existsSync(credentialPath));
