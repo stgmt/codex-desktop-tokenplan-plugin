@@ -1,0 +1,4 @@
+[submodule "hud"]
+	path = hud
+	url = https://github.com/stgmt/codex-usage-hud.git
+	branch = tokenplan-pill

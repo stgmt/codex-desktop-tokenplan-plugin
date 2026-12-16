@@ -109,6 +109,12 @@ repository's root:
   `plugins/codex-desktop-tokenplan/dist/cli.js`)
 - `plugins/codex-desktop-tokenplan/` — the Codex plugin package
   (`.codex-plugin/plugin.json`, bundled `dist/`)
+- `hud/` — git submodule: `stgmt/codex-usage-hud` branch `tokenplan-pill`
+  (fork of `fengbuming/codex-usage-hud` v1.7.1, MIT): trimmed pill-only
+  Russian Tokenplan usage HUD (renderer injection via CDP). See
+  `hud/TOKENPLAN-FORK.md` for the strip list, pill requirements and upstream
+  maintenance process. Installer integration is in progress (T-CDTP-16 in
+  Tokenplan specs, DEC-CODEX-HUD-FORK).
 - `.agents/plugins/marketplace.json` — the Tokenplan marketplace entry
 - `test/` — `node --test` suites (profile writer, catalog mapper,
   credential modes, end-to-end install against a fake gateway)
