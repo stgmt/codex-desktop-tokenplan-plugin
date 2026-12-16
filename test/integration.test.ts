@@ -138,7 +138,7 @@ function runCliEnv(codexHome: string, args: string[], overrides: Record<string, 
   });
 }
 
-test("install (device flow through a bare 429), usage, auth, mcp and uninstall", async () => {
+test("install (device flow through a bare 429), usage, auth, usage prompt and uninstall", async () => {
   const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-"));
   try {
     const installed = await runCli(home, "install");
@@ -146,6 +146,11 @@ test("install (device flow through a bare 429), usage, auth, mcp and uninstall",
     assert.ok(!installed.stdout.includes(API_KEY), "install stdout must not contain the api key");
     assert.ok(!installed.stderr.includes(API_KEY), "install stderr must not contain the api key");
     assert.match(installed.stdout, /Restart Codex Desktop/);
+    const promptPath = join(home, "prompts", "tokenplanusage.md");
+    assert.ok(existsSync(promptPath), "usage custom prompt must be installed");
+    const promptText = readFileSync(promptPath, "utf8");
+    assert.match(promptText, /node ".*cli\.js" usage/);
+    assert.ok(!/tokenplan_usage|mcp/i.test(promptText), "usage prompt must not rely on MCP");
 
     const credentialPath = join(home, "tokenplan", "credential.json");
     assert.ok(existsSync(credentialPath));
@@ -194,58 +199,9 @@ test("install (device flow through a bare 429), usage, auth, mcp and uninstall",
     assert.equal(removed.code, 0, removed.stderr);
     assert.equal(existsSync(profilePath), false);
     assert.equal(existsSync(credentialPath), false);
+    assert.equal(existsSync(promptPath), false);
     assert.equal(existsSync(join(home, "tokenplan")), false);
   } finally {
-    rmSync(home, { recursive: true, force: true });
-  }
-});
-
-test("mcp server answers initialize, tools/list and tools/call usage", async () => {
-  const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-"));
-  const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: home, TOKENPLAN_API_URL: apiBase, TOKENPLAN_NO_BROWSER: "1", TOKENPLAN_NO_HOOK_TRUST: "1", TOKENPLAN_NO_UPDATE_CHECK: "1" };
-  delete env.TOKENPLAN_BASE_URL;
-  const child = spawn(process.execPath, [CLI, "mcp"], { env, stdio: ["pipe", "pipe", "pipe"] });
-  try {
-    const installed = await runCli(home, "install");
-    assert.equal(installed.code, 0, installed.stderr);
-    const replies: Record<string, unknown>[] = [];
-    let buffer = "";
-    const done = new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("mcp timed out")), 15_000);
-      child.stdout.setEncoding("utf8");
-      child.stdout.on("data", (chunk: string) => {
-        buffer += chunk;
-        let newline = buffer.indexOf("\n");
-        while (newline >= 0) {
-          const line = buffer.slice(0, newline).trim();
-          buffer = buffer.slice(newline + 1);
-          newline = buffer.indexOf("\n");
-          if (!line) continue;
-          replies.push(JSON.parse(line) as Record<string, unknown>);
-          if (replies.length >= 3) {
-            clearTimeout(timer);
-            resolve();
-          }
-        }
-      });
-    });
-    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } })}\n`);
-    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })}\n`);
-    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
-    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "tokenplan_usage", arguments: {} } })}\n`);
-    await done;
-    const init = replies.find((r) => r.id === 1)!.result as { serverInfo: { name: string } };
-    assert.equal(init.serverInfo.name, "tokenplan");
-    const tools = (replies.find((r) => r.id === 2)!.result as { tools: { name: string }[] }).tools;
-    assert.deepEqual(
-      tools.map((t) => t.name),
-      ["tokenplan_usage", "tokenplan_doctor"],
-    );
-    const call = replies.find((r) => r.id === 3)!.result as { content: { text: string }[] };
-    assert.match(call.content[0]!.text, /потолок 50%/);
-    assert.ok(!call.content[0]!.text.includes(API_KEY));
-  } finally {
-    child.kill();
     rmSync(home, { recursive: true, force: true });
   }
 });

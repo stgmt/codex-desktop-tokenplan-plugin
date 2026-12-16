@@ -22,7 +22,6 @@ import {
   revokeDevice,
   type GatewayConfig,
 } from "./gateway.ts";
-import { runMcp } from "./mcp.ts";
 import { applyDesktopProvider, applyProfile, isManaged, parseProfile, PROVIDER, renderConfig, renderProfile, restoreDesktopConfig } from "./profile.ts";
 import { table } from "./table.ts";
 import { VERSION } from "./version.ts";
@@ -64,7 +63,7 @@ export interface Options {
   noBrowser: boolean;
 }
 
-const USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|auth|mcp> [options]
+const USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|auth> [options]
 
   install (setup)  device login (or --paste), validate the key, write the credential,
                    the model catalog and the "tokenplan" provider (native default untouched);
@@ -74,7 +73,6 @@ const USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|au
   usage            print Tokenplan subscription usage (--json for the raw payload)
   doctor           check credential, key and profile
   auth             print the stored api_key to stdout (the Codex provider auth command)
-  mcp              run the stdio MCP server (tokenplan_usage, tokenplan_doctor)
 
 options:
   --paste            read the api key from stdin instead of the device flow (install)
@@ -249,7 +247,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     // custom prompts as /prompts:<file-name>; an arbitrary /tokenplanusage
     // cannot be registered by a plugin.
     try {
-      const promptResult = await installUsagePrompt(options.codexHome);
+      const promptResult = await installUsagePrompt(options.codexHome, SELF_CLI);
       if (promptResult === "kept-foreign") {
         promptNote = `usage prompt ${usagePromptPath(options.codexHome)} is foreign and was left unchanged`;
       } else {
@@ -457,7 +455,6 @@ export async function main(argv: string[]): Promise<number> {
       for (const line of result.lines) console.log(line);
       return result.ok ? 0 : 1;
     } else if (command === "auth") await auth(options);
-    else if (command === "mcp") await runMcp({ codexHome: options.codexHome, config });
     else {
       (command === "help" ? console.log : console.error)(USAGE);
       return command === "help" ? 0 : 2;

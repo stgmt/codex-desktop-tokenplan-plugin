@@ -7,12 +7,12 @@ you in with the gateway device flow (or a pasted key), stores the issued key
 in one credential file, adds a `tokenplan` provider (`wire_api = "responses"`,
 key delivered by the plugin's `auth` command, catalog served by the gateway
 itself) and a `tokenplan` Codex profile, and exposes Tokenplan usage as an
-MCP tool (`tokenplan_usage`) plus a `tokenplan_doctor` check.
+installer/CLI `usage` command (no MCP).
 
 Installing also writes `~/.codex/prompts/tokenplanusage.md`. Codex Desktop
 shows it in the slash menu as `/prompts:tokenplanusage`; selecting it asks the
-model to call `tokenplan_usage` and print the result. Codex does not allow a
-plugin to register an arbitrary `/tokenplanusage` slash command.
+model to run the bundled `usage` CLI command and print the result. Codex does
+not allow a plugin to register an arbitrary `/tokenplanusage` slash command.
 
 Your native ChatGPT login stays the default. A small local shim (pointed to
 by the user environment variable `CODEX_CLI_PATH`) merges Tokenplan models
@@ -65,11 +65,10 @@ or the `tokenplan-codex` bin):
 | --- | --- |
 | `install` / `setup` | Device login (or `--paste`), validate key, store credential, write catalog + `tokenplan` profile + provider table (native default untouched), install merged-picker shim on Windows (`--no-shim` opts out) |
 | `refresh` | Rewrite `~/.codex/tokenplan/models.json` from `GET /v1/models` (fail-closed: an empty/failed fetch never overwrites a good catalog) and check for a newer release tag (stderr notice only) |
-| `uninstall` | Restore the pre-install `tokenplan.config.toml` from `.bak` when one exists (otherwise remove the profile), roll back unchanged Tokenplan settings in Desktop's `config.toml` without restoring the whole file, remove the shim and its `CODEX_CLI_PATH`, and remove credentials and catalog |
+| `uninstall` | Restore the pre-install `tokenplan.config.toml` from `.bak` when one exists (otherwise remove the profile), roll back unchanged Tokenplan settings in Desktop's `config.toml` without restoring the whole file, remove the shim and its `CODEX_CLI_PATH`, remove our usage prompt, and remove credentials and catalog |
 | `usage [--json]` | Print subscription usage. Weekly usage is shown honestly as a percent of the **monthly** limit with its weekly cap (50%) |
 | `doctor` | PASS/WARN/FAIL checks: credential file, key validation, profile |
 | `auth` | Print the stored api_key to stdout — this is the Codex provider auth command; the key is printed nowhere else |
-| `mcp` | Stdio MCP server with `tokenplan_usage` and `tokenplan_doctor` tools |
 
 Desktop uninstall preserves other TOML settings and any newer provider or
 catalog selection. TOML comments and formatting are not round-tripped when the
@@ -102,14 +101,14 @@ This directory will become the standalone public repository
 repository's root:
 
 - `src/` — installer sources (`cli.ts` entry, gateway client, profile
-  writer, catalog mapper, credential store, MCP server)
+  writer, catalog mapper, credential store, usage prompt)
 - `shim/` — merged-picker shim sources (`main.go`) and the built Windows
   binary (`codex.exe`, copied into the plugin package by the build;
   rebuild with `go build` inside `shim/`)
 - `dist/cli.js` — committed bundled CLI (also copied by the build into
   `plugins/codex-desktop-tokenplan/dist/cli.js`)
 - `plugins/codex-desktop-tokenplan/` — the Codex plugin package
-  (`.codex-plugin/plugin.json`, `.mcp.json`, bundled `dist/`)
+  (`.codex-plugin/plugin.json`, bundled `dist/`)
 - `.agents/plugins/marketplace.json` — the Tokenplan marketplace entry
 - `test/` — `node --test` suites (profile writer, catalog mapper,
   credential modes, end-to-end install against a fake gateway)

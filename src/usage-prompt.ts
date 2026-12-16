@@ -7,12 +7,17 @@ import { join } from "node:path";
 // command is shipped as a custom prompt named `tokenplanusage`.
 export const USAGE_PROMPT_MARKER = 'x-tokenplan-managed: "tokenplanusage-v1"';
 
-export const USAGE_PROMPT_CONTENT = `---
+export function usagePromptContent(cliPath: string): string {
+  return `---
 description: Show Tokenplan subscription usage (week/month limits and reset dates)
 ${USAGE_PROMPT_MARKER}
 ---
-Call the Tokenplan MCP tool \`tokenplan_usage\` now and show its returned text to the user verbatim. Use only the Tokenplan usage tool; do not use built-in Codex usage or invent values.
+Run this command with the terminal tool and show its output to the user verbatim:
+node "${cliPath}" usage
+
+Use only this command; do not use built-in Codex usage or invent values.
 `;
+}
 
 export function usagePromptPath(codexHome: string): string {
   return join(codexHome, "prompts", "tokenplanusage.md");
@@ -20,7 +25,7 @@ export function usagePromptPath(codexHome: string): string {
 
 export type UsagePromptInstallResult = "installed" | "updated" | "kept-foreign";
 
-export async function installUsagePrompt(codexHome: string): Promise<UsagePromptInstallResult> {
+export async function installUsagePrompt(codexHome: string, cliPath: string): Promise<UsagePromptInstallResult> {
   const path = usagePromptPath(codexHome);
   let existing: string | null = null;
   try {
@@ -32,7 +37,7 @@ export async function installUsagePrompt(codexHome: string): Promise<UsagePrompt
     return "kept-foreign";
   }
   await mkdir(join(codexHome, "prompts"), { recursive: true });
-  await writeFile(path, USAGE_PROMPT_CONTENT, { mode: 0o644 });
+  await writeFile(path, usagePromptContent(cliPath), { mode: 0o644 });
   return existing === null ? "installed" : "updated";
 }
 
