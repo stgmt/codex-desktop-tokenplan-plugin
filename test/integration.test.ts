@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { symlinkSync, rmdirSync } from "node:fs";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer, type Server } from "node:http";
@@ -303,15 +304,17 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   const registration = join(app, 'connected-profile.json');
   const beforeRegistration = readFileSync(registration);
   const beforeConflictRequests = seenPaths.length;
+  // Keep the loopback server running while checking for unexpected requests.
+  const runSetup = promisify(execFile);
   for (const [script, target, reason] of [
     [otherSetup, home, 'Уже подключён другой источник Tokenplan'],
     [join(app, 'windows-setup.mjs'), otherHome, 'Tokenplan настроен для другого профиля Codex'],
   ] as const) {
-    assert.throws(() => execFileSync(join(app, 'runtime', 'node.exe'), [script, 'install'], {
+    await assert.rejects(runSetup(join(app, 'runtime', 'node.exe'), [script, 'install'], {
       env: {...process.env, CODEX_HOME:target, TOKENPLAN_API_URL:apiBase, TOKENPLAN_NO_BROWSER:'1',
         TOKENPLAN_NO_SHIM:'1', TOKENPLAN_NO_HUD:'1', TOKENPLAN_NO_UPDATE_CHECK:'1'},
-      timeout: 30000, stdio: 'pipe',
-    }), (e: {status?:number; stderr?:Buffer}) => e.status === 1 && !!e.stderr?.toString().includes(reason));
+      timeout: 30000, encoding: 'utf8', windowsHide: true,
+    }), (e: {code?:number; stderr?:string}) => e.code === 1 && !!e.stderr?.includes(reason));
     assert.ok(readFileSync(config).equals(beforeConflict));
     assert.ok(readFileSync(registration).equals(beforeRegistration));
     assert.equal(seenPaths.length, beforeConflictRequests);
