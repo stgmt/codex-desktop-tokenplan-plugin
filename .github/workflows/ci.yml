@@ -22,5 +22,52 @@ jobs:
       - run: npm test
       - name: Committed bundles are current
         run: |
-          npm run build
+          npm run build -- --cli-only
           git diff --exit-code -- dist plugins/codex-desktop-tokenplan/dist
+  windows:
+    runs-on: windows-latest
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.17.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14.6'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.4'
+          cache: false
+      - run: npm ci
+      - run: python -m pip install pyinstaller==6.22.3 pytest==9.1.1 playwright==1.61.0 zstandard==0.26.0
+      - run: python -m playwright install chromium
+      - run: python hud/tools/update_renderer_contract.py --check
+      - run: python -m pytest hud/tests/test_tokenplan_usage.py hud/tests/test_tokenplan_delivery.py hud/tests/test_tokenplan_pill.py hud/tests/test_instance_lock.py
+        env:
+          PYTHONPATH: hud/src
+      - run: python -m pytest hud/tests/test_codex_app_runtime.py -k "windows_waits_for_user_exit or windows_refuses_relaunch or windows_stop_fails_closed"
+        env:
+          PYTHONPATH: hud/src
+      - run: python -c "from hud.tools.build_exe import verify_tokenplan_archive; verify_tokenplan_archive('dist/hud/codex-hud.exe')"
+      - run: git diff --no-index --exit-code --stat dist/hud/codex-hud.exe plugins/codex-desktop-tokenplan/dist/hud/codex-hud.exe
+      - run: go -C shim test ./...
+      - run: go -C shim build -trimpath -buildvcs=false -o codex.exe .
+      - run: git diff --exit-code --stat -- shim/codex.exe plugins/codex-desktop-tokenplan/shim/codex.exe
+      - run: python hud/tools/build_exe.py
+      - run: npm run build
+      - run: git diff --exit-code --stat -- plugins/codex-desktop-tokenplan/shim/codex.exe
+      - run: npm test
+      - name: Compile the Windows installer without publishing it
+        shell: pwsh
+        run: |
+          $license = Join-Path $env:RUNNER_TEMP 'node-LICENSE.txt'
+          Invoke-WebRequest 'https://raw.githubusercontent.com/nodejs/node/v24.17.0/LICENSE' -OutFile $license
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          ./scripts/build-windows.ps1 -NodeLicense $license -NodeBinary (Get-Command node.exe).Source -Compiler $compiler -OutputDir $env:RUNNER_TEMP
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          Get-FileHash (Join-Path $env:RUNNER_TEMP "Tokenplan-Codex-$version-x64.exe")

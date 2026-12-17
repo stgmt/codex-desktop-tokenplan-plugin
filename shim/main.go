@@ -185,9 +185,13 @@ func fetchGatewayCatalog() ([]tpModel, error) {
 			GatewayBase string `json:"gateway_base"`
 		}
 		if json.Unmarshal(raw, &cred) == nil {
-			apiKey = cred.APIKey
-			if catalogURL == "" && cred.GatewayBase != "" {
-				catalogURL = strings.TrimRight(cred.GatewayBase, "/") + "/codex/models"
+			if cred.GatewayBase != "" {
+				endpoint := strings.TrimRight(cred.GatewayBase, "/") + "/codex/models"
+				if catalogURL != "" && catalogURL != endpoint {
+					return nil, fmt.Errorf("catalog override differs from credential endpoint")
+				}
+				catalogURL = endpoint
+				apiKey = cred.APIKey
 			}
 		}
 	}
@@ -198,10 +202,17 @@ func fetchGatewayCatalog() ([]tpModel, error) {
 	if err != nil {
 		return nil, err
 	}
+	host := req.URL.Hostname()
+	local := req.URL.Scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "::1")
+	if host == "" || req.URL.User != nil || (req.URL.Scheme != "https" && !local) {
+		return nil, fmt.Errorf("invalid catalog endpoint")
+	}
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
-	client := &http.Client{Timeout: catalogFetchTimeout}
+	client := &http.Client{Timeout: catalogFetchTimeout, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

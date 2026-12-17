@@ -1,5 +1,6 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { nodeCommand } from "./runtime.ts";
 
 // Codex Desktop reads custom prompts from <CODEX_HOME>/prompts/*.md and
 // exposes them in the slash menu as /prompts:<file-name-without-.md>.
@@ -8,12 +9,14 @@ import { join } from "node:path";
 export const USAGE_PROMPT_MARKER = 'x-tokenplan-managed: "tokenplanusage-v1"';
 
 export function usagePromptContent(cliPath: string): string {
+  const node = nodeCommand(cliPath);
+  const invoke = node === "node" ? `node "${cliPath}"` : `& '${node.replaceAll("'", "''")}' '${cliPath.replaceAll("'", "''")}'`;
   return `---
 description: Show Tokenplan subscription usage (week/month limits and reset dates)
 ${USAGE_PROMPT_MARKER}
 ---
 Run this command with the terminal tool and show its output to the user verbatim:
-node "${cliPath}" usage
+${invoke} usage
 
 Use only this command; do not use built-in Codex usage or invent values.
 `;

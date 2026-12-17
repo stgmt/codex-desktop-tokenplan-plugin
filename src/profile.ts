@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parse, stringify } from "smol-toml";
 
 import { table, type Table } from "./table.ts";
+import { nodeCommand } from "./runtime.ts";
 
 export const PROFILE = "tokenplan";
 export const PROVIDER = "tokenplan";
@@ -107,7 +108,7 @@ function providerTable(options: ProfileOptions): Table {
     model_catalog_url: options.catalogUrl,
     wire_api: "responses",
     requires_openai_auth: false,
-    auth: { command: "node", args: [options.cliPath, "auth"] },
+    auth: { command: nodeCommand(options.cliPath), args: [options.cliPath, "auth"] },
   };
 }
 

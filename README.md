@@ -1,5 +1,30 @@
 # Tokenplan for Codex Desktop
 
+## Windows: единый установщик (кандидат, не релиз)
+
+Сборка `1.4.0-rc.1` проходит проверку. Публичный маркетплейс не заменяет
+установщик: добавление плагина в Codex само по себе не подключает подписку.
+Не устанавливайте отдельно оригинальный Codex Usage HUD.
+
+1. Установите Codex Desktop для текущего пользователя Windows. Сохраните работу
+   и закройте Codex перед установкой или обновлением.
+2. Запустите `Tokenplan-Codex-1.4.0-rc.1-x64.exe` от своего пользователя.
+   В комплект входят Node.js, локальный источник плагина, подключение моделей
+   и панель расхода подписки. Отдельная установка Node.js не нужна.
+3. Подтвердите вход в браузере на `https://tokenplan.aipomogator.ru/device`.
+   Не передавайте код или ключ в чат. При обновлении используется действующее
+   подключение. Если установка не завершилась, не считайте наличие приложения
+   в списке Windows подтверждением входа.
+4. Откройте новый чат в Codex. Проверьте список моделей и строку расхода рядом
+   с выбором модели. «Нужен вход» и «Нет данных» не означают нулевой расход.
+
+Для удаления закройте Codex и выберите **Параметры → Приложения → Установленные
+приложения → Tokenplan для Codex Desktop → Удалить**. Для отзыва устройства
+нужно подключение к серверу. Если сервер недоступен, повторите удаление позже.
+Не удаляйте папку приложения вручную: она нужна для отключения плагина.
+
+## How it works
+
 Tokenplan provider for Codex Desktop: subscription login, catalog, separate usage.
 
 This package connects Codex Desktop/CLI to the Tokenplan gateway: it signs
@@ -13,10 +38,10 @@ Installing also writes `~/.codex/prompts/tokenplanusage.md`. Codex Desktop
 shows it in the slash menu as `/prompts:tokenplanusage`; selecting it asks the
 model to run the bundled `usage` CLI command and print the result. Codex does
 not allow a plugin to register an arbitrary `/tokenplanusage` slash command.
-When the bundled HUD exe is present (`dist/hud/codex-hud.exe`, built from the
-`hud/` submodule fork), install also copies it to `~/.codex/tokenplan/hud/`
-and starts it detached: the HUD daemon launches Codex Desktop with CDP and
-injects only the Russian Tokenplan pill in chat (no top bar). Set
+On Windows the bundled HUD (`dist/hud/codex-hud.exe`, built from the
+`hud/` submodule fork) is required. Setup copies it to `~/.codex/tokenplan/hud/`
+and checks that its daemon starts. The Russian usage pill uses a local CDP
+connection to Codex Desktop. A running process does not prove visibility. Set
 `TOKENPLAN_NO_HUD=1` to copy without starting. Re-running install updates
 the bundled HUD exe (a running daemon is stopped before the copy). If Codex
 Desktop is already running without the debug port, restart it once so the
@@ -29,7 +54,7 @@ into the Desktop model picker next to the native ones and routes a new chat
 to the provider of the model you picked; subscription traffic itself stays
 inside the genuine Codex binary.
 
-## Install
+## Manual setup for development (not the Windows installer)
 
 1. Add the marketplace and the plugin in Codex Desktop:
 
@@ -43,12 +68,13 @@ inside the genuine Codex binary.
    node dist/cli.js install
    ```
 
-   `install` (alias `setup`) runs the device login: it prints
+   On first use `install` (alias `setup`) runs the device login: it prints
    `verification_url` and opens your browser (unless `TOKENPLAN_NO_BROWSER=1`)
    so you can approve the device. Use `--paste` instead to paste an existing
    Tokenplan API key on stdin. The key is validated against `GET /v1/models`
-   before anything is stored; on failure nothing is written (a just-issued
-   device key is revoked again to free the slot).
+   before it is stored. If configuration fails, the CLI attempts to revoke
+   the just-issued device and reports a failed revocation. A repeated install
+   reuses the saved key. Pasted keys are not revoked by uninstall.
 
 3. Restart Codex Desktop. Tokenplan models now sit in the same model
    picker as native ChatGPT models: pick one in a new chat and the chat
@@ -57,9 +83,9 @@ inside the genuine Codex binary.
 
 On Windows, setup also copies the merged-picker shim (`shim/codex.exe`
 from this bundle) to `~/.codex/tokenplan/shim/` and sets the user
-environment variable `CODEX_CLI_PATH` to that directory. If
-`CODEX_CLI_PATH` already points somewhere else, setup leaves it unchanged
-and tells you. `--no-shim` skips this step (the provider still works per
+environment variable `CODEX_CLI_PATH` to the versioned executable. If
+`CODEX_CLI_PATH` already points somewhere else, setup stops without replacing
+it. `--no-shim` skips this step (the provider still works per
 chat via the `tokenplan` profile). Uninstall removes the variable again
 when it still points at our shim.
 
@@ -98,7 +124,7 @@ Files written under `$CODEX_HOME`:
 - `tokenplan/models.json` — Codex model catalog mapped from `GET /v1/models`
   (kept fresh by `refresh`; the configured catalog itself is served by the
   gateway at `<base_url>/codex/models`)
-- `tokenplan/shim/codex.exe` — merged-picker shim copy (Windows), pointed to
+- `tokenplan/shim/codex-<version>.exe` — merged-picker shim copy (Windows), pointed to
   by the user `CODEX_CLI_PATH` variable
 - `tokenplan.config.toml` — the `tokenplan` profile (previous file backed up to `.bak`)
 - `tokenplan.config.toml.bak` — backup of the previous profile, if any
@@ -133,9 +159,28 @@ see `NOTICE` and `LICENSE`.
 
 ## Development
 
-```sh
-npm install
-npm run build     # esbuild src/cli.ts -> dist/cli.js (+ plugin copy)
+Windows release build (PowerShell; Node 24.17.0 x64, Go 1.26.4, Python 3.14.6,
+Inno Setup 6). Use the official Node.js LICENSE matching that binary.
+
+```powershell
+git submodule update --init hud
+npm ci
+$env:CGO_ENABLED = '0'
+go -C shim test ./...
+go -C shim build -trimpath -buildvcs=false -o codex.exe .
+python -m pip install pyinstaller==6.22.3 pytest==9.1.1 playwright==1.61.0 zstandard==0.26.0
+python -m playwright install chromium
+python hud/tools/update_renderer_contract.py --check
+$env:PYTHONPATH = 'hud/src'
+python -m pytest hud/tests/test_tokenplan_usage.py hud/tests/test_tokenplan_delivery.py hud/tests/test_tokenplan_pill.py hud/tests/test_instance_lock.py
+python hud/tools/build_exe.py
+npm run build
 npm run typecheck
 npm test
+./scripts/build-windows.ps1 -NodeLicense $env:NODE_LICENSE -OutputDir $env:OUTPUT_DIR
 ```
+
+`npm run build -- --cli-only` rebuilds JavaScript only. It is not a Windows
+delivery check. The installer and picker integration tests use a dedicated
+Windows VM and an isolated `CODEX_HOME`. They use a loopback gateway and do
+not establish access to a real subscription or prove the pill is visible.
