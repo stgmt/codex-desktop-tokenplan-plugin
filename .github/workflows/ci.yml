@@ -50,7 +50,7 @@ jobs:
       - run: python -m pytest hud/tests/test_tokenplan_usage.py hud/tests/test_tokenplan_delivery.py hud/tests/test_tokenplan_pill.py hud/tests/test_instance_lock.py
         env:
           PYTHONPATH: hud/src
-      - run: python -m pytest hud/tests/test_codex_app_runtime.py -k "windows_waits_for_user_exit or windows_refuses_relaunch or windows_stop_fails_closed"
+      - run: python -m pytest hud/tests/test_codex_app_runtime.py hud/tests/test_renderer_recovery.py -k "windows_waits_for_user_exit or windows_refuses_relaunch or windows_stop_fails_closed or test_automatic_restart_uses_automatic_diagnostic or test_daemon_uses_automatic_restart_callback"
         env:
           PYTHONPATH: hud/src
       - run: python -c "from hud.tools.build_exe import verify_tokenplan_archive; verify_tokenplan_archive('dist/hud/codex-hud.exe')"

@@ -264,7 +264,12 @@ async function login(options: Options, config: GatewayConfig): Promise<LoginResu
 async function install(options: Options, config: GatewayConfig): Promise<void> {
   const p = pathsFor(options.codexHome);
   const savedLogin = await readCredential(p.credential);
-  if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1" && (!savedLogin || !existsSync(p.profile) || !isManaged(await readFile(p.profile, "utf8")))) {
+  const desktopBak = join(options.codexHome, "config.toml.bak-tokenplan");
+  const managed = existsSync(p.profile) && isManaged(await readFile(p.profile, "utf8"));
+  if (!managed && (existsSync(p.profileBak) || existsSync(desktopBak))) {
+    throw new Error("Уже существует резервная копия настроек Codex. Сохраните её отдельно перед установкой.");
+  }
+  if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1" && (!savedLogin || !managed)) {
     throw new Error("Установленный профиль Tokenplan повреждён или заменён. Обновление остановлено.");
   }
   if (savedLogin && savedLogin.gateway_base !== config.gatewayBase) {
@@ -295,7 +300,6 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
       throw new Error("Disconnect the linked Tokenplan device before replacing it with a pasted key.");
     }
     const desktopPath = join(options.codexHome, "config.toml");
-    const desktopBak = join(options.codexHome, "config.toml.bak-tokenplan");
     const desktopText = existsSync(desktopPath) ? await readFile(desktopPath, "utf8") : null;
     const desktopExisting = desktopText?.trim() ? parseProfile(desktopText) : {};
     const existingText = existsSync(p.profile) ? await readFile(p.profile, "utf8") : null;
@@ -448,6 +452,8 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
   if (!credential && process.env.TOKENPLAN_REQUIRE_PROFILE === "1") {
     throw new Error("Данные подключения Tokenplan недоступны. Удаление остановлено до проверки устройства.");
   }
+  // Read before revoking: an inaccessible backup must not strand the user.
+  const profileBackup = existsSync(p.profileBak) ? await readFile(p.profileBak) : null;
   async function disconnectDevice() {
     if (!credential?.token_id) return;
     if (credential.gateway_base !== config.gatewayBase || !/^\d+$/.test(credential.token_id)) {
@@ -532,15 +538,20 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
       }
     }
   }
-  for (const file of [hudExe, p.catalog, p.credential]) await rm(file, {force: true});
-  for (const dir of [dirname(hudExe), shimDir, p.tokenplanDir]) {
+  for (const file of [hudExe, p.catalog]) await rm(file, {force: true});
+  for (const dir of [dirname(hudExe), shimDir]) {
     try { await rmdir(dir); } catch (error) {
       if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
     }
   }
-  if (existsSync(p.profileBak)) {
-    await writeAtomic(p.profile, await readFile(p.profileBak));
-    await rm(p.profileBak, { force: true });
+  // Windows setup journals the remaining two files before removing either.
+  if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1") return;
+  await rm(p.credential, {force:true});
+  try { await rmdir(p.tokenplanDir); } catch (error) {
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+  }
+  if (profileBackup !== null) {
+    await rename(p.profileBak, p.profile);
     console.log(`restored ${p.profile} from ${p.profileBak}`);
   } else {
     await rm(p.profile, { force: true });

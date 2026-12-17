@@ -1895,7 +1895,12 @@ async function login(options, config) {
 async function install(options, config) {
   const p = pathsFor(options.codexHome);
   const savedLogin = await readCredential(p.credential);
-  if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1" && (!savedLogin || !existsSync(p.profile) || !isManaged(await readFile4(p.profile, "utf8")))) {
+  const desktopBak = join3(options.codexHome, "config.toml.bak-tokenplan");
+  const managed = existsSync(p.profile) && isManaged(await readFile4(p.profile, "utf8"));
+  if (!managed && (existsSync(p.profileBak) || existsSync(desktopBak))) {
+    throw new Error("\u0423\u0436\u0435 \u0441\u0443\u0449\u0435\u0441\u0442\u0432\u0443\u0435\u0442 \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A Codex. \u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u0435 \u0435\u0451 \u043E\u0442\u0434\u0435\u043B\u044C\u043D\u043E \u043F\u0435\u0440\u0435\u0434 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u043E\u0439.");
+  }
+  if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1" && (!savedLogin || !managed)) {
     throw new Error("\u0423\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043D\u044B\u0439 \u043F\u0440\u043E\u0444\u0438\u043B\u044C Tokenplan \u043F\u043E\u0432\u0440\u0435\u0436\u0434\u0451\u043D \u0438\u043B\u0438 \u0437\u0430\u043C\u0435\u043D\u0451\u043D. \u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043E.");
   }
   if (savedLogin && savedLogin.gateway_base !== config.gatewayBase) {
@@ -1920,7 +1925,6 @@ async function install(options, config) {
       throw new Error("Disconnect the linked Tokenplan device before replacing it with a pasted key.");
     }
     const desktopPath = join3(options.codexHome, "config.toml");
-    const desktopBak = join3(options.codexHome, "config.toml.bak-tokenplan");
     const desktopText = existsSync(desktopPath) ? await readFile4(desktopPath, "utf8") : null;
     const desktopExisting = desktopText?.trim() ? parseProfile(desktopText) : {};
     const existingText = existsSync(p.profile) ? await readFile4(p.profile, "utf8") : null;
@@ -2062,6 +2066,7 @@ async function uninstall(options, config) {
   if (!credential && process.env.TOKENPLAN_REQUIRE_PROFILE === "1") {
     throw new Error("\u0414\u0430\u043D\u043D\u044B\u0435 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F Tokenplan \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u044B. \u0423\u0434\u0430\u043B\u0435\u043D\u0438\u0435 \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043E \u0434\u043E \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430.");
   }
+  const profileBackup = existsSync(p.profileBak) ? await readFile4(p.profileBak) : null;
   async function disconnectDevice() {
     if (!credential?.token_id) return;
     if (credential.gateway_base !== config.gatewayBase || !/^\d+$/.test(credential.token_id)) {
@@ -2137,17 +2142,23 @@ async function uninstall(options, config) {
       }
     }
   }
-  for (const file of [hudExe, p.catalog, p.credential]) await rm3(file, { force: true });
-  for (const dir of [dirname2(hudExe), shimDir, p.tokenplanDir]) {
+  for (const file of [hudExe, p.catalog]) await rm3(file, { force: true });
+  for (const dir of [dirname2(hudExe), shimDir]) {
     try {
       await rmdir(dir);
     } catch (error) {
       if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code ?? "")) throw error;
     }
   }
-  if (existsSync(p.profileBak)) {
-    await writeAtomic(p.profile, await readFile4(p.profileBak));
-    await rm3(p.profileBak, { force: true });
+  if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1") return;
+  await rm3(p.credential, { force: true });
+  try {
+    await rmdir(p.tokenplanDir);
+  } catch (error) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code ?? "")) throw error;
+  }
+  if (profileBackup !== null) {
+    await rename2(p.profileBak, p.profile);
     console.log(`restored ${p.profile} from ${p.profileBak}`);
   } else {
     await rm3(p.profile, { force: true });

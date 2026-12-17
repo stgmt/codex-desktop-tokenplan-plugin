@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { symlinkSync, rmdirSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
@@ -288,6 +290,12 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   const previous = readFileSync(cli, "utf8") + "\n// prior build\n";
   writeFileSync(cli, previous);
   writeFileSync(manifest, JSON.stringify({...original, version:"1.4.0-rc.0"}));
+  const marker = join(app, "connected-profile.json");
+  const prior = JSON.parse(readFileSync(marker, "utf8"));
+  for (const file of prior.files) {
+    file.hash = createHash("sha256").update(readFileSync(join(app, file.path))).digest("hex");
+  }
+  writeFileSync(marker, JSON.stringify(prior));
   assert.equal(await exec(join(app, "runtime", "node.exe"), [join(app, "windows-setup.mjs"), "install"]), 0);
   const cache = join(home, "plugins", "cache", "tokenplan", "codex-desktop-tokenplan", "1.4.0-rc.0", "dist", "cli.js");
   assert.equal(readFileSync(cache, "utf8") === previous, true, "previous CLI missing from Codex");
@@ -318,9 +326,26 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   mkdirSync(join(stage, "plugins", "codex-desktop-tokenplan", "dist", "added"));
   writeFileSync(join(stage, extra), "upgrade only");
   const upgrade = () => exec(runtime, [join(stage, "windows-setup.mjs"), "upgrade", app]);
-  assert.equal(await upgrade(), 0);
-  assert.equal(await upgrade(), 0);
   const added = join(app, extra);
+  const addedDir = join(installed, "dist", "added");
+  const outside = join(home, "unrelated");
+  mkdirSync(outside);
+  symlinkSync(outside, addedDir, "junction");
+  try {
+    assert.equal(await upgrade(), 1);
+    assert.ok(!existsSync(join(outside, "release.txt")));
+  } finally { rmdirSync(addedDir); }
+  mkdirSync(addedDir);
+  writeFileSync(added, "personal");
+  assert.equal(await upgrade(), 1);
+  assert.equal(readFileSync(added,"utf8"), "personal");
+  rmSync(added);
+  assert.equal(await upgrade(), 0);
+  writeFileSync(added, "edited");
+  assert.equal(await upgrade(), 1);
+  assert.equal(readFileSync(added,"utf8"), "edited");
+  writeFileSync(added, "upgrade only");
+  assert.equal(await upgrade(), 0);
   assert.equal(readFileSync(added,"utf8"), "upgrade only");
   const personal = join(app,"notes.txt");
   writeFileSync(personal,"not installed by Tokenplan");
@@ -337,10 +362,35 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
     assert.ok(existsSync(runtime) && existsSync(join(app, "connected-profile.json")));
     assert.deepEqual(revoked, []);
   } finally { writeFileSync(profile, savedProfile); }
+  const attrib = join(process.env.SystemRoot!, "System32", "attrib.exe");
+  const backup = `${profile}.bak`;
+  renameSync(backup, `${backup}.saved`);
+  mkdirSync(backup);
+  try {
+    await uninstallSetup(true);
+    assert.deepEqual(revoked, []);
+    assert.ok(readFileSync(config).equals(savedConfig));
+  } finally {
+    rmSync(backup, {recursive:true});
+    renameSync(`${backup}.saved`, backup);
+  }
+  execFileSync(attrib, ["+R", marker]);
+  try {
+    await uninstallSetup(true);
+    assert.deepEqual(revoked, []);
+    assert.ok(readFileSync(config).equals(savedConfig));
+  } finally { execFileSync(attrib, ["-R", marker]); }
   revokeUnavailable = true;
   try { await uninstallSetup(true); } finally { revokeUnavailable = false; }
   assert.ok(existsSync(runtime) && existsSync(join(app, "connected-profile.json")));
   assert.equal((await runCli(home, "doctor")).code, 0);
+  execFileSync(attrib, ["+R", profile]);
+  try {
+    await uninstallSetup(true);
+    assert.deepEqual(revoked, ["424242"]);
+    assert.equal(JSON.parse(readFileSync(marker, "utf8")).phase, "profile");
+    assert.ok(!existsSync(join(home, "tokenplan", "credential.json")));
+  } finally { execFileSync(attrib, ["-R", profile]); }
   // A directory in place of a package file must never be deleted recursively.
   renameSync(added, `${added}.saved`);
   mkdirSync(added);
@@ -855,6 +905,22 @@ test("Desktop uninstall fails safely when current TOML cannot be read", async ()
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+for (const backup of ["tokenplan.config.toml.bak", "config.toml.bak-tokenplan"]) {
+  test(`first install preserves conflicting ${backup} and the current profile`, async () => {
+    const home = mkdtempSync(join(tmpdir(), "tp-conflict-"));
+    try {
+      const profile = join(home, "tokenplan.config.toml");
+      writeFileSync(profile, 'model = "current"\n');
+      writeFileSync(join(home, backup), 'model = "other"\n');
+      const start = seenPaths.length;
+      assert.notEqual((await runCli(home, "install")).code, 0);
+      assert.deepEqual(seenPaths.slice(start), []);
+      assert.equal(readFileSync(profile, "utf8"), 'model = "current"\n');
+      assert.equal(readFileSync(join(home, backup), "utf8"), 'model = "other"\n');
+    } finally { rmSync(home, {recursive:true, force:true}); }
+  });
+}
 
 test("uninstall restores the pre-existing profile from backup", async () => {
   const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-restore-profile-"));

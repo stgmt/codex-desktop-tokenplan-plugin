@@ -43,13 +43,13 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   Upgrading := FileExists(ExpandConstant('{app}\connected-profile.json'));
+  ExtractTemporaryFiles('{app}\*');
+  Stage := ExpandConstant('{tmp}\') + '{app}';
   if not Upgrading then Exit;
   if not RegQueryStringValue(HKCU, UninstallKey, 'DisplayVersion', PriorVersion) then begin
     Result := 'Не найдена регистрация установленной версии Tokenplan.';
     Exit;
   end;
-  ExtractTemporaryFiles('{app}\*');
-  Stage := ExpandConstant('{tmp}\') + '{app}';
 end;
 function NodePath(): String;
 begin
@@ -82,7 +82,7 @@ begin
     Exit;
   end;
   WizardForm.StatusLabel.Caption := 'Подтвердите подключение в браузере. Затем перезапустите Codex.';
-  Connected := Configure('install');
+  Connected := Configure('install "' + Stage + '"');
   if not Connected then begin
     Log('Tokenplan connection failed');
     WizardForm.FinishedHeadingLabel.Caption := 'Tokenplan не подключён';

@@ -12,20 +12,38 @@ const marker = join(root, 'connected-profile.json');
 const home = resolve(process.env.CODEX_HOME ?? join(homedir(), '.codex'));
 const connected = existsSync(marker);
 const state = connected ? JSON.parse(readFileSync(marker, 'utf8')) : {home, phase:'active', files:[]};
-function save(phase, files = state.files) {
+function save(phase, files = state.files, cleanup = undefined) {
   const tmp = `${marker}.${randomUUID()}`;
   try {
-    writeFileSync(tmp, JSON.stringify({home, phase, files}), {flag:'wx', mode:0o600});
+    writeFileSync(tmp, JSON.stringify({home, phase, files, cleanup}), {flag:'wx', mode:0o600});
     renameSync(tmp, marker);
-    Object.assign(state, {phase, files});
+    Object.assign(state, {phase, files, cleanup});
   } finally { rmSync(tmp, {force:true}); }
 }
 const digest = file => createHash('sha256').update(readFileSync(file)).digest('hex');
+function inventory(dir) {
+  return readdirSync(dir, {recursive:true, withFileTypes:true}).filter(entry => entry.isFile()).map(entry => {
+    const source = join(entry.parentPath, entry.name);
+    return {path:relative(dir, source), hash:digest(source)};
+  });
+}
+function checkDestination(path, expected) {
+  let target = root;
+  for (const component of path.split(sep)) {
+    target = join(target, component);
+    const stat = lstatSync(target, {throwIfNoEntry:false});
+    if (!stat) return;
+    if (stat.isSymbolicLink()) throw Error(`Путь установки содержит ссылку: ${path}`);
+    if (target === join(root, path) && (!stat.isFile() || stat.nlink !== 1 || !expected || digest(target) !== expected)) {
+      throw Error(`Файл не принадлежит установщику или изменён: ${path}`);
+    }
+  }
+}
 if (upgrade && !connected) throw Error('Нет подключённой установки Tokenplan.');
 if (state.home !== home) {
   throw Error('Tokenplan настроен для другого профиля Codex. Настройки не изменены.');
 }
-if (!['active', 'plugin', 'market', 'files'].includes(state.phase) || !Array.isArray(state.files)) {
+if (!['active', 'profile', 'plugin', 'market', 'files'].includes(state.phase) || !Array.isArray(state.files)) {
   throw Error('Повреждена запись установки Tokenplan.');
 }
 if (process.argv[2] !== 'uninstall' && state.phase !== 'active') throw Error('Сначала завершите удаление Tokenplan.');
@@ -37,7 +55,8 @@ const cli = join(plugin, 'dist', 'cli.js');
 const pluginVersion = dir => JSON.parse(readFileSync(join(dir, 'plugins', name, '.codex-plugin', 'plugin.json'), 'utf8')).version;
 const version = process.argv[2] === 'uninstall' ? null : pluginVersion(stage);
 function removeUpgradeFiles() {
-  for (const {path, hash} of state.files) {
+  for (const {path, hash, inno} of state.files) {
+    if (inno) continue;
     const file = resolve(root, path);
     if (relative(root, file) !== path || !file.startsWith(plugin + sep) || path.includes(':')) {
       throw Error('Недопустимый путь в списке файлов обновления.');
@@ -80,8 +99,35 @@ function configure(action) {
 }
 let added = false;
 function disconnect() {
+  const profile = join(home, 'tokenplan.config.toml');
+  const backup = `${profile}.bak`;
+  const key = join(home, 'tokenplan', 'credential.json');
+  const hash = path => existsSync(path) ? digest(path) : null;
   if (state.phase === 'active') {
+    const managed = digest(profile);
+    const original = hash(backup);
+    save('active'); // Prove the journal can be replaced before revoking the device.
     configure('uninstall');
+    save('profile', state.files, {managed, original, credential:digest(key)});
+  }
+  if (state.phase === 'profile') {
+    const {managed, original, credential} = state.cleanup;
+    const current = hash(profile);
+    const restored = current === original && !existsSync(backup);
+    if (!restored && (current !== managed || hash(backup) !== original)) {
+      throw Error('Профиль или резервная копия изменились во время удаления.');
+    }
+    if (existsSync(key)) {
+      if (digest(key) !== credential) throw Error('Данные подключения изменились во время удаления.');
+      unlinkSync(key);
+    }
+    if (!restored) {
+      if (original === null) unlinkSync(profile);
+      else renameSync(backup, profile);
+    }
+    try { rmdirSync(dirname(key)); } catch (error) {
+      if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+    }
     save('plugin');
   }
   if (state.phase === 'plugin') {
@@ -107,21 +153,25 @@ function register(expected) {
 }
 if (upgrade) {
   if (!market) throw Error('Не найден подключённый источник Tokenplan.');
+  const priorFiles = state.files;
+  const owned = new Map(priorFiles.map(file => [file.path, file]));
+  const incoming = inventory(stage);
+  for (const {path} of incoming) {
+    if (!owned.has(path) && !join(root, path).startsWith(plugin + sep)) throw Error(`Неизвестный компонент: ${path}`);
+    checkDestination(path, owned.get(path)?.hash);
+  }
   const previous = pluginVersion(root);
   const backup = mkdtempSync(join(root, '.rollback-'));
   const undo = [];
-  const priorFiles = state.files;
-  const owned = new Map(priorFiles.map(({path, hash}) => [path, hash]));
   let registering = false;
   try {
-    for (const entry of readdirSync(stage, {recursive: true, withFileTypes: true})) {
-      if (!entry.isFile()) continue;
-      const source = join(entry.parentPath, entry.name);
-      const path = relative(stage, source);
+    for (const {path, hash} of incoming) {
+      const source = join(stage, path);
       const destination = join(root, path);
-      if (destination.startsWith(plugin + sep) && (!existsSync(destination) || owned.has(path))) {
-        owned.set(path, digest(source));
-      }
+      const old = owned.get(path);
+      checkDestination(path, old?.hash);
+      if (old?.hash === hash && existsSync(destination)) continue;
+      owned.set(path, {path, hash, inno:old?.inno === true});
       mkdirSync(dirname(destination), {recursive: true});
       if (existsSync(destination)) {
         const saved = join(backup, String(undo.length));
@@ -132,7 +182,7 @@ if (upgrade) {
       }
       copyFileSync(source, destination);
     }
-    save('active', Array.from(owned, ([path, hash]) => ({path, hash})));
+    save('active', [...owned.values()]);
     undo.push(() => save('active', priorFiles));
     registering = true;
     register(version);
@@ -154,7 +204,14 @@ if (upgrade) {
 } else if (process.argv[2] === 'uninstall') {
   disconnect();
 } else if (process.argv[2] === 'install') {
-  if (!connected) writeFileSync(marker, JSON.stringify(state), {flag: 'wx', mode: 0o600});
+  if (!connected) {
+    state.files = inventory(resolve(process.argv[3])).map(file => ({...file, inno:true}));
+    for (const {path, hash} of state.files) {
+      checkDestination(path, hash);
+      if (!existsSync(join(root, path))) throw Error(`Не установлен файл: ${path}`);
+    }
+    writeFileSync(marker, JSON.stringify(state), {flag: 'wx', mode: 0o600});
+  }
   let createdMarket = false;
   try {
     if (!market) {
