@@ -284,6 +284,10 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   const firstLogin = seenPaths.length;
   revoked.length = 0;
   assert.equal(await exec(setup), 0);
+  // Codex returns the long marketplace path even when Windows supplies an 8.3 TEMP.
+  // Reopen the same installation before changing any package files.
+  assert.equal(await exec(join(app, 'runtime', 'node.exe'), [join(app, 'windows-setup.mjs'), 'install']), 0,
+    'existing marketplace must match its own installation directory');
   // РИСК: предыдущая сборка отличается манифестом и байтами CLI, регистрация в Codex настоящая.
   const installed = join(app, "plugins", "codex-desktop-tokenplan");
   const manifest = join(installed, ".codex-plugin", "plugin.json");

@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, writeFileSync, unlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync, unlinkSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
@@ -88,7 +88,8 @@ const bin = join(codex, 'app/resources/codex.exe');
 if (!codex || !existsSync(bin)) throw Error('Установите Codex Desktop для текущего пользователя Windows.');
 const run = (...args) => execFileSync(bin, ['plugin', ...args], opts);
 const market = JSON.parse(run('marketplace', 'list', '--json')).marketplaces.find(m => m.name === 'tokenplan');
-if (market && resolve(market.root).toLowerCase() !== resolve(root).toLowerCase()) {
+// Codex expands short Windows paths (e.g. the 8.3 alias used by TEMP).
+if (market && realpathSync.native(market.root) !== realpathSync.native(root)) {
   throw Error('Уже подключён другой источник Tokenplan. Настройки не изменены.');
 }
 function configure(action) {
