@@ -292,6 +292,32 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   const installed = join(app, "plugins", "codex-desktop-tokenplan");
   const manifest = join(installed, ".codex-plugin", "plugin.json");
   const original = JSON.parse(readFileSync(manifest, "utf8"));
+  // A second source with the same manifest must not take over the first marketplace.
+  const other = join(home, 'Tokenplan test copy');
+  const otherSetup = join(other, 'windows-setup.mjs');
+  const otherHome = join(home, 'other home');
+  mkdirSync(otherHome);
+  cpSync(join(app, 'windows-setup.mjs'), otherSetup);
+  cpSync(manifest, join(other, 'plugins', 'codex-desktop-tokenplan', '.codex-plugin', 'plugin.json'));
+  const beforeConflict = readFileSync(config);
+  const registration = join(app, 'connected-profile.json');
+  const beforeRegistration = readFileSync(registration);
+  const beforeConflictRequests = seenPaths.length;
+  for (const [script, target, reason] of [
+    [otherSetup, home, 'Уже подключён другой источник Tokenplan'],
+    [join(app, 'windows-setup.mjs'), otherHome, 'Tokenplan настроен для другого профиля Codex'],
+  ] as const) {
+    assert.throws(() => execFileSync(join(app, 'runtime', 'node.exe'), [script, 'install'], {
+      env: {...process.env, CODEX_HOME:target, TOKENPLAN_API_URL:apiBase, TOKENPLAN_NO_BROWSER:'1',
+        TOKENPLAN_NO_SHIM:'1', TOKENPLAN_NO_HUD:'1', TOKENPLAN_NO_UPDATE_CHECK:'1'},
+      timeout: 30000, stdio: 'pipe',
+    }), (e: {status?:number; stderr?:Buffer}) => e.status === 1 && !!e.stderr?.toString().includes(reason));
+    assert.ok(readFileSync(config).equals(beforeConflict));
+    assert.ok(readFileSync(registration).equals(beforeRegistration));
+    assert.equal(seenPaths.length, beforeConflictRequests);
+    assert.ok(!existsSync(join(other, 'connected-profile.json')));
+    assert.deepEqual(readdirSync(otherHome), []);
+  }
   const cli = join(installed, "dist", "cli.js");
   const previous = readFileSync(cli, "utf8") + "\n// prior build\n";
   writeFileSync(cli, previous);
