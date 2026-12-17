@@ -275,7 +275,10 @@ async function verifiedBackup(p: ReturnType<typeof pathsFor>) {
   const data = file ? await readFile(p.profileBak) : null;
   const stamps = profile.split(/\r?\n/).filter(line => line.startsWith("# tokenplan-profile-backup:"));
   // An unmarked profile cannot establish ownership of any backup file.
-  if (!stamps.length && !file) return null;
+  if (!stamps.length) {
+    if (!file) return null;
+    throw new Error(`В профиле нет контрольной суммы копии. Переместите «${p.profileBak}» в отдельную папку, затем удалите плагин. После удаления проверьте копию и вручную восстановите свой профиль «${p.profile}» перед новой установкой.`);
+  }
   if (stamps.length !== 1 || stamps[0] !== backupStamp(data)) {
     throw new Error("Резервная копия профиля не соответствует исходной. Восстановите её перед повтором.");
   }

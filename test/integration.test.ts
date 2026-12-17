@@ -647,6 +647,34 @@ test("install survives a destroyed first poll connection without hot-looping", a
   }
 });
 
+test("unverified backup from previous CLI is preserved with actionable recovery", {skip: !process.env.TOKENPLAN_PREVIOUS_CLI}, async () => {
+  const home = mkdtempSync(join(tmpdir(), "tp-prior-backup-"));
+  const profile = join(home, "tokenplan.config.toml");
+  const backup = `${profile}.bak`;
+  const original = 'model = "custom"\n';
+  try {
+    writeFileSync(profile, original);
+    const old = await runCliEnv(home, ["install"], {}, "", process.env.TOKENPLAN_PREVIOUS_CLI!);
+    assert.equal(old.code, 0, old.stderr);
+    const managed = readFileSync(profile, "utf8");
+    const start = seenPaths.length;
+    for (const action of ["install", "uninstall"]) {
+      const result = await runCli(home, action);
+      assert.notEqual(result.code, 0);
+      assert.match(result.stderr, /переместите.*\.bak.*после удаления/i);
+      assert.equal(readFileSync(profile, "utf8"), managed);
+      assert.equal(readFileSync(backup, "utf8"), original);
+    }
+    assert.deepEqual(seenPaths.slice(start), []);
+    renameSync(backup, `${backup}.saved`);
+    const removed = await runCli(home, "uninstall");
+    assert.equal(removed.code, 0, removed.stderr);
+    assert.ok(!existsSync(profile));
+    renameSync(`${backup}.saved`, profile);
+    assert.equal(readFileSync(profile, "utf8"), original);
+  } finally { rmSync(home, {recursive:true, force:true}); }
+});
+
 test("install and uninstall reject added, missing or replaced profile backups", async () => {
   for (const original of [null, 'model = "before"\n']) {
     const home = mkdtempSync(join(tmpdir(), "tp-backup-check-"));
