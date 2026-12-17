@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 
 import { normalizeTokenId } from "./credential.ts";
-import { toCodexCatalog, type CodexCatalog } from "./models.ts";
+import { EmptyCatalogError, toCodexCatalog, type CodexCatalog } from "./models.ts";
 import { VERSION } from "./version.ts";
 
 export const DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
@@ -213,7 +213,7 @@ export async function fetchModels(gatewayBase: string, apiKey: string, timeoutMs
   if (!res.ok) throw new Error(`GET /models failed: ${errorMessage(res.status, text)} (${res.status})`);
   const payload = JSON.parse(text) as unknown;
   const catalog = toCodexCatalog(payload);
-  if (catalog.models.length === 0) throw new Error("the gateway returned an empty model catalog");
+  if (catalog.models.length === 0) throw new EmptyCatalogError(payload);
   return { catalog, payload };
 }
 

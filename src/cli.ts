@@ -29,6 +29,7 @@ import {
 import { applyDesktopProvider, applyProfile, isManaged, parseProfile, PROVIDER, renderConfig, renderProfile, restoreDesktopConfig } from "./profile.ts";
 import { table } from "./table.ts";
 import { VERSION } from "./version.ts";
+import { EmptyCatalogError } from "./models.ts";
 
 const HOOK_TIMEOUT_MS = 5_000;
 const FETCH_TIMEOUT_MS = 15_000;
@@ -337,8 +338,6 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
       gateway_base: config.gatewayBase,
     }));
 
-    // The payload was already fetched for validation; an empty mapping never overwrites a good catalog.
-    if (models.catalog.models.length === 0) throw new Error("the gateway returned an empty model catalog");
     const catalogText = `${JSON.stringify(models.catalog, null, 2)}\n`;
     await replace(p.catalog, () => writeAtomic(p.catalog, catalogText));
     console.log(`${p.catalog}: ${models.catalog.models.length} models`);
@@ -637,6 +636,7 @@ export async function main(argv: string[]): Promise<number> {
     // A failed refresh from the hook keeps the last catalog and must not disturb the session.
     if (command === "refresh" && options.hook) return 0;
     console.error(`tokenplan-codex: ${(error as Error).message}`);
+    if (error instanceof EmptyCatalogError && (command === 'install' || command === 'setup')) return 21;
     return 1;
   }
 }

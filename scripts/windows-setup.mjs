@@ -92,10 +92,12 @@ const market = JSON.parse(run('marketplace', 'list', '--json')).marketplaces.fin
 if (market && realpathSync.native(market.root) !== realpathSync.native(root)) {
   throw Error('Уже подключён другой источник Tokenplan. Настройки не изменены.');
 }
+class CatalogUnavailable extends Error {}
 function configure(action) {
   const child = spawnSync(join(root, 'runtime', 'node.exe'), [cli, action], {
     stdio: 'inherit', windowsHide: true, env: {...process.env, TOKENPLAN_REQUIRE_PROFILE: connected ? '1' : '0'},
   });
+  if (action === 'install' && child.status === 21) throw new CatalogUnavailable('Нет доступных моделей Tokenplan.');
   if (child.status !== 0) throw Error(`Tokenplan: ${action} не завершён.`);
 }
 let added = false;
@@ -198,6 +200,7 @@ if (upgrade) {
     }
     if (failures.length) throw new AggregateError([error, ...failures], `Откат не завершён. Копии: ${backup}`);
     rmSync(backup, {recursive:true});
+    if (error instanceof CatalogUnavailable) process.exit(21);
     throw error;
   }
   try { rmSync(backup, {recursive:true}); }
@@ -231,6 +234,7 @@ if (upgrade) {
       run('marketplace', 'remove', 'tokenplan');
     }
     if (!connected) unlinkSync(marker);
+    if (error instanceof CatalogUnavailable) process.exit(21);
     throw error;
   }
 } else throw Error('Expected install or uninstall');

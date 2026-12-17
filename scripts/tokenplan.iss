@@ -32,6 +32,7 @@ Source: "..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion; Check: InitialCopy
 [Code]
 const UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Tokenplan.CodexDesktop_is1';
 var Connected, Upgrading: Boolean;
+    CatalogUnavailable: Boolean;
     Stage, PriorVersion: String;
 
 function InitialCopy(): Boolean;
@@ -60,11 +61,12 @@ function Configure(Action: String): Boolean;
 var Code: Integer;
 begin
   Result := Exec(NodePath(), '"' + ExpandConstant('{app}\windows-setup.mjs') + '" ' + Action, ExpandConstant('{app}'), SW_SHOW, ewWaitUntilTerminated, Code) and (Code = 0);
+  CatalogUnavailable := Code = 21;
 end;
 
 function GetCustomSetupExitCode(): Integer;
 begin
-  if Connected then Result := 0 else Result := 20;
+  if Connected then Result := 0 else if CatalogUnavailable then Result := 21 else Result := 20;
 end;
 
 procedure CurStepChanged(Step: TSetupStep);
@@ -74,10 +76,12 @@ begin
   if Upgrading then begin
     WizardForm.StatusLabel.Caption := 'Проверяем обновление Tokenplan…';
     Connected := Exec(Stage + '\runtime\node.exe', '"' + Stage + '\windows-setup.mjs" upgrade "' + ExpandConstant('{app}') + '"', Stage, SW_SHOW, ewWaitUntilTerminated, Code) and (Code = 0);
+    CatalogUnavailable := Code = 21;
     if not Connected then begin
       if not RegWriteStringValue(HKCU, UninstallKey, 'DisplayVersion', PriorVersion) then Log('Cannot restore DisplayVersion');
       WizardForm.FinishedHeadingLabel.Caption := 'Обновление Tokenplan не завершено';
       WizardForm.FinishedLabel.Caption := 'Проверьте подключение и состояние предыдущей версии перед повторной установкой.';
+      if CatalogUnavailable then WizardForm.FinishedLabel.Caption := 'Tokenplan не вернул доступных моделей. Проверьте доступ к моделям в поддержке Tokenplan перед повторным обновлением.';
     end;
     Exit;
   end;
@@ -87,6 +91,7 @@ begin
     Log('Tokenplan connection failed');
     WizardForm.FinishedHeadingLabel.Caption := 'Tokenplan не подключён';
     WizardForm.FinishedLabel.Caption := 'Файлы установлены, но подключение не завершено. Проверьте Codex Desktop и вход, затем повторите установку.';
+    if CatalogUnavailable then WizardForm.FinishedLabel.Caption := 'Tokenplan не вернул доступных моделей. Обратитесь в поддержку Tokenplan и укажите код 21. Повторите установку, когда модели станут доступны.';
   end;
 end;
 

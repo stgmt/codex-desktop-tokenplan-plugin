@@ -23,6 +23,7 @@ let server: Server;
 let apiBase = "";
 let tokenPolls = 0;
 let modelsReject = false;
+let modelResponse: unknown;
 let gatewayDown = false;
 let revokeUnavailable = false;
 let rejectDuplicateRevoke = false;
@@ -96,7 +97,7 @@ before(async () => {
         json(401, { error: "unauthorized" });
         return;
       }
-      json(200, { data: [{ id: modelId, name: "Tokenplan One", context_length: 200_000 }] });
+      json(200, modelResponse ?? { data: [{ id: modelId, name: "Tokenplan One", context_length: 200_000 }] });
       return;
     }
     if (req.method === "GET" && req.url === "/api/client/usage") {
@@ -282,6 +283,14 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   await uninstallSetup();
   assert.equal(readFileSync(foreign, "utf8"), "keep me");
   assert.equal(readFileSync(profile, "utf8"), 'model = "custom"\n');
+  modelResponse = {data: []};
+  revoked.length = 0;
+  try { assert.equal(await exec(setup), 21); } finally { modelResponse = undefined; }
+  assert.deepEqual(revoked, ['424242']);
+  assert.ok(!existsSync(join(home, 'tokenplan', 'credential.json')));
+  assert.ok(!existsSync(join(app, 'connected-profile.json')));
+  assert.doesNotMatch(readFileSync(config, 'utf8'), /codex-desktop-tokenplan@tokenplan/);
+  await uninstallSetup();
   const firstLogin = seenPaths.length;
   revoked.length = 0;
   assert.equal(await exec(setup), 0);
@@ -335,14 +344,22 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   const cache = join(home, "plugins", "cache", "tokenplan", "codex-desktop-tokenplan", "1.4.0-rc.0", "dist", "cli.js");
   assert.equal(readFileSync(cache, "utf8") === previous, true, "previous CLI missing from Codex");
   const beforeUpgrade = readFileSync(config);
-  const beforeReject = seenPaths.length;
-  modelsReject = true;
-  try { assert.equal(await exec(setup), 20); } finally { modelsReject = false; }
-  assert.ok(seenPaths.slice(beforeReject).includes("GET /v1/models"));
-  assert.equal(JSON.parse(readFileSync(manifest, "utf8")).version, "1.4.0-rc.0");
-  assert.ok(readFileSync(cli, "utf8") === previous && readFileSync(cache, "utf8") === previous);
-  assert.ok(readFileSync(config).equals(beforeUpgrade));
-  assert.equal((await runCli(home, "doctor")).code, 0);
+  const priorKey = readFileSync(join(home, 'tokenplan', 'credential.json'));
+  for (const expected of [20, 21]) {
+    const beforeReject = seenPaths.length;
+    modelsReject = expected === 20;
+    modelResponse = expected === 21 ? {data: []} : undefined;
+    try { assert.equal(await exec(setup), expected); } finally {
+      modelsReject = false;
+      modelResponse = undefined;
+    }
+    assert.ok(seenPaths.slice(beforeReject).includes('GET /v1/models'));
+    assert.equal(JSON.parse(readFileSync(manifest, 'utf8')).version, '1.4.0-rc.0');
+    assert.ok(readFileSync(cli, 'utf8') === previous && readFileSync(cache, 'utf8') === previous);
+    assert.ok(readFileSync(config).equals(beforeUpgrade));
+    assert.ok(readFileSync(join(home, 'tokenplan', 'credential.json')).equals(priorKey));
+    assert.equal((await runCli(home, 'doctor')).code, 0);
+  }
   assert.equal(await exec(setup), 0);
   assert.equal(JSON.parse(readFileSync(manifest, "utf8")).version, original.version);
   assert.equal(seenPaths.slice(firstLogin).filter(p => p === "POST /api/client/device/start").length, 1);
@@ -592,6 +609,30 @@ test("install (device flow through a bare 429), usage, auth, usage prompt and un
     assert.equal(existsSync(join(home, "tokenplan")), false);
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("install distinguishes empty model lists from invalid responses without exposing data", async () => {
+  // РИСК: проверяем клиент на локальных ответах, а не доступность моделей подписки.
+  for (const [response, reason] of [
+    [{data: []}, 'список моделей пуст'],
+    [{data: [{name: API_KEY}, null]}, 'записей: 2, нет пригодных идентификаторов'],
+    [{error: API_KEY}, 'ответ не содержит списка моделей'],
+  ] as const) {
+    const home = mkdtempSync(join(tmpdir(), 'tp-model-response-'));
+    modelResponse = response;
+    revoked.length = 0;
+    try {
+      const failed = await runCli(home, 'install');
+      assert.equal(failed.code, 21);
+      assert.ok(failed.stderr.includes(reason), failed.stderr);
+      assert.ok(!failed.stderr.includes(API_KEY));
+      assert.deepEqual(revoked, ['424242']);
+      assert.ok(!existsSync(join(home, 'tokenplan', 'credential.json')));
+    } finally {
+      modelResponse = undefined;
+      rmSync(home, {recursive:true, force:true});
+    }
   }
 });
 

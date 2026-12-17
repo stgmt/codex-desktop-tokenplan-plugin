@@ -295,12 +295,21 @@ function toCodexModel(raw, priority) {
     base_instructions: BASE_INSTRUCTIONS
   };
 }
-function modelList(payload) {
-  if (Array.isArray(payload)) return payload.map(table).filter((m) => Object.keys(m).length > 0);
+function modelEntries(payload) {
+  if (Array.isArray(payload)) return payload;
   const root = table(payload);
-  const list = Array.isArray(root.data) ? root.data : Array.isArray(root.models) ? root.models : [];
-  return list.map(table).filter((m) => Object.keys(m).length > 0);
+  return Array.isArray(root.data) ? root.data : Array.isArray(root.models) ? root.models : null;
 }
+function modelList(payload) {
+  return (modelEntries(payload) ?? []).map(table).filter((m) => Object.keys(m).length > 0);
+}
+var EmptyCatalogError = class extends Error {
+  constructor(payload) {
+    const list = modelEntries(payload);
+    const reason = !list ? "\u043E\u0442\u0432\u0435\u0442 \u043D\u0435 \u0441\u043E\u0434\u0435\u0440\u0436\u0438\u0442 \u0441\u043F\u0438\u0441\u043A\u0430 \u043C\u043E\u0434\u0435\u043B\u0435\u0439" : list.length === 0 ? "\u0441\u043F\u0438\u0441\u043E\u043A \u043C\u043E\u0434\u0435\u043B\u0435\u0439 \u043F\u0443\u0441\u0442" : `\u0437\u0430\u043F\u0438\u0441\u0435\u0439: ${list.length}, \u043D\u0435\u0442 \u043F\u0440\u0438\u0433\u043E\u0434\u043D\u044B\u0445 \u0438\u0434\u0435\u043D\u0442\u0438\u0444\u0438\u043A\u0430\u0442\u043E\u0440\u043E\u0432`;
+    super(`Tokenplan /models: ${reason}.`);
+  }
+};
 function toCodexCatalog(payload) {
   const models = [];
   for (const raw of modelList(payload)) {
@@ -473,7 +482,7 @@ async function fetchModels(gatewayBase, apiKey, timeoutMs = 15e3) {
   if (!res.ok) throw new Error(`GET /models failed: ${errorMessage(res.status, text)} (${res.status})`);
   const payload = JSON.parse(text);
   const catalog = toCodexCatalog(payload);
-  if (catalog.models.length === 0) throw new Error("the gateway returned an empty model catalog");
+  if (catalog.models.length === 0) throw new EmptyCatalogError(payload);
   return { catalog, payload };
 }
 async function revokeDevice(apiBase, apiKey, tokenId) {
@@ -1650,7 +1659,7 @@ async function runDoctor(codexHome, config) {
       lines.push(`PASS key-validates: GET /models returned ${catalog.models.length} models`);
     } catch (error) {
       const message = error.message;
-      if (/rejected the key|empty model catalog/.test(message)) {
+      if (error instanceof EmptyCatalogError || /rejected the key/.test(message)) {
         lines.push(`FAIL key-validates: ${message}`);
         failed = true;
       } else {
@@ -1958,7 +1967,6 @@ async function install(options, config) {
       device_label: loginResult.deviceLabel,
       gateway_base: config.gatewayBase
     }));
-    if (models.catalog.models.length === 0) throw new Error("the gateway returned an empty model catalog");
     const catalogText = `${JSON.stringify(models.catalog, null, 2)}
 `;
     await replace(p.catalog, () => writeAtomic(p.catalog, catalogText));
@@ -2241,6 +2249,7 @@ ${USAGE}`);
   } catch (error) {
     if (command === "refresh" && options.hook) return 0;
     console.error(`tokenplan-codex: ${error.message}`);
+    if (error instanceof EmptyCatalogError && (command === "install" || command === "setup")) return 21;
     return 1;
   }
 }
