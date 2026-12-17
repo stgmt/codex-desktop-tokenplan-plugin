@@ -666,12 +666,20 @@ test("unverified backup from previous CLI is preserved with actionable recovery"
       assert.equal(readFileSync(backup, "utf8"), original);
     }
     assert.deepEqual(seenPaths.slice(start), []);
-    renameSync(backup, `${backup}.saved`);
+    const saved = join(mkdtempSync(join(home, "recovery-")), "original.toml");
+    renameSync(backup, saved);
     const removed = await runCli(home, "uninstall");
     assert.equal(removed.code, 0, removed.stderr);
     assert.ok(!existsSync(profile));
-    renameSync(`${backup}.saved`, profile);
+    renameSync(saved, profile);
     assert.equal(readFileSync(profile, "utf8"), original);
+    const installed = await runCli(home, "install");
+    assert.equal(installed.code, 0, installed.stderr);
+    assert.equal(readFileSync(backup, "utf8"), original);
+    const clean = await runCli(home, "uninstall");
+    assert.equal(clean.code, 0, clean.stderr);
+    assert.equal(readFileSync(profile, "utf8"), original);
+    assert.ok(!existsSync(backup));
   } finally { rmSync(home, {recursive:true, force:true}); }
 });
 
