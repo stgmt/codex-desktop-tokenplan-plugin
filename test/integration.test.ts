@@ -24,6 +24,7 @@ let tokenPolls = 0;
 let modelsReject = false;
 let gatewayDown = false;
 let revokeUnavailable = false;
+let rejectDuplicateRevoke = false;
 let deviceLimit = false;
 let pollMode: "normal" | "pendingForever" | "destroyFirst" = "normal";
 let startExpiresIn = 30;
@@ -111,6 +112,7 @@ before(async () => {
     }
     if (req.method === "DELETE" && req.url?.startsWith("/api/client/devices/")) {
       if (revokeUnavailable) { json(503, {error: "unavailable"}); return; }
+      if (rejectDuplicateRevoke && revoked.length) { json(401, {error:"invalid_token"}); return; }
       if (req.headers.authorization !== `Bearer ${API_KEY}`) { json(401, {}); return; }
       revoked.push(decodeURIComponent(req.url.slice("/api/client/devices/".length)));
       json(200, {});
@@ -364,6 +366,26 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   } finally { writeFileSync(profile, savedProfile); }
   const attrib = join(process.env.SystemRoot!, "System32", "attrib.exe");
   const backup = `${profile}.bak`;
+  const savedBackup = readFileSync(backup);
+  const installedKey = join(home, "tokenplan", "credential.json");
+  const savedKey = readFileSync(installedKey);
+  const checkStoppedBeforeRevoke = async () => {
+    const start = seenPaths.length;
+    await uninstallSetup(true);
+    assert.deepEqual(seenPaths.slice(start).filter(path => path.startsWith("DELETE ")), []);
+    assert.equal(JSON.parse(readFileSync(marker, "utf8")).phase, "active");
+    assert.ok(readFileSync(installedKey).equals(savedKey));
+    assert.ok(readFileSync(profile).equals(savedProfile));
+    assert.ok(readFileSync(config).equals(savedConfig));
+  };
+  writeFileSync(backup, 'model = "other"\n');
+  try {
+    await checkStoppedBeforeRevoke();
+    assert.equal(readFileSync(backup, "utf8"), 'model = "other"\n');
+  } finally { writeFileSync(backup, savedBackup); }
+  execFileSync(attrib, ["+R", installedKey]);
+  try { await checkStoppedBeforeRevoke(); }
+  finally { execFileSync(attrib, ["-R", installedKey]); }
   renameSync(backup, `${backup}.saved`);
   mkdirSync(backup);
   try {
@@ -622,6 +644,58 @@ test("install survives a destroyed first poll connection without hot-looping", a
   } finally {
     pollMode = "normal";
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("install and uninstall reject added, missing or replaced profile backups", async () => {
+  for (const original of [null, 'model = "before"\n']) {
+    const home = mkdtempSync(join(tmpdir(), "tp-backup-check-"));
+    const profile = join(home, "tokenplan.config.toml");
+    const backup = `${profile}.bak`;
+    revoked.length = 0;
+    try {
+      if (original) writeFileSync(profile, original);
+      assert.equal((await runCli(home, "install")).code, 0);
+      const managed = readFileSync(profile, "utf8");
+      if (original) {
+        rmSync(backup);
+        assert.notEqual((await runCli(home, "uninstall")).code, 0);
+      }
+      writeFileSync(backup, "# foreign");
+      for (const action of ["install", "uninstall"]) {
+        assert.notEqual((await runCli(home, action)).code, 0);
+        assert.equal(readFileSync(profile, "utf8"), managed);
+        assert.equal(readFileSync(backup, "utf8"), "# foreign");
+        assert.deepEqual(revoked, []);
+      }
+      if (original) writeFileSync(backup, original); else rmSync(backup);
+      assert.equal((await runCli(home, "uninstall")).code, 0);
+      assert.equal(existsSync(profile) ? readFileSync(profile, "utf8") : null, original);
+    } finally { rmSync(home, {recursive:true, force:true}); }
+  }
+});
+
+test("Windows read-only credential must stop uninstall before revoking the device", {skip: process.platform !== "win32"}, async () => {
+  const home = mkdtempSync(join(tmpdir(), "tp-readonly-key-"));
+  const key = join(home, "tokenplan", "credential.json");
+  const attrib = join(process.env.SystemRoot!, "System32", "attrib.exe");
+  revoked.length = 0;
+  rejectDuplicateRevoke = true;
+  try {
+    assert.equal((await runCli(home, "install")).code, 0);
+    const before = seenPaths.length;
+    execFileSync(attrib, ["+R", key]);
+    try {
+      assert.notEqual((await runCli(home, "uninstall")).code, 0);
+      assert.deepEqual(seenPaths.slice(before).filter(p => p.startsWith("DELETE ")), []);
+      assert.deepEqual(revoked, []);
+    } finally { execFileSync(attrib, ["-R", key]); }
+    assert.equal((await runCli(home, "uninstall")).code, 0);
+    assert.deepEqual(revoked, ["424242"]);
+    assert.ok(!existsSync(key));
+  } finally {
+    rejectDuplicateRevoke = false;
+    rmSync(home, {recursive:true, force:true});
   }
 });
 

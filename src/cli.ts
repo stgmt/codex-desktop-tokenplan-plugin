@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { existsSync, realpathSync } from "node:fs";
-import { mkdir, open, readFile, readdir, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, readdir, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { basename, dirname, join, resolve } from "node:path";
@@ -261,11 +261,33 @@ async function login(options: Options, config: GatewayConfig): Promise<LoginResu
   return { apiKey: token.apiKey, tokenId: token.tokenId, deviceLabel: token.deviceLabel, justIssued: true };
 }
 
+function backupStamp(data: Buffer | string | null): string {
+  return `# tokenplan-profile-backup: ${data === null ? "none" : createHash("sha256").update(data).digest("hex")}`;
+}
+
+async function verifiedBackup(p: ReturnType<typeof pathsFor>) {
+  const profile = await readFile(p.profile, "utf8");
+  const file = await lstat(p.profileBak).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  });
+  if (file && !file.isFile()) throw new Error("Резервная копия профиля не является обычным файлом.");
+  const data = file ? await readFile(p.profileBak) : null;
+  const stamps = profile.split(/\r?\n/).filter(line => line.startsWith("# tokenplan-profile-backup:"));
+  // An unmarked profile cannot establish ownership of any backup file.
+  if (!stamps.length && !file) return null;
+  if (stamps.length !== 1 || stamps[0] !== backupStamp(data)) {
+    throw new Error("Резервная копия профиля не соответствует исходной. Восстановите её перед повтором.");
+  }
+  return data;
+}
+
 async function install(options: Options, config: GatewayConfig): Promise<void> {
   const p = pathsFor(options.codexHome);
   const savedLogin = await readCredential(p.credential);
   const desktopBak = join(options.codexHome, "config.toml.bak-tokenplan");
   const managed = existsSync(p.profile) && isManaged(await readFile(p.profile, "utf8"));
+  const savedBackup = managed ? await verifiedBackup(p) : null;
   if (!managed && (existsSync(p.profileBak) || existsSync(desktopBak))) {
     throw new Error("Уже существует резервная копия настроек Codex. Сохраните её отдельно перед установкой.");
   }
@@ -331,7 +353,8 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
       cliPath: SELF_CLI,
     };
     const profile = applyProfile(existing, profileOptions);
-    await replace(p.profile, () => writeAtomic(p.profile, renderProfile(profile)));
+    const stamp = backupStamp(managed ? savedBackup : existingText);
+    await replace(p.profile, () => writeAtomic(p.profile, `${renderProfile(profile)}\n${stamp}\n`));
 
     // Codex Desktop reads <CODEX_HOME>/config.toml, not the CLI profile: add
     // only the provider table there (the native default stays), with a
@@ -453,12 +476,14 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
     throw new Error("Данные подключения Tokenplan недоступны. Удаление остановлено до проверки устройства.");
   }
   // Read before revoking: an inaccessible backup must not strand the user.
-  const profileBackup = existsSync(p.profileBak) ? await readFile(p.profileBak) : null;
+  const profileBackup = await verifiedBackup(p);
   async function disconnectDevice() {
     if (!credential?.token_id) return;
     if (credential.gateway_base !== config.gatewayBase || !/^\d+$/.test(credential.token_id)) {
       throw new Error("Cannot verify the original Tokenplan server or device ID. Nothing removed.");
     }
+    // A read-only credential cannot record revocation on Windows.
+    await (await open(p.credential, "r+")).close();
     await revokeDevice(effectiveApiBase(credential, config.apiBase), credential.api_key, credential.token_id);
     // A later failure (e.g. a locked executable) must not require a second
     // authenticated DELETE with the key that the server just revoked.

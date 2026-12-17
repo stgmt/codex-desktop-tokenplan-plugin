@@ -2,7 +2,7 @@
 
 // src/cli.ts
 import { existsSync, realpathSync } from "node:fs";
-import { mkdir as mkdir3, open as open2, readFile as readFile4, readdir, rename as rename2, rm as rm3, rmdir, writeFile as writeFile2 } from "node:fs/promises";
+import { lstat, mkdir as mkdir3, open as open2, readFile as readFile4, readdir, rename as rename2, rm as rm3, rmdir, writeFile as writeFile2 } from "node:fs/promises";
 import { spawn as spawn2, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { basename, dirname as dirname2, join as join3, resolve as resolve2 } from "node:path";
@@ -1892,11 +1892,30 @@ async function login(options, config) {
   const token = await pollDeviceToken(config.apiBase, start);
   return { apiKey: token.apiKey, tokenId: token.tokenId, deviceLabel: token.deviceLabel, justIssued: true };
 }
+function backupStamp(data) {
+  return `# tokenplan-profile-backup: ${data === null ? "none" : createHash("sha256").update(data).digest("hex")}`;
+}
+async function verifiedBackup(p) {
+  const profile = await readFile4(p.profile, "utf8");
+  const file = await lstat(p.profileBak).catch((err) => {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  });
+  if (file && !file.isFile()) throw new Error("\u0420\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u043F\u0440\u043E\u0444\u0438\u043B\u044F \u043D\u0435 \u044F\u0432\u043B\u044F\u0435\u0442\u0441\u044F \u043E\u0431\u044B\u0447\u043D\u044B\u043C \u0444\u0430\u0439\u043B\u043E\u043C.");
+  const data = file ? await readFile4(p.profileBak) : null;
+  const stamps = profile.split(/\r?\n/).filter((line) => line.startsWith("# tokenplan-profile-backup:"));
+  if (!stamps.length && !file) return null;
+  if (stamps.length !== 1 || stamps[0] !== backupStamp(data)) {
+    throw new Error("\u0420\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u043F\u0440\u043E\u0444\u0438\u043B\u044F \u043D\u0435 \u0441\u043E\u043E\u0442\u0432\u0435\u0442\u0441\u0442\u0432\u0443\u0435\u0442 \u0438\u0441\u0445\u043E\u0434\u043D\u043E\u0439. \u0412\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u0435 \u0435\u0451 \u043F\u0435\u0440\u0435\u0434 \u043F\u043E\u0432\u0442\u043E\u0440\u043E\u043C.");
+  }
+  return data;
+}
 async function install(options, config) {
   const p = pathsFor(options.codexHome);
   const savedLogin = await readCredential(p.credential);
   const desktopBak = join3(options.codexHome, "config.toml.bak-tokenplan");
   const managed = existsSync(p.profile) && isManaged(await readFile4(p.profile, "utf8"));
+  const savedBackup = managed ? await verifiedBackup(p) : null;
   if (!managed && (existsSync(p.profileBak) || existsSync(desktopBak))) {
     throw new Error("\u0423\u0436\u0435 \u0441\u0443\u0449\u0435\u0441\u0442\u0432\u0443\u0435\u0442 \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A Codex. \u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u0435 \u0435\u0451 \u043E\u0442\u0434\u0435\u043B\u044C\u043D\u043E \u043F\u0435\u0440\u0435\u0434 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u043E\u0439.");
   }
@@ -1952,7 +1971,10 @@ async function install(options, config) {
       cliPath: SELF_CLI
     };
     const profile = applyProfile(existing, profileOptions);
-    await replace(p.profile, () => writeAtomic(p.profile, renderProfile(profile)));
+    const stamp = backupStamp(managed ? savedBackup : existingText);
+    await replace(p.profile, () => writeAtomic(p.profile, `${renderProfile(profile)}
+${stamp}
+`));
     if (desktopText !== null && !existsSync(desktopBak)) {
       await replace(desktopBak, () => writeFile2(desktopBak, desktopText, { flag: "wx", mode: 384 }));
     }
@@ -2066,12 +2088,13 @@ async function uninstall(options, config) {
   if (!credential && process.env.TOKENPLAN_REQUIRE_PROFILE === "1") {
     throw new Error("\u0414\u0430\u043D\u043D\u044B\u0435 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F Tokenplan \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u044B. \u0423\u0434\u0430\u043B\u0435\u043D\u0438\u0435 \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043E \u0434\u043E \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430.");
   }
-  const profileBackup = existsSync(p.profileBak) ? await readFile4(p.profileBak) : null;
+  const profileBackup = await verifiedBackup(p);
   async function disconnectDevice() {
     if (!credential?.token_id) return;
     if (credential.gateway_base !== config.gatewayBase || !/^\d+$/.test(credential.token_id)) {
       throw new Error("Cannot verify the original Tokenplan server or device ID. Nothing removed.");
     }
+    await (await open2(p.credential, "r+")).close();
     await revokeDevice(effectiveApiBase(credential, config.apiBase), credential.api_key, credential.token_id);
     await writeCredential(p.credential, { ...credential, token_id: null });
   }
