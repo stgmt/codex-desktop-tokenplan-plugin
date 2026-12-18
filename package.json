@@ -1,6 +1,6 @@
 {
   "name": "codex-desktop-tokenplan-plugin",
-  "version": "1.2.0",
+  "version": "1.4.0-rc.1",
   "description": "Tokenplan provider for Codex Desktop: subscription login, catalog, separate usage",
   "license": "MIT",
   "type": "module",

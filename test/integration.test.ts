@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { symlinkSync, rmdirSync } from "node:fs";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { once } from "node:events";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -17,7 +23,10 @@ let server: Server;
 let apiBase = "";
 let tokenPolls = 0;
 let modelsReject = false;
+let modelResponse: unknown;
 let gatewayDown = false;
+let revokeUnavailable = false;
+let rejectDuplicateRevoke = false;
 let deviceLimit = false;
 let pollMode: "normal" | "pendingForever" | "destroyFirst" = "normal";
 let startExpiresIn = 30;
@@ -36,7 +45,7 @@ before(async () => {
       json(200, {
         device_code: "dev-code-1",
         user_code: "USER1",
-        verification_url: `${apiBase}/approve?user_code=USER1`,
+        verification_url: `${apiBase}/device?user_code=USER1`,
         expires_in: startExpiresIn,
         interval: 1,
       });
@@ -88,7 +97,7 @@ before(async () => {
         json(401, { error: "unauthorized" });
         return;
       }
-      json(200, { data: [{ id: modelId, name: "Tokenplan One", context_length: 200_000 }] });
+      json(200, modelResponse ?? { data: [{ id: modelId, name: "Tokenplan One", context_length: 200_000 }] });
       return;
     }
     if (req.method === "GET" && req.url === "/api/client/usage") {
@@ -104,6 +113,9 @@ before(async () => {
       return;
     }
     if (req.method === "DELETE" && req.url?.startsWith("/api/client/devices/")) {
+      if (revokeUnavailable) { json(503, {error: "unavailable"}); return; }
+      if (rejectDuplicateRevoke && revoked.length) { json(401, {error:"invalid_token"}); return; }
+      if (req.headers.authorization !== `Bearer ${API_KEY}`) { json(401, {}); return; }
       revoked.push(decodeURIComponent(req.url.slice("/api/client/devices/".length)));
       json(200, {});
       return;
@@ -120,12 +132,12 @@ function runCli(codexHome: string, ...args: string[]): Promise<{ code: number; s
   return runCliEnv(codexHome, args, {});
 }
 
-function runCliEnv(codexHome: string, args: string[], overrides: Record<string, string>, input = ""): Promise<{ code: number; stdout: string; stderr: string }> {
+function runCliEnv(codexHome: string, args: string[], overrides: Record<string, string>, input = "", cli = CLI): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: codexHome, TOKENPLAN_API_URL: apiBase, TOKENPLAN_NO_BROWSER: "1", TOKENPLAN_NO_HOOK_TRUST: "1", TOKENPLAN_NO_SHIM: "1", TOKENPLAN_NO_UPDATE_CHECK: "1", ...overrides };
+    const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: codexHome, TOKENPLAN_API_URL: apiBase, TOKENPLAN_NO_BROWSER: "1", TOKENPLAN_NO_HOOK_TRUST: "1", TOKENPLAN_NO_SHIM: "1", TOKENPLAN_NO_HUD: "1", TOKENPLAN_NO_UPDATE_CHECK: "1", ...overrides };
     delete env.TOKENPLAN_BASE_URL;
     delete env.TOKENPLAN_API_KEY;
-    const child = spawn(process.execPath, [CLI, ...args], { env, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [cli, ...args], { env, stdio: ["pipe", "pipe", "pipe"] });
     child.stdin.end(input);
     let stdout = "";
     let stderr = "";
@@ -138,14 +150,413 @@ function runCliEnv(codexHome: string, args: string[], overrides: Record<string, 
   });
 }
 
-test("install (device flow through a bare 429), usage, auth, mcp and uninstall", async () => {
+test("unsafe model server is rejected before device login or reading a pasted key", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tp-insecure-"));
+  try {
+    const before = seenPaths.length;
+    for (const extra of [[], ["--paste"]]) {
+      const result = await runCliEnv(home, ["install", "--base-url", "http://unsafe.invalid/v1", ...extra], {});
+      assert.notEqual(result.code, 0);
+      assert.match(result.stderr, /HTTPS/);
+      assert.doesNotMatch(result.stderr, /Paste your/);
+    }
+    assert.equal(before, seenPaths.length);
+  } finally { rmSync(home, {recursive:true, force:true}); }
+});
+
+test("Windows picker: fail closed, restore override on HUD failure, run real CLI without PowerShell on PATH", {
+  skip: process.platform !== "win32" || process.env.TOKENPLAN_VM_PICKER !== "1",
+}, async () => {
+  assert.equal(process.env.COMPUTERNAME, "WIN-Q4A4QIAU8CU");
+  const shell = join(process.env.SystemRoot!, "System32/WindowsPowerShell/v1.0/powershell.exe");
+  const ps = (cmd: string) => execFileSync(shell, ["-NoProfile", "-NonInteractive", "-Command", cmd], {encoding:"utf8"}).trim();
+  const current = () => ps("[Environment]::GetEnvironmentVariable('CODEX_CLI_PATH','User')");
+  assert.equal(current(), "");
+  const home = mkdtempSync(join(tmpdir(), "tp-picker-"));
+  const opts = {TOKENPLAN_NO_SHIM:"0", Path:join(process.env.SystemRoot!, "System32")};
+  const shim = join(home, "tokenplan", "shim");
+  const hud = join(home, "tokenplan", "hud");
+  try {
+    mkdirSync(join(home,"tokenplan"));
+    for (const bad of [shim, hud]) {
+      writeFileSync(bad, "not a directory");
+      const failed = await runCliEnv(home, ["install"], opts);
+      assert.notEqual(failed.code, 0, `installation silently accepted ${bad}`);
+      assert.equal(current(), "");
+      assert.ok(!existsSync(join(home,"tokenplan","credential.json")));
+      assert.equal(readFileSync(bad,"utf8"), "not a directory");
+      rmSync(bad);
+    }
+    const result = await runCliEnv(home, ["install"], opts);
+    assert.equal(result.code, 0, result.stderr);
+    const installed = current();
+    assert.ok(installed.startsWith(shim + "\\codex-") && installed.endsWith(".exe"));
+    assert.match(execFileSync(installed, ["--version"], {encoding:"utf8", timeout:15000, env:{...process.env,CODEX_HOME:home}}), /codex-cli/);
+    const app = spawn(installed, ["app-server"], {env:{...process.env,CODEX_HOME:home},timeout:30000});
+    const closed = once(app, "close");
+    app.stderr.resume();
+    const send = (message: object) => app.stdin.write(JSON.stringify(message) + "\n");
+    let listed = false;
+    try {
+      send({id:1,method:"initialize",params:{clientInfo:{name:"tokenplan_test",version:"1.0"}}});
+      for await (const line of createInterface({input:app.stdout})) {
+        const reply = JSON.parse(line);
+        if (reply.id === 1) {
+          assert.ok(reply.result, `initialize: ${reply.error?.code}`);
+          send({method:"initialized"});
+          send({id:2,method:"model/list",params:{}});
+        } else if (reply.id === 2) {
+          assert.ok(reply.result, `model/list: ${reply.error?.code}`);
+          const models: {model:string;isDefault:boolean}[] = reply.result.data;
+          assert.equal(models.filter(m => m.model === modelId && !m.isDefault).length, 1);
+          assert.ok(models.some(m => m.model !== modelId && m.isDefault));
+          listed = true;
+          break;
+        }
+      }
+      assert.ok(listed, "Codex app-server did not return model/list");
+    } finally {
+      app.stdin.end();
+      await closed;
+    }
+    assert.equal((await runCliEnv(home, ["uninstall"], opts)).code, 0);
+    assert.equal(current(), "");
+  } finally {
+    if (current().startsWith(shim + "\\codex-")) ps("[Environment]::SetEnvironmentVariable('CODEX_CLI_PATH',$null,'User')");
+    rmSync(home, {recursive:true, force:true});
+  }
+});
+
+// Dedicated VM only: the Windows package registers a per-user uninstaller.
+// РИСК: loopback simulates device approval, not a live subscription or visible HUD.
+test("Windows setup: reject failed login, retry, enable in Codex and uninstall", {
+  skip: process.platform !== "win32" || !process.env.TOKENPLAN_VM_SETUP,
+}, async (t) => {
+  const setup = process.env.TOKENPLAN_VM_SETUP!;
+  const normalApp = join(process.env.LOCALAPPDATA!, "Programs", "TokenplanCodex");
+  assert.ok(!existsSync(normalApp), "refusing to touch an existing installation");
+  const home = mkdtempSync(join(tmpdir(), "tp-inno-"));
+  const app = join(home, "Tokenplan test");
+  const config = join(home, "config.toml");
+  writeFileSync(config, 'model = "native-model"\n');
+  const exec = (file: string, command?: string[]) => new Promise<number | null>((resolve, reject) => {
+    const env = { ...process.env, CODEX_HOME: home, TOKENPLAN_API_URL: apiBase,
+      TOKENPLAN_NO_BROWSER: "1", TOKENPLAN_NO_SHIM: "1", TOKENPLAN_NO_HUD: "1", TOKENPLAN_NO_UPDATE_CHECK: "1" };
+    for (const key of Object.keys(env)) if (key.toLowerCase() === "path") Reflect.deleteProperty(env, key);
+    Object.assign(env, { Path: `${process.env.SystemRoot}\\System32;${process.env.SystemRoot}` });
+    const args = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"];
+    if (file === setup) args.push(`/DIR=${app}`);
+    const child = spawn(file, command ?? args, {env, stdio: "ignore", timeout: 90000});
+    child.once("error", reject);
+    child.once("exit", resolve);
+  });
+  const foreign = join(home, "tokenplan", "user-data.txt");
+  const profile = join(home, "tokenplan.config.toml");
+  mkdirSync(join(home, "tokenplan"));
+  writeFileSync(foreign, "keep me");
+  writeFileSync(profile, 'model = "custom"\n');
+  const uninstallSetup = async (expectFailure = false) => {
+    const records = readdirSync(app).filter(file => /^unins\d+\.dat$/i.test(file));
+    assert.equal(records.length, 1);
+    const uninstaller = join(app, records[0]!.replace(/\.dat$/i, ".exe"));
+    const code = await exec(uninstaller);
+    if (expectFailure) {
+      assert.notEqual(code, null);
+      assert.notEqual(code, 0);
+      assert.ok(existsSync(uninstaller) && existsSync(join(app, records[0]!)));
+      return;
+    }
+    assert.equal(code, 0);
+    // Inno schedules its own executable for asynchronous deletion on Windows.
+    const until = Date.now() + 15000;
+    while (existsSync(uninstaller) && Date.now() < until) await delay(200);
+    assert.ok(!existsSync(uninstaller), "uninstaller remained after cleanup");
+  };
+  t.after(async () => {
+    modelsReject = false;
+    if (existsSync(app) && readdirSync(app).some(file => /^unins\d+\.dat$/i.test(file))) await uninstallSetup();
+  });
+  modelsReject = true;
+  try { assert.equal(await exec(setup), 20); } finally { modelsReject = false; }
+  assert.ok(!existsSync(join(home, "tokenplan", "credential.json")));
+  assert.doesNotMatch(readFileSync(config, "utf8"), /codex-desktop-tokenplan@tokenplan/);
+  await uninstallSetup();
+  assert.equal(readFileSync(foreign, "utf8"), "keep me");
+  assert.equal(readFileSync(profile, "utf8"), 'model = "custom"\n');
+  modelResponse = {data: []};
+  revoked.length = 0;
+  try { assert.equal(await exec(setup), 21); } finally { modelResponse = undefined; }
+  assert.deepEqual(revoked, ['424242']);
+  assert.ok(!existsSync(join(home, 'tokenplan', 'credential.json')));
+  assert.ok(!existsSync(join(app, 'connected-profile.json')));
+  assert.doesNotMatch(readFileSync(config, 'utf8'), /codex-desktop-tokenplan@tokenplan/);
+  await uninstallSetup();
+  const firstLogin = seenPaths.length;
+  revoked.length = 0;
+  assert.equal(await exec(setup), 0);
+  // Codex returns the long marketplace path even when Windows supplies an 8.3 TEMP.
+  // Reopen the same installation before changing any package files.
+  assert.equal(await exec(join(app, 'runtime', 'node.exe'), [join(app, 'windows-setup.mjs'), 'install']), 0,
+    'existing marketplace must match its own installation directory');
+  // РИСК: предыдущая сборка отличается манифестом и байтами CLI, регистрация в Codex настоящая.
+  const installed = join(app, "plugins", "codex-desktop-tokenplan");
+  const manifest = join(installed, ".codex-plugin", "plugin.json");
+  const original = JSON.parse(readFileSync(manifest, "utf8"));
+  // A second source with the same manifest must not take over the first marketplace.
+  const other = join(home, 'Tokenplan test copy');
+  const otherSetup = join(other, 'windows-setup.mjs');
+  const otherHome = join(home, 'other home');
+  mkdirSync(otherHome);
+  cpSync(join(app, 'windows-setup.mjs'), otherSetup);
+  cpSync(manifest, join(other, 'plugins', 'codex-desktop-tokenplan', '.codex-plugin', 'plugin.json'));
+  const beforeConflict = readFileSync(config);
+  const registration = join(app, 'connected-profile.json');
+  const beforeRegistration = readFileSync(registration);
+  const beforeConflictRequests = seenPaths.length;
+  // Keep the loopback server running while checking for unexpected requests.
+  const runSetup = promisify(execFile);
+  for (const [script, target, reason] of [
+    [otherSetup, home, 'Уже подключён другой источник Tokenplan'],
+    [join(app, 'windows-setup.mjs'), otherHome, 'Tokenplan настроен для другого профиля Codex'],
+  ] as const) {
+    await assert.rejects(runSetup(join(app, 'runtime', 'node.exe'), [script, 'install'], {
+      env: {...process.env, CODEX_HOME:target, TOKENPLAN_API_URL:apiBase, TOKENPLAN_NO_BROWSER:'1',
+        TOKENPLAN_NO_SHIM:'1', TOKENPLAN_NO_HUD:'1', TOKENPLAN_NO_UPDATE_CHECK:'1'},
+      timeout: 30000, encoding: 'utf8', windowsHide: true,
+    }), (e: {code?:number; stderr?:string}) => e.code === 1 && !!e.stderr?.includes(reason));
+    assert.ok(readFileSync(config).equals(beforeConflict));
+    assert.ok(readFileSync(registration).equals(beforeRegistration));
+    assert.equal(seenPaths.length, beforeConflictRequests);
+    assert.ok(!existsSync(join(other, 'connected-profile.json')));
+    assert.deepEqual(readdirSync(otherHome), []);
+  }
+  const cli = join(installed, "dist", "cli.js");
+  const previous = readFileSync(cli, "utf8") + "\n// prior build\n";
+  writeFileSync(cli, previous);
+  writeFileSync(manifest, JSON.stringify({...original, version:"1.4.0-rc.0"}));
+  const marker = join(app, "connected-profile.json");
+  const prior = JSON.parse(readFileSync(marker, "utf8"));
+  for (const file of prior.files) {
+    file.hash = createHash("sha256").update(readFileSync(join(app, file.path))).digest("hex");
+  }
+  writeFileSync(marker, JSON.stringify(prior));
+  assert.equal(await exec(join(app, "runtime", "node.exe"), [join(app, "windows-setup.mjs"), "install"]), 0);
+  const cache = join(home, "plugins", "cache", "tokenplan", "codex-desktop-tokenplan", "1.4.0-rc.0", "dist", "cli.js");
+  assert.equal(readFileSync(cache, "utf8") === previous, true, "previous CLI missing from Codex");
+  const beforeUpgrade = readFileSync(config);
+  const priorKey = readFileSync(join(home, 'tokenplan', 'credential.json'));
+  for (const expected of [20, 21]) {
+    const beforeReject = seenPaths.length;
+    modelsReject = expected === 20;
+    modelResponse = expected === 21 ? {data: []} : undefined;
+    try { assert.equal(await exec(setup), expected); } finally {
+      modelsReject = false;
+      modelResponse = undefined;
+    }
+    assert.ok(seenPaths.slice(beforeReject).includes('GET /v1/models'));
+    assert.equal(JSON.parse(readFileSync(manifest, 'utf8')).version, '1.4.0-rc.0');
+    assert.ok(readFileSync(cli, 'utf8') === previous && readFileSync(cache, 'utf8') === previous);
+    assert.ok(readFileSync(config).equals(beforeUpgrade));
+    assert.ok(readFileSync(join(home, 'tokenplan', 'credential.json')).equals(priorKey));
+    assert.equal((await runCli(home, 'doctor')).code, 0);
+  }
+  assert.equal(await exec(setup), 0);
+  assert.equal(JSON.parse(readFileSync(manifest, "utf8")).version, original.version);
+  assert.equal(seenPaths.slice(firstLogin).filter(p => p === "POST /api/client/device/start").length, 1);
+  assert.deepEqual(revoked, []);
+  const current = parseProfile(readFileSync(config, "utf8"));
+  const plugins = current.plugins as Record<string, {enabled: boolean}>;
+  assert.equal(plugins["codex-desktop-tokenplan@tokenplan"]?.enabled, true);
+  const runtime = join(app, "runtime", "node.exe");
+  const providers = current.model_providers as Record<string, {auth: {command: string}}>;
+  assert.equal(providers.tokenplan?.auth.command, runtime);
+  assert.ok(existsSync(runtime));
+  // РИСК: новый файл следующего выпуска добавлен в копию пакета, не в исходный журнал Inno.
+  const stage = join(home, "candidate");
+  for (const file of ["plugins", "windows-setup.mjs"]) cpSync(join(app, file), join(stage, file), {recursive:true});
+  const extra = join("plugins", "codex-desktop-tokenplan", "dist", "added", "release.txt");
+  mkdirSync(join(stage, "plugins", "codex-desktop-tokenplan", "dist", "added"));
+  writeFileSync(join(stage, extra), "upgrade only");
+  const upgrade = () => exec(runtime, [join(stage, "windows-setup.mjs"), "upgrade", app]);
+  const added = join(app, extra);
+  const addedDir = join(installed, "dist", "added");
+  const outside = join(home, "unrelated");
+  mkdirSync(outside);
+  symlinkSync(outside, addedDir, "junction");
+  try {
+    assert.equal(await upgrade(), 1);
+    assert.ok(!existsSync(join(outside, "release.txt")));
+  } finally { rmdirSync(addedDir); }
+  mkdirSync(addedDir);
+  writeFileSync(added, "personal");
+  assert.equal(await upgrade(), 1);
+  assert.equal(readFileSync(added,"utf8"), "personal");
+  rmSync(added);
+  assert.equal(await upgrade(), 0);
+  writeFileSync(added, "edited");
+  assert.equal(await upgrade(), 1);
+  assert.equal(readFileSync(added,"utf8"), "edited");
+  writeFileSync(added, "upgrade only");
+  assert.equal(await upgrade(), 0);
+  assert.equal(readFileSync(added,"utf8"), "upgrade only");
+  const personal = join(app,"notes.txt");
+  writeFileSync(personal,"not installed by Tokenplan");
+  assert.ok(readFileSync(join(home, "prompts", "tokenplanusage.md"), "utf8").includes(runtime));
+  assert.ok(existsSync(join(home, "tokenplan", "hud", "codex-hud.exe")));
+  assert.equal((await runCli(home, "doctor")).code, 0);
+  const savedProfile = readFileSync(profile);
+  const savedConfig = readFileSync(config);
+  writeFileSync(profile, 'model = "foreign"\n');
+  try {
+    await uninstallSetup(true);
+    assert.equal(readFileSync(profile, "utf8"), 'model = "foreign"\n');
+    assert.ok(readFileSync(config).equals(savedConfig));
+    assert.ok(existsSync(runtime) && existsSync(join(app, "connected-profile.json")));
+    assert.deepEqual(revoked, []);
+  } finally { writeFileSync(profile, savedProfile); }
+  const attrib = join(process.env.SystemRoot!, "System32", "attrib.exe");
+  const backup = `${profile}.bak`;
+  const savedBackup = readFileSync(backup);
+  const installedKey = join(home, "tokenplan", "credential.json");
+  const savedKey = readFileSync(installedKey);
+  const checkStoppedBeforeRevoke = async () => {
+    const start = seenPaths.length;
+    await uninstallSetup(true);
+    assert.deepEqual(seenPaths.slice(start).filter(path => path.startsWith("DELETE ")), []);
+    assert.equal(JSON.parse(readFileSync(marker, "utf8")).phase, "active");
+    assert.ok(readFileSync(installedKey).equals(savedKey));
+    assert.ok(readFileSync(profile).equals(savedProfile));
+    assert.ok(readFileSync(config).equals(savedConfig));
+  };
+  writeFileSync(backup, 'model = "other"\n');
+  try {
+    await checkStoppedBeforeRevoke();
+    assert.equal(readFileSync(backup, "utf8"), 'model = "other"\n');
+  } finally { writeFileSync(backup, savedBackup); }
+  execFileSync(attrib, ["+R", installedKey]);
+  try { await checkStoppedBeforeRevoke(); }
+  finally { execFileSync(attrib, ["-R", installedKey]); }
+  renameSync(backup, `${backup}.saved`);
+  mkdirSync(backup);
+  try {
+    await uninstallSetup(true);
+    assert.deepEqual(revoked, []);
+    assert.ok(readFileSync(config).equals(savedConfig));
+  } finally {
+    rmSync(backup, {recursive:true});
+    renameSync(`${backup}.saved`, backup);
+  }
+  execFileSync(attrib, ["+R", marker]);
+  try {
+    await uninstallSetup(true);
+    assert.deepEqual(revoked, []);
+    assert.ok(readFileSync(config).equals(savedConfig));
+  } finally { execFileSync(attrib, ["-R", marker]); }
+  revokeUnavailable = true;
+  try { await uninstallSetup(true); } finally { revokeUnavailable = false; }
+  assert.ok(existsSync(runtime) && existsSync(join(app, "connected-profile.json")));
+  assert.equal((await runCli(home, "doctor")).code, 0);
+  execFileSync(attrib, ["+R", profile]);
+  try {
+    await uninstallSetup(true);
+    assert.deepEqual(revoked, ["424242"]);
+    assert.equal(JSON.parse(readFileSync(marker, "utf8")).phase, "profile");
+    assert.ok(!existsSync(join(home, "tokenplan", "credential.json")));
+  } finally { execFileSync(attrib, ["-R", profile]); }
+  // A directory in place of a package file must never be deleted recursively.
+  renameSync(added, `${added}.saved`);
+  mkdirSync(added);
+  try {
+    await uninstallSetup(true);
+    assert.deepEqual(revoked, ["424242"]);
+    assert.ok(!existsSync(join(home, "tokenplan", "credential.json")));
+    assert.ok(existsSync(runtime) && existsSync(join(app, "connected-profile.json")));
+  } finally {
+    if (existsSync(added)) rmSync(added, {recursive:true});
+    renameSync(`${added}.saved`, added);
+  }
+  await uninstallSetup();
+  assert.equal(readFileSync(personal, "utf8"), "not installed by Tokenplan");
+  assert.ok(!existsSync(added));
+  assert.deepEqual(revoked, ["424242"]);
+  assert.ok(!existsSync(join(home, "tokenplan", "credential.json")));
+  assert.doesNotMatch(readFileSync(config, "utf8"), /codex-desktop-tokenplan@tokenplan/);
+  assert.equal(parseProfile(readFileSync(config, "utf8")).model, "native-model");
+  assert.equal(readFileSync(foreign, "utf8"), "keep me");
+  assert.equal(readFileSync(profile, "utf8"), 'model = "custom"\n');
+  assert.ok(!existsSync(runtime));
+  assert.ok(!existsSync(join(app, "plugins")));
+  rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+});
+
+// Opt in only on the dedicated Windows VM: reinstall/uninstall execute the bundled --stop.
+test("Windows delivery: install, reinstall, refresh and remove the packaged Tokenplan HUD", {
+  skip: process.platform !== "win32" || process.env.TOKENPLAN_VM_DELIVERY !== "1",
+}, async () => {
+  const home = mkdtempSync(join(tmpdir(), "tokenplan-vm-"));
+  const bundled = readFileSync(fileURLToPath(new URL("../plugins/codex-desktop-tokenplan/dist/hud/codex-hud.exe", import.meta.url)));
+  const installed = join(home, "tokenplan", "hud", "codex-hud.exe");
+  const config = join(home, "config.toml");
+  try {
+    assert.equal(bundled.subarray(0, 2).toString(), "MZ");
+    writeFileSync(config, 'model = "native-model"\n');
+    const previous = process.env.TOKENPLAN_PREVIOUS_CLI;
+    if (previous) {
+      const old = await runCliEnv(home, ["install"], {}, "", previous);
+      assert.equal(old.code, 0, old.stderr);
+      assert.ok(!existsSync(installed));
+      const files = [config, join(home, "tokenplan", "credential.json"), join(home, "tokenplan", "models.json")];
+      const saved = files.map(path => ({ path, bytes: readFileSync(path) }));
+      modelsReject = true;
+      try {
+        const rejected = await runCliEnv(home, ["install", "--paste"], {}, "invalid-key\n");
+        assert.notEqual(rejected.code, 0);
+        for (const { path, bytes } of saved) assert.ok(readFileSync(path).equals(bytes), `failed upgrade changed ${path}`);
+      } finally { modelsReject = false; }
+      assert.equal((await runCliEnv(home, ["doctor"], {}, "", previous)).code, 0);
+    }
+    for (const command of ["install", "install", "refresh", "doctor", "usage", "uninstall"]) {
+      const result = await runCli(home, command);
+      assert.equal(result.code, 0, `${command}: ${result.stderr}`);
+      if (command === "install") {
+        assert.match(result.stdout, /HUD pill installed/);
+        assert.ok(readFileSync(installed).equals(bundled), "installed HUD differs from marketplace package");
+      }
+      if (command === "usage") assert.match(result.stdout, /Неделя: 20%/);
+    }
+    assert.ok(!existsSync(installed));
+    assert.ok(!existsSync(join(home, "tokenplan", "credential.json")));
+    assert.ok(!existsSync(join(home, "prompts", "tokenplanusage.md")));
+    assert.match(readFileSync(config, "utf8"), /native-model/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("install (device flow through a bare 429), usage, auth, usage prompt and uninstall", async () => {
   const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-"));
+  if (process.platform === "win32") {
+    mkdirSync(join(home, "tokenplan", "hud"), { recursive: true });
+    writeFileSync(join(home, "tokenplan", "hud", "codex-hud.exe"), "old-daemon");
+  }
   try {
     const installed = await runCli(home, "install");
     assert.equal(installed.code, 0, installed.stderr);
     assert.ok(!installed.stdout.includes(API_KEY), "install stdout must not contain the api key");
     assert.ok(!installed.stderr.includes(API_KEY), "install stderr must not contain the api key");
     assert.match(installed.stdout, /Restart Codex Desktop/);
+    const promptPath = join(home, "prompts", "tokenplanusage.md");
+    assert.ok(existsSync(promptPath), "usage custom prompt must be installed");
+    const promptText = readFileSync(promptPath, "utf8");
+    assert.match(promptText, /node ".*cli\.js" usage/);
+    assert.ok(!/tokenplan_usage|mcp/i.test(promptText), "usage prompt must not rely on MCP");
+    const hudExePath = join(home, "tokenplan", "hud", "codex-hud.exe");
+    if (process.platform === "win32") {
+      assert.match(installed.stdout, /Tokenplan HUD pill installed/);
+      const source = readFileSync(new URL("../dist/hud/codex-hud.exe", import.meta.url));
+      assert.equal(source.subarray(0, 2).toString(), "MZ");
+      assert.ok(readFileSync(hudExePath).equals(source), "reinstall must replace the old daemon");
+    } else assert.ok(!existsSync(hudExePath));
 
     const credentialPath = join(home, "tokenplan", "credential.json");
     assert.ok(existsSync(credentialPath));
@@ -194,59 +605,34 @@ test("install (device flow through a bare 429), usage, auth, mcp and uninstall",
     assert.equal(removed.code, 0, removed.stderr);
     assert.equal(existsSync(profilePath), false);
     assert.equal(existsSync(credentialPath), false);
+    assert.equal(existsSync(promptPath), false);
     assert.equal(existsSync(join(home, "tokenplan")), false);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
 });
 
-test("mcp server answers initialize, tools/list and tools/call usage", async () => {
-  const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-"));
-  const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: home, TOKENPLAN_API_URL: apiBase, TOKENPLAN_NO_BROWSER: "1", TOKENPLAN_NO_HOOK_TRUST: "1", TOKENPLAN_NO_UPDATE_CHECK: "1" };
-  delete env.TOKENPLAN_BASE_URL;
-  const child = spawn(process.execPath, [CLI, "mcp"], { env, stdio: ["pipe", "pipe", "pipe"] });
-  try {
-    const installed = await runCli(home, "install");
-    assert.equal(installed.code, 0, installed.stderr);
-    const replies: Record<string, unknown>[] = [];
-    let buffer = "";
-    const done = new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("mcp timed out")), 15_000);
-      child.stdout.setEncoding("utf8");
-      child.stdout.on("data", (chunk: string) => {
-        buffer += chunk;
-        let newline = buffer.indexOf("\n");
-        while (newline >= 0) {
-          const line = buffer.slice(0, newline).trim();
-          buffer = buffer.slice(newline + 1);
-          newline = buffer.indexOf("\n");
-          if (!line) continue;
-          replies.push(JSON.parse(line) as Record<string, unknown>);
-          if (replies.length >= 3) {
-            clearTimeout(timer);
-            resolve();
-          }
-        }
-      });
-    });
-    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } })}\n`);
-    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })}\n`);
-    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
-    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "tokenplan_usage", arguments: {} } })}\n`);
-    await done;
-    const init = replies.find((r) => r.id === 1)!.result as { serverInfo: { name: string } };
-    assert.equal(init.serverInfo.name, "tokenplan");
-    const tools = (replies.find((r) => r.id === 2)!.result as { tools: { name: string }[] }).tools;
-    assert.deepEqual(
-      tools.map((t) => t.name),
-      ["tokenplan_usage", "tokenplan_doctor"],
-    );
-    const call = replies.find((r) => r.id === 3)!.result as { content: { text: string }[] };
-    assert.match(call.content[0]!.text, /потолок 50%/);
-    assert.ok(!call.content[0]!.text.includes(API_KEY));
-  } finally {
-    child.kill();
-    rmSync(home, { recursive: true, force: true });
+test("install distinguishes empty model lists from invalid responses without exposing data", async () => {
+  // РИСК: проверяем клиент на локальных ответах, а не доступность моделей подписки.
+  for (const [response, reason] of [
+    [{data: []}, 'список моделей пуст'],
+    [{data: [{name: API_KEY}, null]}, 'записей: 2, нет пригодных идентификаторов'],
+    [{error: API_KEY}, 'ответ не содержит списка моделей'],
+  ] as const) {
+    const home = mkdtempSync(join(tmpdir(), 'tp-model-response-'));
+    modelResponse = response;
+    revoked.length = 0;
+    try {
+      const failed = await runCli(home, 'install');
+      assert.equal(failed.code, 21);
+      assert.ok(failed.stderr.includes(reason), failed.stderr);
+      assert.ok(!failed.stderr.includes(API_KEY));
+      assert.deepEqual(revoked, ['424242']);
+      assert.ok(!existsSync(join(home, 'tokenplan', 'credential.json')));
+    } finally {
+      modelResponse = undefined;
+      rmSync(home, {recursive:true, force:true});
+    }
   }
 });
 
@@ -335,6 +721,122 @@ test("install survives a destroyed first poll connection without hot-looping", a
   }
 });
 
+test("unverified backup from previous CLI is preserved with actionable recovery", {skip: !process.env.TOKENPLAN_PREVIOUS_CLI}, async () => {
+  const home = mkdtempSync(join(tmpdir(), "tp-prior-backup-"));
+  const profile = join(home, "tokenplan.config.toml");
+  const backup = `${profile}.bak`;
+  const original = 'model = "custom"\n';
+  try {
+    writeFileSync(profile, original);
+    const old = await runCliEnv(home, ["install"], {}, "", process.env.TOKENPLAN_PREVIOUS_CLI!);
+    assert.equal(old.code, 0, old.stderr);
+    const managed = readFileSync(profile, "utf8");
+    const start = seenPaths.length;
+    for (const action of ["install", "uninstall"]) {
+      const result = await runCli(home, action);
+      assert.notEqual(result.code, 0);
+      assert.match(result.stderr, /переместите.*\.bak.*после удаления/i);
+      assert.equal(readFileSync(profile, "utf8"), managed);
+      assert.equal(readFileSync(backup, "utf8"), original);
+    }
+    assert.deepEqual(seenPaths.slice(start), []);
+    const saved = join(mkdtempSync(join(home, "recovery-")), "original.toml");
+    renameSync(backup, saved);
+    const removed = await runCli(home, "uninstall");
+    assert.equal(removed.code, 0, removed.stderr);
+    assert.ok(!existsSync(profile));
+    renameSync(saved, profile);
+    assert.equal(readFileSync(profile, "utf8"), original);
+    const installed = await runCli(home, "install");
+    assert.equal(installed.code, 0, installed.stderr);
+    assert.equal(readFileSync(backup, "utf8"), original);
+    const clean = await runCli(home, "uninstall");
+    assert.equal(clean.code, 0, clean.stderr);
+    assert.equal(readFileSync(profile, "utf8"), original);
+    assert.ok(!existsSync(backup));
+  } finally { rmSync(home, {recursive:true, force:true}); }
+});
+
+test("install and uninstall reject added, missing or replaced profile backups", async () => {
+  for (const original of [null, 'model = "before"\n']) {
+    const home = mkdtempSync(join(tmpdir(), "tp-backup-check-"));
+    const profile = join(home, "tokenplan.config.toml");
+    const backup = `${profile}.bak`;
+    revoked.length = 0;
+    try {
+      if (original) writeFileSync(profile, original);
+      assert.equal((await runCli(home, "install")).code, 0);
+      const managed = readFileSync(profile, "utf8");
+      if (original) {
+        rmSync(backup);
+        assert.notEqual((await runCli(home, "uninstall")).code, 0);
+      }
+      writeFileSync(backup, "# foreign");
+      for (const action of ["install", "uninstall"]) {
+        assert.notEqual((await runCli(home, action)).code, 0);
+        assert.equal(readFileSync(profile, "utf8"), managed);
+        assert.equal(readFileSync(backup, "utf8"), "# foreign");
+        assert.deepEqual(revoked, []);
+      }
+      if (original) writeFileSync(backup, original); else rmSync(backup);
+      assert.equal((await runCli(home, "uninstall")).code, 0);
+      assert.equal(existsSync(profile) ? readFileSync(profile, "utf8") : null, original);
+    } finally { rmSync(home, {recursive:true, force:true}); }
+  }
+});
+
+test("Windows read-only credential must stop uninstall before revoking the device", {skip: process.platform !== "win32"}, async () => {
+  const home = mkdtempSync(join(tmpdir(), "tp-readonly-key-"));
+  const key = join(home, "tokenplan", "credential.json");
+  const attrib = join(process.env.SystemRoot!, "System32", "attrib.exe");
+  revoked.length = 0;
+  rejectDuplicateRevoke = true;
+  try {
+    assert.equal((await runCli(home, "install")).code, 0);
+    const before = seenPaths.length;
+    execFileSync(attrib, ["+R", key]);
+    try {
+      assert.notEqual((await runCli(home, "uninstall")).code, 0);
+      assert.deepEqual(seenPaths.slice(before).filter(p => p.startsWith("DELETE ")), []);
+      assert.deepEqual(revoked, []);
+    } finally { execFileSync(attrib, ["-R", key]); }
+    assert.equal((await runCli(home, "uninstall")).code, 0);
+    assert.deepEqual(revoked, ["424242"]);
+    assert.ok(!existsSync(key));
+  } finally {
+    rejectDuplicateRevoke = false;
+    rmSync(home, {recursive:true, force:true});
+  }
+});
+
+test("repeat installation uses one device, failed revocation is retryable, pasted key is never revoked", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tp-device-lifecycle-"));
+  const start = seenPaths.length;
+  revoked.length = 0;
+  try {
+    for (let i = 0; i < 2; i++) {
+      const result = await runCli(home, "install");
+      assert.equal(result.code, 0, result.stderr);
+    }
+    assert.equal(seenPaths.slice(start).filter(p => p === "POST /api/client/device/start").length, 1);
+    revokeUnavailable = true;
+    const failed = await runCli(home, "uninstall");
+    assert.notEqual(failed.code, 0);
+    assert.ok(!failed.stderr.includes(API_KEY));
+    assert.ok(existsSync(join(home, "tokenplan", "credential.json")));
+    assert.equal((await runCli(home, "doctor")).code, 0);
+    revokeUnavailable = false;
+    assert.equal((await runCli(home, "uninstall")).code, 0);
+    assert.deepEqual(revoked, ["424242"]);
+    assert.equal((await runCliEnv(home, ["install", "--paste"], {}, API_KEY + "\n")).code, 0);
+    assert.equal((await runCli(home, "uninstall")).code, 0);
+    assert.deepEqual(revoked, ["424242"]);
+  } finally {
+    revokeUnavailable = false;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("failed reinstall preserves the previously working credential", async () => {
   const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-reinstall-"));
   try {
@@ -375,7 +877,75 @@ test("install --paste with a rejected key preserves the previous credential and 
   }
 });
 
-test("failed reinstall after login restores the previous credential", async () => {
+test("uninstall preserves unmanaged profile and unrelated files before and after install", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tp-owner-"));
+  try {
+    const profile = join(home, "tokenplan.config.toml");
+    const foreign = join(home, "tokenplan", "personal-notes.txt");
+    mkdirSync(join(home, "tokenplan"));
+    writeFileSync(foreign, "keep");
+    writeFileSync(profile, 'model = "custom"\n');
+    for (const command of ["uninstall", "install", "uninstall"]) {
+      const result = await runCli(home, command);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(readFileSync(foreign, "utf8"), "keep");
+      if (command === "uninstall") assert.equal(readFileSync(profile, "utf8"), 'model = "custom"\n');
+    }
+  } finally { rmSync(home, {recursive: true, force: true}); }
+});
+
+test("Windows HUD write failure rolls back provider, catalog, login and usage prompt", {skip: process.platform !== "win32"}, async () => {
+  const home = mkdtempSync(join(tmpdir(), "tp-hud-failure-"));
+  try {
+    const config = join(home, "config.toml");
+    const profile = join(home, "tokenplan.config.toml");
+    const tokenplan = join(home, "tokenplan");
+    mkdirSync(tokenplan);
+    writeFileSync(join(tokenplan, "hud"), "not a directory");
+    writeFileSync(config, 'model = "native"\n');
+    writeFileSync(profile, 'model = "existing"\n');
+    writeFileSync(join(tokenplan, "models.json"), "old catalog");
+    writeFileSync(join(tokenplan, "credential.json"), "old credential");
+    revoked.length = 0;
+    const result = await runCli(home, "install");
+    assert.notEqual(result.code, 0, "HUD write failure must not report install success");
+    assert.deepEqual(revoked, ["424242"]);
+    assert.equal(readFileSync(config, "utf8"), 'model = "native"\n');
+    assert.equal(readFileSync(profile, "utf8"), 'model = "existing"\n');
+    assert.equal(readFileSync(join(tokenplan, "models.json"), "utf8"), "old catalog");
+    assert.equal(readFileSync(join(tokenplan, "credential.json"), "utf8"), "old credential");
+    assert.ok(!existsSync(join(home, "prompts", "tokenplanusage.md")));
+    assert.ok(!existsSync(`${profile}.bak`));
+    assert.ok(!existsSync(`${config}.bak-tokenplan`));
+  } finally { rmSync(home, {recursive: true, force: true}); }
+});
+
+test("invalid Desktop TOML on upgrade preserves catalog, profile, credentials and pre-install backups", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tokenplan-upgrade-"));
+  const previousModel = modelId;
+  try {
+    assert.equal((await runCli(home, "install")).code, 0);
+    const config = join(home, "config.toml");
+    const profile = join(home, "tokenplan.config.toml");
+    writeFileSync(config, "model = [[[\n");
+    writeFileSync(profile, 'model = "custom-before-upgrade"\n');
+    const files = [config, profile, join(home, "tokenplan", "models.json"), join(home, "tokenplan", "credential.json")];
+    const before = files.map(file => ({file, bytes: readFileSync(file)}));
+    modelId = "new-version-model";
+    revoked.length = 0;
+    const failed = await runCli(home, "install");
+    assert.notEqual(failed.code, 0);
+    assert.deepEqual(revoked, [], "a failed upgrade must not revoke the existing device");
+    for (const {file, bytes} of before) assert.ok(readFileSync(file).equals(bytes), `modified ${file}`);
+    assert.ok(!existsSync(`${profile}.bak`));
+    assert.ok(!existsSync(`${config}.bak-tokenplan`));
+  } finally {
+    modelId = previousModel;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("failed reinstall does not revoke the existing credential", async () => {
   const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-restore-"));
   revoked.length = 0;
   try {
@@ -385,7 +955,7 @@ test("failed reinstall after login restores the previous credential", async () =
     writeFileSync(join(home, "tokenplan.config.toml"), "model_provider = [[[\n");
     const failed = await runCli(home, "install");
     assert.notEqual(failed.code, 0, failed.stdout);
-    assert.deepEqual(revoked, ["424242"], "just-issued device must be revoked on post-login failure");
+    assert.deepEqual(revoked, [], "reuse does not create or revoke any device");
     assert.equal(readFileSync(credentialPath, "utf8"), before, "previous working credential must be restored");
     const auth = await runCli(home, "auth");
     assert.equal(auth.code, 0, auth.stderr);
@@ -519,6 +1089,22 @@ test("Desktop uninstall fails safely when current TOML cannot be read", async ()
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+for (const backup of ["tokenplan.config.toml.bak", "config.toml.bak-tokenplan"]) {
+  test(`first install preserves conflicting ${backup} and the current profile`, async () => {
+    const home = mkdtempSync(join(tmpdir(), "tp-conflict-"));
+    try {
+      const profile = join(home, "tokenplan.config.toml");
+      writeFileSync(profile, 'model = "current"\n');
+      writeFileSync(join(home, backup), 'model = "other"\n');
+      const start = seenPaths.length;
+      assert.notEqual((await runCli(home, "install")).code, 0);
+      assert.deepEqual(seenPaths.slice(start), []);
+      assert.equal(readFileSync(profile, "utf8"), 'model = "current"\n');
+      assert.equal(readFileSync(join(home, backup), "utf8"), 'model = "other"\n');
+    } finally { rmSync(home, {recursive:true, force:true}); }
+  });
+}
 
 test("uninstall restores the pre-existing profile from backup", async () => {
   const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-restore-profile-"));

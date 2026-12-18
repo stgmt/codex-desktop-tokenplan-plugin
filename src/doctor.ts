@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { fetchModels, type GatewayConfig } from "./gateway.ts";
 import { effectiveGatewayBase, pathsFor, readCredential } from "./credential.ts";
 import { parseProfile } from "./profile.ts";
+import { EmptyCatalogError } from "./models.ts";
 
 export interface DoctorResult {
   lines: string[];
@@ -28,7 +29,7 @@ export async function runDoctor(codexHome: string, config: GatewayConfig): Promi
       lines.push(`PASS key-validates: GET /models returned ${catalog.models.length} models`);
     } catch (error) {
       const message = (error as Error).message;
-      if (/rejected the key|empty model catalog/.test(message)) {
+      if (error instanceof EmptyCatalogError || /rejected the key/.test(message)) {
         lines.push(`FAIL key-validates: ${message}`);
         failed = true;
       } else {

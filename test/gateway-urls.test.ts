@@ -40,13 +40,34 @@ afterEach(() => {
 
 test("device start posts to the universal /api/client route", async () => {
   stubFetch([(call) => (call.url.endsWith("/api/client/device/start")
-    ? jsonResponse(200, { device_code: "dc-1", user_code: "U1", verification_url: "https://gw/device?user_code=U1", expires_in: 600, interval: 1 })
+    ? jsonResponse(200, { device_code: "dc-1", user_code: "U1", verification_url: "https://gw.example/device?user_code=U1", expires_in: 600, interval: 1 })
     : undefined)]);
   const start = await deviceStart("https://gw.example");
   assert.equal(start.deviceCode, "dc-1");
+  assert.equal(start.verificationUrl, "https://gw.example/device?user_code=U1");
   assert.equal(start.interval, 1);
   assert.equal(calls[0]!.method, "POST");
   assert.equal(calls[0]!.url, "https://gw.example/api/client/device/start");
+});
+
+test("device start rejects unrelated approval URLs without disclosing either code", async () => {
+  const api = "https://gw.example";
+  for (const url of ["http://localhost:3000/device", "file:///device", "javascript:alert(1)",
+    "https://user:pass@gw.example/device", "https://gw.example:444/device", "https://gw.example.invalid/device",
+    `${api}/redirect`, `${api}/device?user_code=OTHER`, "malformed"]) {
+    stubFetch([() => jsonResponse(200, {device_code:"DEVICESECRET", user_code:"USERSECRET", verification_url:`${url}?user_code=USERSECRET`})]);
+    await assert.rejects(deviceStart(api), (e: Error) => {
+      assert.match(e.message, /адрес подтверждения/);
+      assert.doesNotMatch(e.message, /SECRET|pass/);
+      return true;
+    });
+  }
+});
+
+test("device start refuses remote plaintext before sending a request", async () => {
+  stubFetch([]);
+  await assert.rejects(deviceStart("http://gw.example"), /HTTPS/);
+  assert.equal(calls.length, 0);
 });
 
 test("device token poll posts the code to the universal /api/client route", async () => {
@@ -91,7 +112,7 @@ test("usage reads the universal /api/client path and labels its failure", async 
 });
 
 test("no gateway call targets a legacy /api/omp path", async () => {
-  stubFetch([() => jsonResponse(200, { device_code: "dc-2", user_code: "U2", verification_url: "https://gw/device?user_code=U2", expires_in: 10, interval: 1 })]);
+  stubFetch([() => jsonResponse(200, { device_code: "dc-2", user_code: "U2", verification_url: "https://gw.example/device?user_code=U2", expires_in: 10, interval: 1 })]);
   await deviceStart("https://gw.example");
   assert.ok(calls.length > 0);
   for (const call of calls) assert.doesNotMatch(call.url, /\/api\/omp\//);

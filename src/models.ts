@@ -215,11 +215,24 @@ export function toCodexModel(raw: Table, priority: number): CodexModel | null {
 }
 
 // Accepts the OpenAI-style {data:[...]} list, a bare array, or {models:[...]}.
-export function modelList(payload: unknown): Table[] {
-  if (Array.isArray(payload)) return payload.map(table).filter((m) => Object.keys(m).length > 0);
+function modelEntries(payload: unknown): unknown[] | null {
+  if (Array.isArray(payload)) return payload;
   const root = table(payload);
-  const list = Array.isArray(root.data) ? root.data : Array.isArray(root.models) ? root.models : [];
-  return list.map(table).filter((m) => Object.keys(m).length > 0);
+  return Array.isArray(root.data) ? root.data : Array.isArray(root.models) ? root.models : null;
+}
+
+export function modelList(payload: unknown): Table[] {
+  return (modelEntries(payload) ?? []).map(table).filter((m) => Object.keys(m).length > 0);
+}
+
+export class EmptyCatalogError extends Error {
+  constructor(payload: unknown) {
+    const list = modelEntries(payload);
+    const reason = !list ? 'ответ не содержит списка моделей'
+      : list.length === 0 ? 'список моделей пуст'
+      : `записей: ${list.length}, нет пригодных идентификаторов`;
+    super(`Tokenplan /models: ${reason}.`);
+  }
 }
 
 export function toCodexCatalog(payload: unknown): CodexCatalog {

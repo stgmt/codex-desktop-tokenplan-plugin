@@ -2,15 +2,43 @@
 
 // src/cli.ts
 import { existsSync, realpathSync } from "node:fs";
-import { copyFile, mkdir as mkdir2, readFile as readFile3, rename as rename2, rm, writeFile as writeFile2 } from "node:fs/promises";
-import { spawnSync } from "node:child_process";
-import { dirname as dirname2, join as join2, resolve } from "node:path";
-import { createInterface as createInterface2 } from "node:readline";
+import { lstat, mkdir as mkdir3, open as open2, readFile as readFile4, readdir, rename as rename2, rm as rm3, rmdir, writeFile as writeFile2 } from "node:fs/promises";
+import { spawn as spawn2, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { basename, dirname as dirname2, join as join3, resolve as resolve2 } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual as isDeepStrictEqual2 } from "node:util";
 
+// src/runtime.ts
+import { resolve } from "node:path";
+function nodeCommand(cliPath) {
+  const runtime = resolve(cliPath, "../../../../runtime/node.exe");
+  return process.platform === "win32" && runtime.toLowerCase() === process.execPath.toLowerCase() ? process.execPath : "node";
+}
+
+// src/hud-lifecycle.ts
+async function activateHud(process2, replace, undo) {
+  if (await process2.running()) {
+    const previous = await process2.fingerprint();
+    undo.unshift(async () => {
+      if (await process2.fingerprint() !== previous) throw new Error("\u041F\u0440\u0435\u0436\u043D\u0438\u0439 \u0444\u0430\u0439\u043B \u043F\u0430\u043D\u0435\u043B\u0438 \u043D\u0435 \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D. \u041F\u043E\u0432\u0442\u043E\u0440\u043D\u044B\u0439 \u0437\u0430\u043F\u0443\u0441\u043A \u043E\u0442\u043C\u0435\u043D\u0451\u043D.");
+      if (!await process2.running()) await process2.start();
+    });
+    await process2.stop();
+  }
+  await replace();
+  undo.push(async () => {
+    if (await process2.running()) await process2.stop();
+  });
+  await process2.start();
+}
+
+// src/cli.ts
+import { setTimeout as delay } from "node:timers/promises";
+
 // src/credential.ts
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 function codexHomeOf(override) {
@@ -60,15 +88,73 @@ async function writeCredential(path, credential) {
   await mkdir(dir, { recursive: true, mode: 448 });
   await chmod(dir, 448).catch(() => void 0);
   const tmp = `${path}.${process.pid}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(credential, null, 2)}
-`, { mode: 384 });
-  await rename(tmp, path);
+  const file = await open(tmp, "wx", 384);
+  try {
+    try {
+      await file.writeFile(`${JSON.stringify(credential, null, 2)}
+`);
+    } finally {
+      await file.close();
+    }
+    await rename(tmp, path);
+  } finally {
+    await rm(tmp, { force: true });
+  }
   await chmod(path, 384).catch(() => void 0);
 }
 var INSTALL_HINT = "run install first: node dist/cli.js install";
 
+// src/usage-prompt.ts
+import { mkdir as mkdir2, readFile as readFile2, rm as rm2, writeFile } from "node:fs/promises";
+import { join as join2 } from "node:path";
+var USAGE_PROMPT_MARKER = 'x-tokenplan-managed: "tokenplanusage-v1"';
+function usagePromptContent(cliPath) {
+  const node = nodeCommand(cliPath);
+  const invoke = node === "node" ? `node "${cliPath}"` : `& '${node.replaceAll("'", "''")}' '${cliPath.replaceAll("'", "''")}'`;
+  return `---
+description: Show Tokenplan subscription usage (week/month limits and reset dates)
+${USAGE_PROMPT_MARKER}
+---
+Run this command with the terminal tool and show its output to the user verbatim:
+${invoke} usage
+
+Use only this command; do not use built-in Codex usage or invent values.
+`;
+}
+function usagePromptPath(codexHome) {
+  return join2(codexHome, "prompts", "tokenplanusage.md");
+}
+async function installUsagePrompt(codexHome, cliPath) {
+  const path = usagePromptPath(codexHome);
+  let existing = null;
+  try {
+    existing = await readFile2(path, "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  if (existing !== null && !existing.includes(USAGE_PROMPT_MARKER)) {
+    return "kept-foreign";
+  }
+  await mkdir2(join2(codexHome, "prompts"), { recursive: true });
+  await writeFile(path, usagePromptContent(cliPath), { mode: 420 });
+  return existing === null ? "installed" : "updated";
+}
+async function removeUsagePrompt(codexHome) {
+  const path = usagePromptPath(codexHome);
+  let existing;
+  try {
+    existing = await readFile2(path, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return "absent";
+    throw error;
+  }
+  if (!existing.includes(USAGE_PROMPT_MARKER)) return "kept-foreign";
+  await rm2(path, { force: true });
+  return "removed";
+}
+
 // src/doctor.ts
-import { readFile as readFile2 } from "node:fs/promises";
+import { readFile as readFile3 } from "node:fs/promises";
 
 // src/gateway.ts
 import { spawn } from "node:child_process";
@@ -209,12 +295,21 @@ function toCodexModel(raw, priority) {
     base_instructions: BASE_INSTRUCTIONS
   };
 }
-function modelList(payload) {
-  if (Array.isArray(payload)) return payload.map(table).filter((m) => Object.keys(m).length > 0);
+function modelEntries(payload) {
+  if (Array.isArray(payload)) return payload;
   const root = table(payload);
-  const list = Array.isArray(root.data) ? root.data : Array.isArray(root.models) ? root.models : [];
-  return list.map(table).filter((m) => Object.keys(m).length > 0);
+  return Array.isArray(root.data) ? root.data : Array.isArray(root.models) ? root.models : null;
 }
+function modelList(payload) {
+  return (modelEntries(payload) ?? []).map(table).filter((m) => Object.keys(m).length > 0);
+}
+var EmptyCatalogError = class extends Error {
+  constructor(payload) {
+    const list = modelEntries(payload);
+    const reason = !list ? "\u043E\u0442\u0432\u0435\u0442 \u043D\u0435 \u0441\u043E\u0434\u0435\u0440\u0436\u0438\u0442 \u0441\u043F\u0438\u0441\u043A\u0430 \u043C\u043E\u0434\u0435\u043B\u0435\u0439" : list.length === 0 ? "\u0441\u043F\u0438\u0441\u043E\u043A \u043C\u043E\u0434\u0435\u043B\u0435\u0439 \u043F\u0443\u0441\u0442" : `\u0437\u0430\u043F\u0438\u0441\u0435\u0439: ${list.length}, \u043D\u0435\u0442 \u043F\u0440\u0438\u0433\u043E\u0434\u043D\u044B\u0445 \u0438\u0434\u0435\u043D\u0442\u0438\u0444\u0438\u043A\u0430\u0442\u043E\u0440\u043E\u0432`;
+    super(`Tokenplan /models: ${reason}.`);
+  }
+};
 function toCodexCatalog(payload) {
   const models = [];
   for (const raw of modelList(payload)) {
@@ -225,7 +320,7 @@ function toCodexCatalog(payload) {
 }
 
 // src/version.ts
-var VERSION = "1.2.0";
+var VERSION = "1.4.0-rc.1";
 
 // src/gateway.ts
 var DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
@@ -233,15 +328,25 @@ var API_URL_ENV = "TOKENPLAN_API_URL";
 var BASE_URL_ENV = "TOKENPLAN_BASE_URL";
 var NO_BROWSER_ENV = "TOKENPLAN_NO_BROWSER";
 var USER_AGENT = `codex-desktop-tokenplan-plugin/${VERSION}`;
+function safeEndpoint(address) {
+  const api = URL.canParse(address) ? new URL(address) : null;
+  const local = api?.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(api.hostname);
+  if (!api || api.protocol !== "https:" && !local || api.username || api.password || api.search || api.hash) {
+    throw new Error("\u0414\u043B\u044F \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F \u043D\u0443\u0436\u0435\u043D \u0430\u0434\u0440\u0435\u0441 HTTPS \u0431\u0435\u0437 \u0443\u0447\u0451\u0442\u043D\u044B\u0445 \u0434\u0430\u043D\u043D\u044B\u0445 \u0438 \u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u043E\u0432.");
+  }
+  return api;
+}
 function gatewayConfig(apiBaseOverride, gatewayBaseOverride) {
   const apiBase = trimSlash(apiBaseOverride ?? process.env[API_URL_ENV] ?? DEFAULT_API_BASE);
   const gatewayBase = trimSlash(gatewayBaseOverride ?? process.env[BASE_URL_ENV] ?? `${apiBase}/v1`);
+  safeEndpoint(apiBase);
+  safeEndpoint(gatewayBase);
   return { apiBase, gatewayBase };
 }
 function trimSlash(url) {
   return url.replace(/\/+$/, "");
 }
-var sleep = (ms) => new Promise((resolve2) => setTimeout(resolve2, ms));
+var sleep = (ms) => new Promise((resolve3) => setTimeout(resolve3, ms));
 function errorMessage(status, bodyText) {
   try {
     const parsed = JSON.parse(bodyText);
@@ -251,9 +356,11 @@ function errorMessage(status, bodyText) {
   return `HTTP ${status}`;
 }
 async function fetchWithTimeout(url, init, timeoutMs) {
-  return fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+  safeEndpoint(url);
+  return fetch(url, { ...init, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
 }
 async function deviceStart(apiBase) {
+  const api = safeEndpoint(apiBase);
   const res = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/device/start`, {
     method: "POST",
     headers: { "user-agent": USER_AGENT, accept: "application/json" }
@@ -264,9 +371,13 @@ async function deviceStart(apiBase) {
   const deviceCode = String(body.device_code ?? "");
   const verificationUrl = String(body.verification_url ?? "");
   if (!deviceCode || !verificationUrl) throw new Error("device start failed: response is missing device_code/verification_url");
+  const userCode = body.user_code;
+  if (typeof userCode !== "string" || !/^[A-Za-z0-9-]+$/.test(userCode) || verificationUrl !== `${api.origin}/device?user_code=${userCode}`) {
+    throw new Error("Tokenplan \u0432\u0435\u0440\u043D\u0443\u043B \u043D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u0430\u0434\u0440\u0435\u0441 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F \u0432\u0445\u043E\u0434\u0430. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043F\u0443\u0431\u043B\u0438\u0447\u043D\u044B\u0439 \u0430\u0434\u0440\u0435\u0441 \u0441\u0435\u0440\u0432\u0435\u0440\u0430 (ServerAddress).");
+  }
   return {
     deviceCode,
-    userCode: String(body.user_code ?? ""),
+    userCode,
     verificationUrl,
     expiresIn: typeof body.expires_in === "number" && body.expires_in > 0 ? body.expires_in : 600,
     interval: typeof body.interval === "number" && body.interval > 0 ? body.interval : 5
@@ -371,7 +482,7 @@ async function fetchModels(gatewayBase, apiKey, timeoutMs = 15e3) {
   if (!res.ok) throw new Error(`GET /models failed: ${errorMessage(res.status, text)} (${res.status})`);
   const payload = JSON.parse(text);
   const catalog = toCodexCatalog(payload);
-  if (catalog.models.length === 0) throw new Error("the gateway returned an empty model catalog");
+  if (catalog.models.length === 0) throw new EmptyCatalogError(payload);
   return { catalog, payload };
 }
 async function revokeDevice(apiBase, apiKey, tokenId) {
@@ -1467,7 +1578,7 @@ function providerTable(options) {
     model_catalog_url: options.catalogUrl,
     wire_api: "responses",
     requires_openai_auth: false,
-    auth: { command: "node", args: [options.cliPath, "auth"] }
+    auth: { command: nodeCommand(options.cliPath), args: [options.cliPath, "auth"] }
   };
 }
 function withProvider(target, options) {
@@ -1548,7 +1659,7 @@ async function runDoctor(codexHome, config) {
       lines.push(`PASS key-validates: GET /models returned ${catalog.models.length} models`);
     } catch (error) {
       const message = error.message;
-      if (/rejected the key|empty model catalog/.test(message)) {
+      if (error instanceof EmptyCatalogError || /rejected the key/.test(message)) {
         lines.push(`FAIL key-validates: ${message}`);
         failed = true;
       } else {
@@ -1560,7 +1671,7 @@ async function runDoctor(codexHome, config) {
   }
   let profileText = null;
   try {
-    profileText = await readFile2(p.profile, "utf8");
+    profileText = await readFile3(p.profile, "utf8");
   } catch {
     profileText = null;
   }
@@ -1593,90 +1704,23 @@ async function runDoctor(codexHome, config) {
   return { lines, ok: !failed };
 }
 
-// src/mcp.ts
-import { createInterface } from "node:readline";
-var TOOLS = [
-  {
-    name: "tokenplan_usage",
-    description: "Show Tokenplan subscription usage: plan, period end, weekly usage as a percent of the monthly limit (weekly cap), and monthly usage with reset dates.",
-    inputSchema: { type: "object", properties: {} }
-  },
-  {
-    name: "tokenplan_doctor",
-    description: "Check the Tokenplan Codex plugin setup: stored credential, key validation against GET /models, the tokenplan profile, and SessionStart hook trust state.",
-    inputSchema: { type: "object", properties: {} }
-  }
-];
-async function callTool(name, options) {
-  const p = pathsFor(options.codexHome);
-  if (name === "tokenplan_usage") {
-    const credential = await readCredential(p.credential);
-    if (!credential) return { text: `No stored Tokenplan credential; ${INSTALL_HINT}.`, isError: true };
-    try {
-      const usage2 = await fetchUsage(effectiveApiBase(credential, options.config.apiBase), credential.api_key);
-      return { text: formatUsage(usage2), isError: false };
-    } catch (error) {
-      return { text: error.message, isError: true };
-    }
-  }
-  if (name === "tokenplan_doctor") {
-    const result = await runDoctor(options.codexHome, options.config);
-    return { text: result.lines.join("\n"), isError: !result.ok };
-  }
-  return { text: `unknown tool: ${name}`, isError: true };
-}
-async function runMcp(options) {
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  const send = (message) => process.stdout.write(`${JSON.stringify(message)}
-`);
-  for await (const line of rl) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let msg;
-    try {
-      msg = JSON.parse(trimmed);
-    } catch {
-      continue;
-    }
-    const method = typeof msg.method === "string" ? msg.method : "";
-    const id = msg.id;
-    const params = msg.params !== null && typeof msg.params === "object" ? msg.params : {};
-    if (method.startsWith("notifications/")) continue;
-    const reply = (result) => send({ jsonrpc: "2.0", id, result });
-    const replyError = (code, message) => send({ jsonrpc: "2.0", id, error: { code, message } });
-    try {
-      if (method === "initialize") {
-        reply({
-          protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2025-06-18",
-          capabilities: { tools: {} },
-          serverInfo: { name: "tokenplan", version: VERSION }
-        });
-      } else if (method === "ping") {
-        reply({});
-      } else if (method === "tools/list") {
-        reply({ tools: TOOLS });
-      } else if (method === "tools/call") {
-        const name = typeof params.name === "string" ? params.name : "";
-        const { text, isError } = await callTool(name, options);
-        reply({ content: [{ type: "text", text }], ...isError ? { isError: true } : {} });
-      } else if (id !== void 0) {
-        replyError(-32601, `method not found: ${method}`);
-      }
-    } catch (error) {
-      if (id !== void 0) replyError(-32603, error.message);
-    }
-  }
-}
-
 // src/cli.ts
 var HOOK_TIMEOUT_MS = 5e3;
 var FETCH_TIMEOUT_MS = 15e3;
 var SELF_CLI = (() => {
   const self = fileURLToPath(import.meta.url);
-  return self.endsWith("cli.js") ? self : resolve(join2(dirname2(self), "..", "dist", "cli.js"));
+  return self.endsWith("cli.js") ? self : resolve2(join3(dirname2(self), "..", "dist", "cli.js"));
 })();
-var SELF_SHIM = join2(dirname2(SELF_CLI), "..", "shim", "codex.exe");
-var USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|auth|mcp> [options]
+var SELF_SHIM = join3(dirname2(SELF_CLI), "..", "shim", "codex.exe");
+var SELF_HUD = join3(dirname2(SELF_CLI), "hud", "codex-hud.exe");
+function isOurShimPath(value, shimDir) {
+  if (value === null) return false;
+  const dir = dirname2(value).toLowerCase();
+  if (dir !== shimDir.toLowerCase()) return false;
+  const name = basename(value).toLowerCase();
+  return name === "codex.exe" || /^codex-[\w.-]+\.exe$/.test(name);
+}
+var USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|auth> [options]
 
   install (setup)  device login (or --paste), validate the key, write the credential,
                    the model catalog and the "tokenplan" provider (native default untouched);
@@ -1686,7 +1730,6 @@ var USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|auth
   usage            print Tokenplan subscription usage (--json for the raw payload)
   doctor           check credential, key and profile
   auth             print the stored api_key to stdout (the Codex provider auth command)
-  mcp              run the stdio MCP server (tokenplan_usage, tokenplan_doctor)
 
 options:
   --paste            read the api key from stdin instead of the device flow (install)
@@ -1726,7 +1769,7 @@ function parseArgs(argv) {
     else if (arg === "--no-browser") options.noBrowser = true;
     else if (arg === "--api-url" || arg === "--api-base") options.apiBase = value();
     else if (arg === "--base-url" || arg === "--gateway-base") options.gatewayBase = value();
-    else if (arg === "--codex-home") options.codexHome = resolve(value());
+    else if (arg === "--codex-home") options.codexHome = resolve2(value());
     else if (arg === "-h" || arg === "--help") command = "help";
     else if (!command && arg && !arg.startsWith("-")) command = arg;
     else throw new UsageError(`unknown argument: ${arg}`);
@@ -1734,33 +1777,108 @@ function parseArgs(argv) {
   return { command, options };
 }
 async function writeAtomic(path, text) {
-  await mkdir2(dirname2(path), { recursive: true });
+  await mkdir3(dirname2(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
-  await writeFile2(tmp, text);
-  await rename2(tmp, path);
+  const file = await open2(tmp, "wx", 384);
+  try {
+    try {
+      await file.writeFile(text);
+    } finally {
+      await file.close();
+    }
+    await rename2(tmp, path);
+  } finally {
+    await rm3(tmp, { force: true });
+  }
 }
-function userEnvValue(name) {
-  if (process.platform !== "win32") return process.env[name] ?? null;
-  const command = `[Environment]::GetEnvironmentVariable('${name}','User')`;
-  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], { encoding: "utf8" });
-  const value = (result.stdout ?? "").trim();
-  return value === "" ? null : value;
+function windowsCommand(command) {
+  if (!process.env.SystemRoot) throw new Error("Windows SystemRoot is missing");
+  const shell = join3(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
+  const script = `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; ${command}`;
+  const result = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true, timeout: 3e4 });
+  if (result.error || result.status !== 0) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 Windows \u0447\u0435\u0440\u0435\u0437 PowerShell.");
+  return result.stdout.trim();
 }
-function userEnvSet(name, value) {
-  if (process.platform !== "win32") {
-    if (value === null) delete process.env[name];
-    else process.env[name] = value;
+function pickerPath() {
+  return windowsCommand("[Environment]::GetEnvironmentVariable('CODEX_CLI_PATH','User')") || null;
+}
+function changePicker(expected, value) {
+  const quote = (s) => s === null ? "$null" : `'${s.replaceAll("'", "''")}'`;
+  windowsCommand(`if ([Environment]::GetEnvironmentVariable('CODEX_CLI_PATH','User') -cne ${quote(expected)}) {throw 'changed'};
+    [Environment]::SetEnvironmentVariable('CODEX_CLI_PATH', ${quote(value)}, 'User');
+    if ([Environment]::GetEnvironmentVariable('CODEX_CLI_PATH','User') -cne ${quote(value)}) {throw 'write failed'}`);
+}
+function hudProcess(exe, home) {
+  if (!process.env.LOCALAPPDATA) throw new Error("LOCALAPPDATA is missing");
+  const lock = join3(process.env.LOCALAPPDATA, "codex-usage-hud", "codex_usage_hud.pid");
+  const env = { ...process.env, CODEX_HOME: home };
+  async function running() {
+    let pid;
+    try {
+      pid = (await readFile4(lock, "utf8")).trim();
+    } catch (error) {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    }
+    if (!/^[1-9]\d{0,9}$/.test(pid)) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u043F\u0440\u0435\u0434\u0435\u043B\u0438\u0442\u044C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u043F\u0430\u043D\u0435\u043B\u0438.");
+    const path = windowsCommand(`$p=Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { if (!$p.Path) {throw 'unknown owner'}; $p.Path }`);
+    if (!path) return false;
+    if (path.toLowerCase() !== exe.toLowerCase()) throw new Error("\u0417\u0430\u043F\u0443\u0449\u0435\u043D\u0430 \u0434\u0440\u0443\u0433\u0430\u044F \u043F\u0430\u043D\u0435\u043B\u044C. Tokenplan \u043D\u0435 \u0431\u0443\u0434\u0435\u0442 \u0435\u0451 \u043E\u0441\u0442\u0430\u043D\u0430\u0432\u043B\u0438\u0432\u0430\u0442\u044C.");
     return true;
   }
-  const quote = (s) => `'${s.replaceAll("'", "''")}'`;
-  const rhs = value === null ? "$null" : quote(value);
-  const command = `[Environment]::SetEnvironmentVariable(${quote(name)}, ${rhs}, 'User')`;
-  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], { encoding: "utf8" });
-  return result.status === 0;
+  async function stop() {
+    if (!await running()) return;
+    const result = spawnSync(exe, ["--stop"], { timeout: 3e4, windowsHide: true, env });
+    if (result.status !== 0 || await running()) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C \u043F\u0430\u043D\u0435\u043B\u044C Tokenplan.");
+  }
+  async function start() {
+    const ticket = randomBytes(16).toString("hex");
+    const pending = join3(dirname2(exe), `${ticket}.pending`);
+    const claimed = join3(dirname2(exe), `${ticket}.claimed`);
+    await writeFile2(pending, "", { flag: "wx", mode: 384 });
+    let started = false;
+    let child;
+    try {
+      child = spawn2(exe, ["--daemon"], {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+        env: { ...env, TOKENPLAN_HUD_LAUNCH: ticket }
+      });
+      let failed;
+      child.once("error", (error) => {
+        failed = error;
+      });
+      child.unref();
+      const deadline = Date.now() + 2e4;
+      do {
+        await delay(250);
+        if (failed) throw failed;
+        if (child.exitCode !== null && child.exitCode !== 0) break;
+        if (existsSync(claimed) && await running()) {
+          await delay(1e3);
+          if (await running()) {
+            started = true;
+            return;
+          }
+        }
+      } while (Date.now() < deadline);
+      throw new Error("\u041D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D \u0437\u0430\u043F\u0443\u0441\u043A \u043F\u0430\u043D\u0435\u043B\u0438 Tokenplan.");
+    } finally {
+      await rm3(pending, { force: true });
+      if (!started && !existsSync(claimed) && child?.pid) {
+        const until = Date.now() + 1e4;
+        while (child.exitCode === null && child.signalCode === null && Date.now() < until) await delay(100);
+      }
+      await rm3(claimed, { force: true });
+    }
+  }
+  const fingerprint = async () => createHash("sha256").update(await readFile4(exe)).digest("hex");
+  return { running, stop, start, fingerprint };
 }
 async function readPastedKey() {
   process.stderr.write("Paste your Tokenplan API key, then press Enter: ");
-  const rl = createInterface2({ input: process.stdin, output: process.stderr, terminal: false });
+  const rl = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
   try {
     for await (const line of rl) {
       const key = line.trim();
@@ -1783,34 +1901,79 @@ async function login(options, config) {
   const token = await pollDeviceToken(config.apiBase, start);
   return { apiKey: token.apiKey, tokenId: token.tokenId, deviceLabel: token.deviceLabel, justIssued: true };
 }
+function backupStamp(data) {
+  return `# tokenplan-profile-backup: ${data === null ? "none" : createHash("sha256").update(data).digest("hex")}`;
+}
+async function verifiedBackup(p) {
+  const profile = await readFile4(p.profile, "utf8");
+  const file = await lstat(p.profileBak).catch((err) => {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  });
+  if (file && !file.isFile()) throw new Error("\u0420\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u043F\u0440\u043E\u0444\u0438\u043B\u044F \u043D\u0435 \u044F\u0432\u043B\u044F\u0435\u0442\u0441\u044F \u043E\u0431\u044B\u0447\u043D\u044B\u043C \u0444\u0430\u0439\u043B\u043E\u043C.");
+  const data = file ? await readFile4(p.profileBak) : null;
+  const stamps = profile.split(/\r?\n/).filter((line) => line.startsWith("# tokenplan-profile-backup:"));
+  if (!stamps.length) {
+    if (!file) return null;
+    throw new Error(`\u0412 \u043F\u0440\u043E\u0444\u0438\u043B\u0435 \u043D\u0435\u0442 \u043A\u043E\u043D\u0442\u0440\u043E\u043B\u044C\u043D\u043E\u0439 \u0441\u0443\u043C\u043C\u044B \u043A\u043E\u043F\u0438\u0438. \u041F\u0435\u0440\u0435\u043C\u0435\u0441\u0442\u0438\u0442\u0435 \xAB${p.profileBak}\xBB \u0432 \u043E\u0442\u0434\u0435\u043B\u044C\u043D\u0443\u044E \u043F\u0430\u043F\u043A\u0443, \u0437\u0430\u0442\u0435\u043C \u0443\u0434\u0430\u043B\u0438\u0442\u0435 \u043F\u043B\u0430\u0433\u0438\u043D. \u041F\u043E\u0441\u043B\u0435 \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043A\u043E\u043F\u0438\u044E \u0438 \u0432\u0440\u0443\u0447\u043D\u0443\u044E \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u0435 \u0441\u0432\u043E\u0439 \u043F\u0440\u043E\u0444\u0438\u043B\u044C \xAB${p.profile}\xBB \u043F\u0435\u0440\u0435\u0434 \u043D\u043E\u0432\u043E\u0439 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u043E\u0439.`);
+  }
+  if (stamps.length !== 1 || stamps[0] !== backupStamp(data)) {
+    throw new Error("\u0420\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u043F\u0440\u043E\u0444\u0438\u043B\u044F \u043D\u0435 \u0441\u043E\u043E\u0442\u0432\u0435\u0442\u0441\u0442\u0432\u0443\u0435\u0442 \u0438\u0441\u0445\u043E\u0434\u043D\u043E\u0439. \u0412\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u0435 \u0435\u0451 \u043F\u0435\u0440\u0435\u0434 \u043F\u043E\u0432\u0442\u043E\u0440\u043E\u043C.");
+  }
+  return data;
+}
 async function install(options, config) {
   const p = pathsFor(options.codexHome);
-  const loginResult = await login(options, config);
+  const savedLogin = await readCredential(p.credential);
+  const desktopBak = join3(options.codexHome, "config.toml.bak-tokenplan");
+  const managed = existsSync(p.profile) && isManaged(await readFile4(p.profile, "utf8"));
+  const savedBackup = managed ? await verifiedBackup(p) : null;
+  if (!managed && (existsSync(p.profileBak) || existsSync(desktopBak))) {
+    throw new Error("\u0423\u0436\u0435 \u0441\u0443\u0449\u0435\u0441\u0442\u0432\u0443\u0435\u0442 \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A Codex. \u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u0435 \u0435\u0451 \u043E\u0442\u0434\u0435\u043B\u044C\u043D\u043E \u043F\u0435\u0440\u0435\u0434 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u043E\u0439.");
+  }
+  if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1" && (!savedLogin || !managed)) {
+    throw new Error("\u0423\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043D\u044B\u0439 \u043F\u0440\u043E\u0444\u0438\u043B\u044C Tokenplan \u043F\u043E\u0432\u0440\u0435\u0436\u0434\u0451\u043D \u0438\u043B\u0438 \u0437\u0430\u043C\u0435\u043D\u0451\u043D. \u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043E.");
+  }
+  if (savedLogin && savedLogin.gateway_base !== config.gatewayBase) {
+    throw new Error("Gateway changed. Disconnect the previous Tokenplan profile before changing servers.");
+  }
+  const loginResult = savedLogin && !options.paste ? { apiKey: savedLogin.api_key, tokenId: savedLogin.token_id, deviceLabel: savedLogin.device_label, justIssued: false } : await login(options, config);
   let models;
-  let credentialWritten = false;
-  let shimDir = null;
+  const undo = [];
+  async function replace(path, change) {
+    const saved = existsSync(path) ? await readFile4(path) : null;
+    await change();
+    undo.push(() => saved === null ? rm3(path, { force: true }) : writeAtomic(path, saved));
+  }
+  let shimExePath = null;
   let shimEnvSet = false;
   let shimNote = "";
-  const previousCredential = existsSync(p.credential) ? await readFile3(p.credential, "utf8").catch(() => null) : null;
+  let promptNote = "";
+  let hudNote = "";
   try {
     models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
-    await writeCredential(p.credential, {
+    if (options.paste && savedLogin?.token_id) {
+      throw new Error("Disconnect the linked Tokenplan device before replacing it with a pasted key.");
+    }
+    const desktopPath = join3(options.codexHome, "config.toml");
+    const desktopText = existsSync(desktopPath) ? await readFile4(desktopPath, "utf8") : null;
+    const desktopExisting = desktopText?.trim() ? parseProfile(desktopText) : {};
+    const existingText = existsSync(p.profile) ? await readFile4(p.profile, "utf8") : null;
+    const existing = existingText?.trim() ? parseProfile(existingText) : {};
+    await replace(p.credential, () => writeCredential(p.credential, {
       version: 1,
       api_key: loginResult.apiKey,
       token_id: loginResult.tokenId,
       device_label: loginResult.deviceLabel,
       gateway_base: config.gatewayBase
-    });
-    credentialWritten = true;
-    if (models.catalog.models.length === 0) throw new Error("the gateway returned an empty model catalog");
-    await writeAtomic(p.catalog, `${JSON.stringify(models.catalog, null, 2)}
-`);
+    }));
+    const catalogText = `${JSON.stringify(models.catalog, null, 2)}
+`;
+    await replace(p.catalog, () => writeAtomic(p.catalog, catalogText));
     console.log(`${p.catalog}: ${models.catalog.models.length} models`);
-    const existingText = existsSync(p.profile) ? await readFile3(p.profile, "utf8") : null;
     if (existingText !== null && !isManaged(existingText) && !existsSync(p.profileBak)) {
-      await copyFile(p.profile, p.profileBak);
+      await replace(p.profileBak, () => writeFile2(p.profileBak, existingText, { flag: "wx", mode: 384 }));
     }
-    const existing = existingText !== null && existingText.trim() !== "" ? parseProfile(existingText) : {};
     const catalogUrl = `${config.gatewayBase.replace(/\/+$/, "")}/codex/models`;
     const profileOptions = {
       baseUrl: config.gatewayBase,
@@ -1819,50 +1982,90 @@ async function install(options, config) {
       cliPath: SELF_CLI
     };
     const profile = applyProfile(existing, profileOptions);
-    await writeAtomic(p.profile, renderProfile(profile));
-    const desktopPath = join2(options.codexHome, "config.toml");
-    const desktopBak = join2(options.codexHome, "config.toml.bak-tokenplan");
-    const desktopText = existsSync(desktopPath) ? await readFile3(desktopPath, "utf8") : null;
-    if (desktopText !== null && !existsSync(desktopBak)) await copyFile(desktopPath, desktopBak);
-    const desktopExisting = desktopText !== null && desktopText.trim() !== "" ? parseProfile(desktopText) : {};
-    await writeAtomic(desktopPath, renderConfig(applyDesktopProvider(desktopExisting, profileOptions)));
+    const stamp = backupStamp(managed ? savedBackup : existingText);
+    await replace(p.profile, () => writeAtomic(p.profile, `${renderProfile(profile)}
+${stamp}
+`));
+    if (desktopText !== null && !existsSync(desktopBak)) {
+      await replace(desktopBak, () => writeFile2(desktopBak, desktopText, { flag: "wx", mode: 384 }));
+    }
+    await replace(desktopPath, () => writeAtomic(desktopPath, renderConfig(applyDesktopProvider(desktopExisting, profileOptions))));
     if (process.platform !== "win32") {
       shimNote = "merged-picker shim is Windows-only; the provider still works per chat";
     } else if (options.noShim || process.env.TOKENPLAN_NO_SHIM === "1") {
       shimNote = "merged-picker shim skipped (--no-shim)";
-    } else if (!existsSync(SELF_SHIM)) {
-      shimNote = `merged-picker shim binary not found at ${SELF_SHIM}; reinstall the plugin`;
     } else {
-      shimDir = join2(p.tokenplanDir, "shim");
-      await mkdir2(shimDir, { recursive: true });
-      await copyFile(SELF_SHIM, join2(shimDir, "codex.exe"));
-      const current = userEnvValue("CODEX_CLI_PATH");
-      if (current !== null && current.toLowerCase() !== shimDir.toLowerCase()) {
-        shimNote = `CODEX_CLI_PATH is already set to ${current}; left unchanged \u2014 set it to ${shimDir} yourself for the merged picker`;
-      } else if (userEnvSet("CODEX_CLI_PATH", shimDir)) {
-        shimEnvSet = true;
+      const shimDir = join3(p.tokenplanDir, "shim");
+      const current = pickerPath();
+      if (current !== null && !isOurShimPath(current, shimDir)) {
+        throw new Error("CODEX_CLI_PATH \u0443\u0436\u0435 \u0437\u0430\u0434\u0430\u043D \u0434\u0440\u0443\u0433\u043E\u0439 \u043F\u0440\u043E\u0433\u0440\u0430\u043C\u043C\u043E\u0439. \u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430 \u043E\u0441\u0442\u0430\u0432\u043B\u0435\u043D\u0430 \u0431\u0435\u0437 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0439.");
+      }
+      const dest = join3(shimDir, `codex-${VERSION}.exe`);
+      const binary = await readFile4(SELF_SHIM);
+      if (!existsSync(dest) || !(await readFile4(dest)).equals(binary)) {
+        await replace(dest, () => writeAtomic(dest, binary));
+      }
+      const check = spawnSync(dest, ["--version"], { encoding: "utf8", timeout: 15e3, windowsHide: true, env: { ...process.env, CODEX_HOME: options.codexHome } });
+      if (check.status !== 0 || !check.stdout?.includes("codex-cli")) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0437\u0430\u043F\u0443\u0441\u0442\u0438\u0442\u044C CLI Codex Desktop.");
+      if (current !== dest) {
+        undo.push(async () => {
+          if (pickerPath() === dest) changePicker(dest, current);
+        });
+        changePicker(current, dest);
+      }
+      shimExePath = dest;
+      shimEnvSet = true;
+    }
+    if (process.platform !== "win32") {
+      hudNote = "HUD pill is Windows-only; the provider still works per chat";
+    } else {
+      const hudDest = join3(p.tokenplanDir, "hud", "codex-hud.exe");
+      const binary = await readFile4(SELF_HUD);
+      if (binary.subarray(0, 2).toString() !== "MZ") throw new Error("Invalid bundled Tokenplan HUD");
+      const skipStart = process.env.TOKENPLAN_NO_HUD === "1";
+      const deploy = () => replace(hudDest, () => writeAtomic(hudDest, binary));
+      if (skipStart) {
+        await deploy();
+        console.log(`${hudDest}: Tokenplan HUD pill installed (start skipped, TOKENPLAN_NO_HUD=1)`);
       } else {
-        shimNote = `could not set CODEX_CLI_PATH to ${shimDir}; set it yourself for the merged picker`;
+        await activateHud(hudProcess(hudDest, options.codexHome), deploy, undo);
+        console.log(`${hudDest}: Tokenplan HUD pill installed; process running, visibility in Codex not verified`);
       }
     }
-  } catch (error) {
-    if (loginResult.justIssued && loginResult.tokenId) {
-      await revokeDevice(config.apiBase, loginResult.apiKey, loginResult.tokenId).catch(() => void 0);
+    try {
+      const promptResult = await installUsagePrompt(options.codexHome, SELF_CLI);
+      if (promptResult === "kept-foreign") {
+        promptNote = `usage prompt ${usagePromptPath(options.codexHome)} is foreign and was left unchanged`;
+      } else {
+        console.log(`${usagePromptPath(options.codexHome)}: usage slash command /prompts:tokenplanusage`);
+      }
+    } catch (error) {
+      promptNote = `usage prompt install failed (${error.message})`;
     }
-    if (previousCredential !== null) {
-      await writeAtomic(p.credential, previousCredential).catch(() => void 0);
-    } else if (credentialWritten) {
-      await rm(p.credential, { force: true }).catch(() => void 0);
+  } catch (error) {
+    for (const restore of undo.reverse()) {
+      try {
+        await restore();
+      } catch (failure) {
+        console.error(`Tokenplan rollback incomplete: ${failure.message}`);
+      }
+    }
+    if (loginResult.justIssued && loginResult.tokenId) {
+      await revokeDevice(config.apiBase, loginResult.apiKey, loginResult.tokenId).catch(() => {
+        console.error("Tokenplan: could not revoke the new device; check your connected devices.");
+      });
     }
     throw error;
   }
   console.log(`${p.profile}: profile "tokenplan", provider tokenplan`);
-  console.log(`${join2(options.codexHome, "config.toml")}: provider tokenplan added; native default unchanged`);
-  if (shimEnvSet && shimDir) {
-    console.log(`CODEX_CLI_PATH: ${shimDir} (merged model picker for Codex Desktop)`);
+  console.log(`${join3(options.codexHome, "config.toml")}: provider tokenplan added; native default unchanged`);
+  if (shimEnvSet && shimExePath) {
+    console.log(`CODEX_CLI_PATH: ${shimExePath} (merged model picker for Codex Desktop)`);
   } else if (shimNote) {
     console.log(shimNote);
   }
+  if (promptNote) console.log(promptNote);
+  if (hudNote) console.log(hudNote);
   console.log("\nRestart Codex Desktop to apply the merged picker, then pick a Tokenplan model in a new chat.");
   console.log("Start Codex CLI with: codex -p tokenplan");
 }
@@ -1881,23 +2084,43 @@ async function maybeNotifyUpdate() {
   if (notice) process.stderr.write(`tokenplan-codex: ${notice}
 `);
 }
-async function uninstall(options) {
+async function uninstall(options, config) {
   const p = pathsFor(options.codexHome);
-  const desktopPath = join2(options.codexHome, "config.toml");
-  const desktopBak = join2(options.codexHome, "config.toml.bak-tokenplan");
+  if (!existsSync(p.profile) || !isManaged(await readFile4(p.profile, "utf8"))) {
+    if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1") {
+      throw new Error("\u041F\u0440\u043E\u0444\u0438\u043B\u044C Tokenplan \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D \u0438\u043B\u0438 \u0437\u0430\u043C\u0435\u043D\u0451\u043D. \u0412\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u0435 \u0435\u0433\u043E \u043F\u0435\u0440\u0435\u0434 \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u0435\u043C.");
+    }
+    console.log("No managed Tokenplan profile; existing user files were left unchanged.");
+    return;
+  }
+  const desktopPath = join3(options.codexHome, "config.toml");
+  const desktopBak = join3(options.codexHome, "config.toml.bak-tokenplan");
+  const credential = await readCredential(p.credential);
+  if (!credential && process.env.TOKENPLAN_REQUIRE_PROFILE === "1") {
+    throw new Error("\u0414\u0430\u043D\u043D\u044B\u0435 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F Tokenplan \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u044B. \u0423\u0434\u0430\u043B\u0435\u043D\u0438\u0435 \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043E \u0434\u043E \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430.");
+  }
+  const profileBackup = await verifiedBackup(p);
+  async function disconnectDevice() {
+    if (!credential?.token_id) return;
+    if (credential.gateway_base !== config.gatewayBase || !/^\d+$/.test(credential.token_id)) {
+      throw new Error("Cannot verify the original Tokenplan server or device ID. Nothing removed.");
+    }
+    await (await open2(p.credential, "r+")).close();
+    await revokeDevice(effectiveApiBase(credential, config.apiBase), credential.api_key, credential.token_id);
+    await writeCredential(p.credential, { ...credential, token_id: null });
+  }
   if (existsSync(desktopPath)) {
-    const text = await readFile3(desktopPath, "utf8");
-    const backup = existsSync(desktopBak) ? await readFile3(desktopBak, "utf8") : null;
+    const text = await readFile4(desktopPath, "utf8");
+    const backup = existsSync(desktopBak) ? await readFile4(desktopBak, "utf8") : null;
     const current = text.trim() ? parseProfile(text) : {};
     const original = backup?.trim() ? parseProfile(backup) : {};
-    const credential = await readCredential(p.credential);
     let installedCli = SELF_CLI;
     if (existsSync(p.profile)) {
-      const profile = await readFile3(p.profile, "utf8");
+      const profile = await readFile4(p.profile, "utf8");
       if (isManaged(profile)) {
         const parsed = parseProfile(profile);
         const auth2 = table(table(table(parsed.model_providers)[PROVIDER]).auth);
-        if (auth2.command === "node" && Array.isArray(auth2.args) && auth2.args.length === 2 && typeof auth2.args[0] === "string" && auth2.args[1] === "auth") {
+        if (Array.isArray(auth2.args) && auth2.args.length === 2 && typeof auth2.args[0] === "string" && auth2.args[1] === "auth" && auth2.command === nodeCommand(auth2.args[0])) {
           installedCli = auth2.args[0];
         }
       }
@@ -1908,6 +2131,7 @@ async function uninstall(options) {
       catalogUrl: credential?.gateway_base ? `${credential.gateway_base.replace(/\/+$/, "")}/codex/models` : "",
       cliPath: installedCli
     });
+    await disconnectDevice();
     if (!isDeepStrictEqual2(current, restored)) {
       await writeAtomic(desktopPath, renderConfig(restored));
       console.log(`removed Tokenplan settings from ${desktopPath}`);
@@ -1916,30 +2140,64 @@ async function uninstall(options) {
       table(restored.model_providers)[PROVIDER],
       table(original.model_providers)[PROVIDER]
     )) {
-      await rm(desktopBak, { force: true });
+      await rm3(desktopBak, { force: true });
     }
-  }
-  if (existsSync(p.profileBak)) {
-    await copyFile(p.profileBak, p.profile);
-    await rm(p.profileBak, { force: true });
-    console.log(`restored ${p.profile} from ${p.profileBak}`);
   } else {
-    await rm(p.profile, { force: true });
-    console.log(`removed ${p.profile}`);
+    await disconnectDevice();
   }
   if (process.platform === "win32") {
-    const shimDir = join2(p.tokenplanDir, "shim");
-    const current = userEnvValue("CODEX_CLI_PATH");
-    if (current !== null && current.toLowerCase() === shimDir.toLowerCase()) {
-      if (userEnvSet("CODEX_CLI_PATH", null)) {
-        console.log(`removed CODEX_CLI_PATH (${shimDir})`);
-      } else {
-        console.log(`note: could not unset CODEX_CLI_PATH (${shimDir}); remove it manually`);
+    const shimDir2 = join3(p.tokenplanDir, "shim");
+    const current = pickerPath();
+    const ours = isOurShimPath(current, shimDir2);
+    if (ours) {
+      changePicker(current, null);
+      console.log(`removed CODEX_CLI_PATH (${current})`);
+    }
+  }
+  try {
+    const promptResult = await removeUsagePrompt(options.codexHome);
+    if (promptResult === "removed") {
+      console.log(`removed ${usagePromptPath(options.codexHome)}`);
+    } else if (promptResult === "kept-foreign") {
+      console.log(`kept foreign ${usagePromptPath(options.codexHome)}`);
+    }
+  } catch (error) {
+    console.log(`note: could not remove usage prompt (${error.message})`);
+  }
+  const hudExe = join3(p.tokenplanDir, "hud", "codex-hud.exe");
+  if (process.platform === "win32" && process.env.TOKENPLAN_NO_HUD !== "1" && existsSync(hudExe)) {
+    await hudProcess(hudExe, options.codexHome).stop();
+  }
+  const shimDir = join3(p.tokenplanDir, "shim");
+  if (existsSync(shimDir)) {
+    for (const file of await readdir(shimDir, { withFileTypes: true })) {
+      if (file.isFile() && /^codex-\d+\.\d+\.\d+(?:-[\w.-]+)?\.exe$/i.test(file.name)) {
+        await rm3(join3(shimDir, file.name));
       }
     }
   }
-  await rm(p.tokenplanDir, { recursive: true, force: true });
-  console.log(`removed ${p.tokenplanDir}`);
+  for (const file of [hudExe, p.catalog]) await rm3(file, { force: true });
+  for (const dir of [dirname2(hudExe), shimDir]) {
+    try {
+      await rmdir(dir);
+    } catch (error) {
+      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code ?? "")) throw error;
+    }
+  }
+  if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1") return;
+  await rm3(p.credential, { force: true });
+  try {
+    await rmdir(p.tokenplanDir);
+  } catch (error) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code ?? "")) throw error;
+  }
+  if (profileBackup !== null) {
+    await rename2(p.profileBak, p.profile);
+    console.log(`restored ${p.profile} from ${p.profileBak}`);
+  } else {
+    await rm3(p.profile, { force: true });
+    console.log(`removed ${p.profile}`);
+  }
   if (process.env.TOKENPLAN_API_KEY) {
     console.log("note: TOKENPLAN_API_KEY is still set in your environment; the env fallback key was not removed.");
   }
@@ -1970,20 +2228,19 @@ ${USAGE}`);
     return 2;
   }
   const { command, options } = parsed;
-  const config = gatewayConfig(options.apiBase, options.gatewayBase);
   try {
+    const config = gatewayConfig(options.apiBase, options.gatewayBase);
     if (command === "install" || command === "setup") await install(options, config);
     else if (command === "refresh") {
       await refresh(options, config);
       await maybeNotifyUpdate();
-    } else if (command === "uninstall") await uninstall(options);
+    } else if (command === "uninstall") await uninstall(options, config);
     else if (command === "usage") await usage(options, config);
     else if (command === "doctor") {
       const result = await runDoctor(options.codexHome, config);
       for (const line of result.lines) console.log(line);
       return result.ok ? 0 : 1;
     } else if (command === "auth") await auth(options);
-    else if (command === "mcp") await runMcp({ codexHome: options.codexHome, config });
     else {
       (command === "help" ? console.log : console.error)(USAGE);
       return command === "help" ? 0 : 2;
@@ -1992,6 +2249,7 @@ ${USAGE}`);
   } catch (error) {
     if (command === "refresh" && options.hook) return 0;
     console.error(`tokenplan-codex: ${error.message}`);
+    if (error instanceof EmptyCatalogError && (command === "install" || command === "setup")) return 21;
     return 1;
   }
 }

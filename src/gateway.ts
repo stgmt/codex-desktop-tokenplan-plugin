@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 
 import { normalizeTokenId } from "./credential.ts";
-import { toCodexCatalog, type CodexCatalog } from "./models.ts";
+import { EmptyCatalogError, toCodexCatalog, type CodexCatalog } from "./models.ts";
 import { VERSION } from "./version.ts";
 
 export const DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
@@ -15,9 +15,20 @@ export interface GatewayConfig {
   gatewayBase: string;
 }
 
+function safeEndpoint(address: string): URL {
+  const api = URL.canParse(address) ? new URL(address) : null;
+  const local = api?.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(api.hostname);
+  if (!api || (api.protocol !== "https:" && !local) || api.username || api.password || api.search || api.hash) {
+    throw new Error("Для подключения нужен адрес HTTPS без учётных данных и параметров.");
+  }
+  return api;
+}
+
 export function gatewayConfig(apiBaseOverride?: string, gatewayBaseOverride?: string): GatewayConfig {
   const apiBase = trimSlash(apiBaseOverride ?? process.env[API_URL_ENV] ?? DEFAULT_API_BASE);
   const gatewayBase = trimSlash(gatewayBaseOverride ?? process.env[BASE_URL_ENV] ?? `${apiBase}/v1`);
+  safeEndpoint(apiBase);
+  safeEndpoint(gatewayBase);
   return { apiBase, gatewayBase };
 }
 
@@ -52,10 +63,12 @@ function errorMessage(status: number, bodyText: string): string {
 }
 
 async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
-  return fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+  safeEndpoint(url);
+  return fetch(url, { ...init, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
 }
 
 export async function deviceStart(apiBase: string): Promise<DeviceStart> {
+  const api = safeEndpoint(apiBase);
   const res = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/device/start`, {
     method: "POST",
     headers: { "user-agent": USER_AGENT, accept: "application/json" },
@@ -66,9 +79,14 @@ export async function deviceStart(apiBase: string): Promise<DeviceStart> {
   const deviceCode = String(body.device_code ?? "");
   const verificationUrl = String(body.verification_url ?? "");
   if (!deviceCode || !verificationUrl) throw new Error("device start failed: response is missing device_code/verification_url");
+  const userCode = body.user_code;
+  if (typeof userCode !== "string" || !/^[A-Za-z0-9-]+$/.test(userCode)
+    || verificationUrl !== `${api.origin}/device?user_code=${userCode}`) {
+    throw new Error("Tokenplan вернул неверный адрес подтверждения входа. Проверьте публичный адрес сервера (ServerAddress).");
+  }
   return {
     deviceCode,
-    userCode: String(body.user_code ?? ""),
+    userCode,
     verificationUrl,
     expiresIn: typeof body.expires_in === "number" && body.expires_in > 0 ? body.expires_in : 600,
     interval: typeof body.interval === "number" && body.interval > 0 ? body.interval : 5,
@@ -195,7 +213,7 @@ export async function fetchModels(gatewayBase: string, apiKey: string, timeoutMs
   if (!res.ok) throw new Error(`GET /models failed: ${errorMessage(res.status, text)} (${res.status})`);
   const payload = JSON.parse(text) as unknown;
   const catalog = toCodexCatalog(payload);
-  if (catalog.models.length === 0) throw new Error("the gateway returned an empty model catalog");
+  if (catalog.models.length === 0) throw new EmptyCatalogError(payload);
   return { catalog, payload };
 }
 

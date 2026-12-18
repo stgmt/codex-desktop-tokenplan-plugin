@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -76,8 +76,13 @@ export async function writeCredential(path: string, credential: Credential): Pro
   await mkdir(dir, { recursive: true, mode: 0o700 });
   await chmod(dir, 0o700).catch(() => undefined);
   const tmp = `${path}.${process.pid}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(credential, null, 2)}\n`, { mode: 0o600 });
-  await rename(tmp, path);
+  const file = await open(tmp, "wx", 0o600);
+  try {
+    try { await file.writeFile(`${JSON.stringify(credential, null, 2)}\n`); } finally { await file.close(); }
+    await rename(tmp, path);
+  } finally {
+    await rm(tmp, { force: true });
+  }
   await chmod(path, 0o600).catch(() => undefined);
 }
 
