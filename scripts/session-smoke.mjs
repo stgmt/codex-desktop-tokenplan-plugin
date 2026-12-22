@@ -78,9 +78,13 @@ async function chat(previous, fork = false) {
     expectedUA = (await wait((m) => m.id === 1)).result.userAgent;
     send("initialized", {});
     send(fork ? "thread/fork" : previous ? "thread/resume" : "thread/start", {
-      model, threadId: previous, cwd: home, sandbox: "read-only", approvalPolicy: "never",
+      ...(previous ? { threadId: previous } : { model }), cwd: home, sandbox: "read-only", approvalPolicy: "never",
     }, 2);
-    const threadId = (await wait((m) => m.id === 2)).result.thread.id;
+    const result = (await wait((m) => m.id === 2)).result;
+    // Fail before sending a prompt if fork selected the default provider.
+    assert.equal(result.modelProvider, "tokenplan");
+    assert.equal(result.model, model);
+    const threadId = result.thread.id;
     send("turn/start", { threadId, input: [{ type: "text", text: "One test subagent. Reply OK." }] }, 3);
     const done = await wait((m) => m.method === "turn/completed" && m.params.threadId === threadId);
     assert.equal(done.params.turn.status, "completed");
@@ -96,7 +100,7 @@ try {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const baseUrl = "http://127.0.0.1:" + server.address().port + "/v1";
-  const profile = applyDesktopProvider({ check_for_update_on_startup: false }, {
+  const profile = applyDesktopProvider({ web_search: "live", check_for_update_on_startup: false }, {
     baseUrl, catalogUrl: baseUrl + "/codex/models", cliPath: join(root, "dist/cli.js"),
   });
   writeFileSync(join(home, "config.toml"), renderProfile(profile));

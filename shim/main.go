@@ -14,6 +14,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -286,6 +288,7 @@ func main() {
 
 	var mu sync.Mutex
 	pendingMerge := map[string]bool{}
+	var lookup threadLookup
 
 	go func() {
 		defer stdin.Close()
@@ -293,6 +296,10 @@ func main() {
 		for {
 			line, err := reader.ReadBytes('\n')
 			if len(line) > 0 {
+				line = lookup.resolve(line, func(request []byte) error {
+					_, err := stdin.Write(request)
+					return err
+				})
 				out := clientLine(line, catalog, pendingMerge, &mu)
 				if _, werr := stdin.Write(out); werr != nil {
 					return
@@ -308,7 +315,7 @@ func main() {
 		reader := bufio.NewReaderSize(stdout, 1<<20)
 		for {
 			line, err := reader.ReadBytes('\n')
-			if len(line) > 0 {
+			if len(line) > 0 && !lookup.consume(line) {
 				out := serverLine(line, catalog, pendingMerge, &mu)
 				os.Stdout.Write(out)
 			}
@@ -325,6 +332,99 @@ func main() {
 		}
 		os.Exit(1)
 	}
+}
+
+// A new app-server process can receive only a saved thread ID. Resume inherits
+// the provider but loses the search override. Fork may select the global provider.
+// Query metadata before forwarding either request, without loading chat turns.
+// The single stdin reader preserves request order. The stdout reader can keep
+// forwarding notifications and responses while the lookup is in flight.
+type threadLookup struct {
+	mu    sync.Mutex
+	id    string
+	reply chan json.RawMessage
+}
+
+// Private per-process namespace lets us discard a late metadata reply even
+// after another lookup has started, without reserving any public client IDs.
+var lookupPrefix = "tokenplan-thread-read-" + rand.Text() + "-"
+
+func (q *threadLookup) resolve(line []byte, send func([]byte) error) []byte {
+	if !bytes.Contains(line, []byte("thread/resume")) && !bytes.Contains(line, []byte("thread/fork")) {
+		return line
+	}
+	var msg rpcMessage
+	if json.Unmarshal(line, &msg) != nil || (msg.Method != "thread/resume" && msg.Method != "thread/fork") {
+		return line
+	}
+	var p struct {
+		ThreadID, Model, ModelProvider string
+		Path                           *string
+		History                        *[]json.RawMessage
+		Config                         struct {
+			Model         string
+			ModelProvider string `json:"model_provider"`
+		}
+	}
+	if json.Unmarshal(msg.Params, &p) != nil || p.ThreadID == "" || p.Path != nil || p.History != nil || p.Model != "" || p.Config.Model != "" {
+		return line
+	}
+	for _, provider := range []string{p.ModelProvider, p.Config.ModelProvider} {
+		if provider != "" && provider != tokenplanProviderID {
+			return line
+		}
+	}
+	id := lookupPrefix + rand.Text()
+	request, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": id, "method": "thread/read",
+		"params": map[string]any{"threadId": p.ThreadID, "includeTurns": false},
+	})
+	reply := make(chan json.RawMessage, 1)
+	q.mu.Lock()
+	q.id, q.reply = id, reply
+	q.mu.Unlock()
+	if send(append(request, '\n')) != nil {
+		return line
+	}
+	var result struct {
+		Thread struct{ ID, ModelProvider, Model string }
+	}
+	select {
+	case data := <-reply:
+		if json.Unmarshal(data, &result) != nil || result.Thread.ID != p.ThreadID || result.Thread.ModelProvider != tokenplanProviderID || result.Thread.Model == "" {
+			return line
+		}
+	case <-time.After(5 * time.Second):
+		return line
+	}
+	var envelope, params map[string]json.RawMessage
+	if json.Unmarshal(line, &envelope) != nil || json.Unmarshal(msg.Params, &params) != nil {
+		return line
+	}
+	params["model"], _ = json.Marshal(result.Thread.Model)
+	params["modelProvider"], _ = json.Marshal(tokenplanProviderID)
+	envelope["params"], _ = json.Marshal(params)
+	out, _ := json.Marshal(envelope)
+	return append(out, '\n')
+}
+
+func (q *threadLookup) consume(line []byte) bool {
+	if !bytes.Contains(line, []byte(lookupPrefix)) {
+		return false
+	}
+	var msg rpcMessage
+	var id string
+	if json.Unmarshal(line, &msg) != nil || msg.Method != "" || json.Unmarshal(msg.ID, &id) != nil || !strings.HasPrefix(id, lookupPrefix) {
+		return false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.id != id {
+		return true
+	}
+	q.reply <- msg.Result
+	q.id, q.reply = "", nil
+	return true
 }
 
 func clientLine(line []byte, catalog *catalogSource, pending map[string]bool, mu *sync.Mutex) []byte {
