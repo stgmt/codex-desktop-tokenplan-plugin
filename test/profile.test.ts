@@ -32,12 +32,14 @@ test("a new profile selects the provider, catalog and auth command, and refreshe
   // smol-toml parses into null-prototype objects; normalize before comparing.
   assert.deepEqual(JSON.parse(JSON.stringify(parseProfile(text))), {
     model_provider: "tokenplan",
+    web_search: "disabled",
     model_providers: {
       tokenplan: {
         name: "Tokenplan",
         base_url: "https://tokenplan.aipomogator.ru/v1",
         model_catalog_url: "https://tokenplan.aipomogator.ru/v1/codex/models",
         wire_api: "responses",
+        supports_websockets: false,
         requires_openai_auth: false,
         auth: { command: "node", args: ["/pkg/dist/cli.js", "auth"] },
       },
@@ -67,6 +69,7 @@ test("reinstalling keeps what Codex and the user wrote", () => {
   const profile = applyProfile(codexWrote, options);
   assert.equal(profile.model, "tp-model-1");
   assert.equal(profile.model_reasoning_effort, "high");
+  assert.equal(profile.web_search, "disabled");
   // A foreign catalog path is not ours: left alone. Ours is dropped (gateway catalog).
   assert.equal(profile.model_catalog_json, "/old/models.json");
   assert.deepEqual(profile.projects, codexWrote.projects);
@@ -82,6 +85,7 @@ test("reinstalling keeps what Codex and the user wrote", () => {
     base_url: options.baseUrl,
     model_catalog_url: options.catalogUrl,
     wire_api: "responses",
+    supports_websockets: false,
     requires_openai_auth: false,
     auth: { command: "node", args: [options.cliPath, "auth"] },
   });
@@ -160,4 +164,36 @@ test('desktop config keeps a foreign SessionStart hook and removes only ours', (
   assert.deepEqual(migrated.hooks.SessionStart, [{ hooks: [foreign] }]);
   const cleaned = restoreDesktopConfig(withTokenplan, base, options) as Record<string, any>;
   assert.deepEqual(cleaned.hooks.SessionStart, [{ hooks: [foreign] }]);
+});
+
+test("neither managed profile can freeze the native request identity across threads", () => {
+  const prior = {
+    model_providers: {
+      tokenplan: {
+        http_headers: { "User-Agent": "stale", "thread-id": "fixed", "x-opencode-session": "fixed" },
+        env_http_headers: { "session-id": "STATIC_ID" },
+      },
+      other: { http_headers: { "custom-field": "untouched" } },
+    },
+  };
+  for (const apply of [applyProfile, applyDesktopProvider]) {
+    const installed = apply(prior, options);
+    const providers = installed.model_providers as Record<string, Record<string, unknown>>;
+    assert.ok(!("http_headers" in providers.tokenplan!));
+    assert.ok(!("env_http_headers" in providers.tokenplan!));
+    assert.equal(providers.tokenplan!.supports_websockets, false);
+    assert.deepEqual(providers.other, prior.model_providers.other);
+  }
+});
+
+test("prior managed provider without supports_websockets restores, modified providers stay protected", () => {
+  const original = { web_search: "live", model_provider: "openai" };
+  const current = applyDesktopProvider(original, options);
+  const provider = (current.model_providers as Record<string, Record<string, unknown>>).tokenplan!;
+  assert.equal(provider.supports_websockets, false);
+  assert.equal(current.web_search, "live");
+  provider.supports_websockets = true;
+  assert.throws(() => restoreDesktopConfig(current, original, options), /modified/);
+  delete provider.supports_websockets;
+  assert.deepEqual(restoreDesktopConfig(current, original, options), original);
 });

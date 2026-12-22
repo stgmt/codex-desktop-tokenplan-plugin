@@ -2,10 +2,8 @@
 // codex app-server binary, rewriting only two JSON-RPC aspects:
 //   - model/list responses for the default/openai provider gain Tokenplan
 //     models (merged picker without touching the global catalog);
-//   - thread/start for a Tokenplan model gets modelProvider=tokenplan injected
-//     when the caller did not pick a provider (custom models route correctly
-//     while native ChatGPT traffic stays inside the genuine binary and its
-//     subscription credentials are never presented by the shim).
+//   - start, resume and fork of a Tokenplan thread select its provider
+//     and disable the unsupported web_search tool for that thread only.
 //
 // Everything else is forwarded byte-for-byte. Parse failures fail open.
 // Tokenplan models come from the gateway Codex catalog endpoint
@@ -16,6 +14,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -288,6 +288,7 @@ func main() {
 
 	var mu sync.Mutex
 	pendingMerge := map[string]bool{}
+	var lookup threadLookup
 
 	go func() {
 		defer stdin.Close()
@@ -295,6 +296,10 @@ func main() {
 		for {
 			line, err := reader.ReadBytes('\n')
 			if len(line) > 0 {
+				line = lookup.resolve(line, func(request []byte) error {
+					_, err := stdin.Write(request)
+					return err
+				})
 				out := clientLine(line, catalog, pendingMerge, &mu)
 				if _, werr := stdin.Write(out); werr != nil {
 					return
@@ -310,7 +315,7 @@ func main() {
 		reader := bufio.NewReaderSize(stdout, 1<<20)
 		for {
 			line, err := reader.ReadBytes('\n')
-			if len(line) > 0 {
+			if len(line) > 0 && !lookup.consume(line) {
 				out := serverLine(line, catalog, pendingMerge, &mu)
 				os.Stdout.Write(out)
 			}
@@ -327,6 +332,99 @@ func main() {
 		}
 		os.Exit(1)
 	}
+}
+
+// A new app-server process can receive only a saved thread ID. Resume inherits
+// the provider but loses the search override. Fork may select the global provider.
+// Query metadata before forwarding either request, without loading chat turns.
+// The single stdin reader preserves request order. The stdout reader can keep
+// forwarding notifications and responses while the lookup is in flight.
+type threadLookup struct {
+	mu    sync.Mutex
+	id    string
+	reply chan json.RawMessage
+}
+
+// Private per-process namespace lets us discard a late metadata reply even
+// after another lookup has started, without reserving any public client IDs.
+var lookupPrefix = "tokenplan-thread-read-" + rand.Text() + "-"
+
+func (q *threadLookup) resolve(line []byte, send func([]byte) error) []byte {
+	if !bytes.Contains(line, []byte("thread/resume")) && !bytes.Contains(line, []byte("thread/fork")) {
+		return line
+	}
+	var msg rpcMessage
+	if json.Unmarshal(line, &msg) != nil || (msg.Method != "thread/resume" && msg.Method != "thread/fork") {
+		return line
+	}
+	var p struct {
+		ThreadID, Model, ModelProvider string
+		Path                           *string
+		History                        *[]json.RawMessage
+		Config                         struct {
+			Model         string
+			ModelProvider string `json:"model_provider"`
+		}
+	}
+	if json.Unmarshal(msg.Params, &p) != nil || p.ThreadID == "" || p.Path != nil || p.History != nil || p.Model != "" || p.Config.Model != "" {
+		return line
+	}
+	for _, provider := range []string{p.ModelProvider, p.Config.ModelProvider} {
+		if provider != "" && provider != tokenplanProviderID {
+			return line
+		}
+	}
+	id := lookupPrefix + rand.Text()
+	request, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": id, "method": "thread/read",
+		"params": map[string]any{"threadId": p.ThreadID, "includeTurns": false},
+	})
+	reply := make(chan json.RawMessage, 1)
+	q.mu.Lock()
+	q.id, q.reply = id, reply
+	q.mu.Unlock()
+	if send(append(request, '\n')) != nil {
+		return line
+	}
+	var result struct {
+		Thread struct{ ID, ModelProvider, Model string }
+	}
+	select {
+	case data := <-reply:
+		if json.Unmarshal(data, &result) != nil || result.Thread.ID != p.ThreadID || result.Thread.ModelProvider != tokenplanProviderID || result.Thread.Model == "" {
+			return line
+		}
+	case <-time.After(5 * time.Second):
+		return line
+	}
+	var envelope, params map[string]json.RawMessage
+	if json.Unmarshal(line, &envelope) != nil || json.Unmarshal(msg.Params, &params) != nil {
+		return line
+	}
+	params["model"], _ = json.Marshal(result.Thread.Model)
+	params["modelProvider"], _ = json.Marshal(tokenplanProviderID)
+	envelope["params"], _ = json.Marshal(params)
+	out, _ := json.Marshal(envelope)
+	return append(out, '\n')
+}
+
+func (q *threadLookup) consume(line []byte) bool {
+	if !bytes.Contains(line, []byte(lookupPrefix)) {
+		return false
+	}
+	var msg rpcMessage
+	var id string
+	if json.Unmarshal(line, &msg) != nil || msg.Method != "" || json.Unmarshal(msg.ID, &id) != nil || !strings.HasPrefix(id, lookupPrefix) {
+		return false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.id != id {
+		return true
+	}
+	q.reply <- msg.Result
+	q.id, q.reply = "", nil
+	return true
 }
 
 func clientLine(line []byte, catalog *catalogSource, pending map[string]bool, mu *sync.Mutex) []byte {
@@ -356,75 +454,69 @@ func clientLine(line []byte, catalog *catalogSource, pending map[string]bool, mu
 		mu.Unlock()
 		return line
 	}
-	if msg.Method == "thread/start" && len(msg.Params) > 0 {
-		var params map[string]json.RawMessage
-		if err := json.Unmarshal(msg.Params, &params); err != nil {
+	switch msg.Method {
+	case "thread/start", "thread/resume", "thread/fork":
+		return configureThread(line, msg.Params, catalog)
+	}
+	return line
+}
+
+// app-server uses per-thread overrides, not the standalone CLI profile.
+// Preserve foreign providers and all unrelated fields, including RPC extensions.
+func configureThread(line []byte, raw json.RawMessage, catalog *catalogSource) []byte {
+	var params, cfg map[string]json.RawMessage
+	if json.Unmarshal(raw, &params) != nil || params == nil {
+		return line
+	}
+	if v := params["config"]; v != nil && json.Unmarshal(v, &cfg) != nil {
+		return line
+	}
+	var provider, override, model string
+	for _, f := range []struct {
+		value json.RawMessage
+		dest  *string
+	}{{params["modelProvider"], &provider}, {cfg["model_provider"], &override}, {params["model"], &model}} {
+		if f.value != nil && json.Unmarshal(f.value, f.dest) != nil {
 			return line
 		}
-		var model string
-		if raw, ok := params["model"]; ok {
-			_ = json.Unmarshal(raw, &model)
-		}
-		if model == "" {
+	}
+	for _, p := range []string{provider, override} {
+		if p != "" && p != "openai" && p != tokenplanProviderID {
 			return line
 		}
-		isTP := false
+	}
+	owned := provider == tokenplanProviderID || override == tokenplanProviderID
+	if !owned && model != "" {
 		for _, m := range catalog.get() {
 			if m.Slug == model {
-				isTP = true
+				owned = true
 				break
 			}
 		}
-		if !isTP {
-			return line
-		}
-		provider := ""
-		if raw, ok := params["modelProvider"]; ok {
-			_ = json.Unmarshal(raw, &provider)
-		}
-		// Per-thread config overrides carry their own model_provider; keep
-		// both placements consistent with the picked model.
-		var cfg map[string]json.RawMessage
-		if raw, ok := params["config"]; ok {
-			_ = json.Unmarshal(raw, &cfg)
-		}
-		cfgProvider := ""
-		if cfg != nil {
-			if raw, ok := cfg["model_provider"]; ok {
-				_ = json.Unmarshal(raw, &cfgProvider)
-			}
-		}
-		if provider == tokenplanProviderID && (cfg == nil || cfgProvider == "" || cfgProvider == tokenplanProviderID) {
-			return line
-		}
-		pb, _ := json.Marshal(tokenplanProviderID)
-		params["modelProvider"] = pb
-		if cfg != nil {
-			if _, has := cfg["model_provider"]; has {
-				cfg["model_provider"] = pb
-				if nb, err := json.Marshal(cfg); err == nil {
-					params["config"] = nb
-				}
-			}
-		}
-		newParams, err := json.Marshal(params)
-		if err != nil {
-			return line
-		}
-		rebuilt := map[string]json.RawMessage{
-			"jsonrpc": json.RawMessage(`"2.0"`),
-			"id":      msg.ID,
-			"method":  json.RawMessage(`"thread/start"`),
-			"params":  newParams,
-		}
-		out, err := json.Marshal(rebuilt)
-		if err != nil {
-			return line
-		}
-		logf("thread/start: injected modelProvider=tokenplan for model=%s", model)
-		return append(out, '\n')
 	}
-	return line
+	if !owned || (provider == tokenplanProviderID && (cfg["model_provider"] == nil || override == tokenplanProviderID) && string(cfg["web_search"]) == `"disabled"`) {
+		return line
+	}
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal(line, &envelope) != nil || envelope == nil {
+		return line
+	}
+	if cfg == nil {
+		cfg = make(map[string]json.RawMessage)
+	}
+	pb, _ := json.Marshal(tokenplanProviderID)
+	params["modelProvider"] = pb
+	if _, ok := cfg["model_provider"]; ok {
+		cfg["model_provider"] = pb
+	}
+	cfg["web_search"] = json.RawMessage(`"disabled"`)
+	params["config"], _ = json.Marshal(cfg)
+	envelope["params"], _ = json.Marshal(params)
+	out, err := json.Marshal(envelope)
+	if err != nil {
+		return line
+	}
+	return append(out, '\n')
 }
 
 func serverLine(line []byte, catalog *catalogSource, pending map[string]bool, mu *sync.Mutex) []byte {
