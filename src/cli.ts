@@ -486,7 +486,12 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
     }
     // A read-only credential cannot record revocation on Windows.
     await (await open(p.credential, "r+")).close();
-    await revokeDevice(effectiveApiBase(credential, config.apiBase), credential.api_key, credential.token_id);
+    const status = await revokeDevice(effectiveApiBase(credential, config.apiBase), credential.api_key, credential.token_id, {
+      confirmInactive: true,
+    });
+    if (status === "inactive") {
+      console.warn("Tokenplan больше не принимает ключ устройства. Продолжаю локальное удаление. Новый отзыв на сервере не подтверждён.");
+    }
     // A later failure (e.g. a locked executable) must not require a second
     // authenticated DELETE with the key that the server just revoked.
     await writeCredential(p.credential, {...credential, token_id: null});

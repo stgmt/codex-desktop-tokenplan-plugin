@@ -117,3 +117,40 @@ test("no gateway call targets a legacy /api/omp path", async () => {
   assert.ok(calls.length > 0);
   for (const call of calls) assert.doesNotMatch(call.url, /\/api\/omp\//);
 });
+
+const tokenDenied = { error: { type: "new_api_error", message: "Invalid token", code: "" } };
+
+test("only uninstall can confirm an inactive credential on the same origin", async () => {
+  stubFetch([() => jsonResponse(401, tokenDenied)]);
+  await assert.rejects(revokeDevice("https://gw.example", "device-secret", "8"), /401/);
+  assert.equal(calls.length, 1, "rollback must remain strict");
+  assert.equal(await revokeDevice("https://gw.example/", "device-secret", "8", { confirmInactive: true }), "inactive");
+  assert.deepEqual(calls.slice(1).map(c => [c.method, c.url, c.headers.authorization]), [
+    ["DELETE", "https://gw.example/api/client/devices/8", "Bearer device-secret"],
+    ["GET", "https://gw.example/api/client/usage", "Bearer device-secret"],
+  ]);
+});
+
+test("ambiguous denials, temporary failures and active credentials do not allow cleanup", async () => {
+  for (const [first, second] of [
+    [401, 200], [401, 403], [401, 404], [401, 429], [401, 503], [401, 0],
+    [403, 401], [404, 401], [429, 401], [500, 401], [302, 401], [0, 401],
+  ] as const) {
+    calls.length = 0;
+    stubFetch([c => {
+      const status = c.method === "DELETE" ? first : second;
+      return status ? jsonResponse(status, tokenDenied) : new Response("login", { status: 401 });
+    }]);
+    await assert.rejects(revokeDevice("https://gw.example", "device-secret", "8", { confirmInactive: true }));
+    assert.equal(calls.length, first === 401 ? 2 : 1);
+  }
+  for (const body of [{}, { error: "unauthorized" }, { error: { ...tokenDenied.error, code: "other" } }]) {
+    stubFetch([() => jsonResponse(401, body)]);
+    await assert.rejects(revokeDevice("https://gw.example", "device-secret", "8", { confirmInactive: true }));
+  }
+  stubFetch([c => {
+    if (c.method === "GET") throw new Error("timeout");
+    return jsonResponse(401, tokenDenied);
+  }]);
+  await assert.rejects(revokeDevice("https://gw.example", "device-secret", "8", { confirmInactive: true }));
+});

@@ -485,13 +485,34 @@ async function fetchModels(gatewayBase, apiKey, timeoutMs = 15e3) {
   if (catalog.models.length === 0) throw new EmptyCatalogError(payload);
   return { catalog, payload };
 }
-async function revokeDevice(apiBase, apiKey, tokenId) {
-  const res = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/devices/${encodeURIComponent(tokenId)}`, {
+async function tokenDenied(res) {
+  const text = await res.text();
+  if (res.status !== 401 || res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+    return false;
+  }
+  try {
+    const error = JSON.parse(text)?.error;
+    return error?.type === "new_api_error" && error.code === "" && typeof error.message === "string" && error.message.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+async function revokeDevice(apiBase, apiKey, tokenId, options = {}) {
+  const base = trimSlash(apiBase);
+  const headers = { authorization: `Bearer ${apiKey}`, "user-agent": USER_AGENT, accept: "application/json" };
+  const res = await fetchWithTimeout(`${base}/api/client/devices/${encodeURIComponent(tokenId)}`, {
     method: "DELETE",
-    headers: { authorization: `Bearer ${apiKey}`, "user-agent": USER_AGENT }
+    headers
   }, 15e3);
-  await res.text().catch(() => "");
-  if (!res.ok) throw new Error(`revoke failed (HTTP ${res.status})`);
+  if (res.ok) {
+    await res.text().catch(() => "");
+    return "revoked";
+  }
+  if (await tokenDenied(res) && options.confirmInactive) {
+    const check = await fetchWithTimeout(`${base}/api/client/usage`, { headers, cache: "no-store" }, 15e3);
+    if (await tokenDenied(check)) return "inactive";
+  }
+  throw new Error(`revoke failed (HTTP ${res.status})`);
 }
 function windowOf(value) {
   const w = value !== null && typeof value === "object" ? value : {};
@@ -1538,6 +1559,7 @@ function withRefreshHook(groups, command) {
 function applyProfile(existing, options) {
   const profile = { ...existing };
   profile.model_provider = PROVIDER;
+  profile.web_search = "disabled";
   if (options.catalogPath && profile.model_catalog_json === options.catalogPath) {
     delete profile.model_catalog_json;
   }
@@ -1577,6 +1599,7 @@ function providerTable(options) {
     base_url: options.baseUrl,
     model_catalog_url: options.catalogUrl,
     wire_api: "responses",
+    supports_websockets: false,
     requires_openai_auth: false,
     auth: { command: nodeCommand(options.cliPath), args: [options.cliPath, "auth"] }
   };
@@ -1595,7 +1618,10 @@ function restoreDesktopConfig(current, original, installed) {
   const provider = table(providers[PROVIDER]);
   const expected = providerTable(installed);
   const auth2 = { ...table(provider.auth) };
-  const ours = isDeepStrictEqual({ ...provider, auth: auth2 }, expected);
+  const legacy = { ...expected };
+  delete legacy.supports_websockets;
+  const normalized = { ...provider, auth: auth2 };
+  const ours = isDeepStrictEqual(normalized, expected) || isDeepStrictEqual(normalized, legacy);
   if (!ours && isDeepStrictEqual(auth2, expected.auth)) {
     throw new Error("Desktop Tokenplan provider was modified; remove or update its Tokenplan auth in config.toml before retrying uninstall");
   }
@@ -2106,7 +2132,12 @@ async function uninstall(options, config) {
       throw new Error("Cannot verify the original Tokenplan server or device ID. Nothing removed.");
     }
     await (await open2(p.credential, "r+")).close();
-    await revokeDevice(effectiveApiBase(credential, config.apiBase), credential.api_key, credential.token_id);
+    const status = await revokeDevice(effectiveApiBase(credential, config.apiBase), credential.api_key, credential.token_id, {
+      confirmInactive: true
+    });
+    if (status === "inactive") {
+      console.warn("Tokenplan \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0435 \u043F\u0440\u0438\u043D\u0438\u043C\u0430\u0435\u0442 \u043A\u043B\u044E\u0447 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430. \u041F\u0440\u043E\u0434\u043E\u043B\u0436\u0430\u044E \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0435 \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u0435. \u041D\u043E\u0432\u044B\u0439 \u043E\u0442\u0437\u044B\u0432 \u043D\u0430 \u0441\u0435\u0440\u0432\u0435\u0440\u0435 \u043D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D.");
+    }
     await writeCredential(p.credential, { ...credential, token_id: null });
   }
   if (existsSync(desktopPath)) {

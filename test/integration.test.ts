@@ -26,6 +26,8 @@ let modelsReject = false;
 let modelResponse: unknown;
 let gatewayDown = false;
 let revokeUnavailable = false;
+let denial: "none" | "delete" | "both" = "none";
+const invalidKey = { error: { type: "new_api_error", message: "Invalid token", code: "" } };
 let rejectDuplicateRevoke = false;
 let deviceLimit = false;
 let pollMode: "normal" | "pendingForever" | "destroyFirst" = "normal";
@@ -101,6 +103,7 @@ before(async () => {
       return;
     }
     if (req.method === "GET" && req.url === "/api/client/usage") {
+      if (denial === "both") { json(401, invalidKey); return; }
       if (req.headers.authorization !== `Bearer ${API_KEY}`) {
         json(401, { error: "unauthorized" });
         return;
@@ -113,6 +116,7 @@ before(async () => {
       return;
     }
     if (req.method === "DELETE" && req.url?.startsWith("/api/client/devices/")) {
+      if (denial !== "none") { json(401, invalidKey); return; }
       if (revokeUnavailable) { json(503, {error: "unavailable"}); return; }
       if (rejectDuplicateRevoke && revoked.length) { json(401, {error:"invalid_token"}); return; }
       if (req.headers.authorization !== `Bearer ${API_KEY}`) { json(401, {}); return; }
@@ -1211,6 +1215,34 @@ test("install --paste with immediate EOF fails and stores nothing", async () => 
     assert.match(res.stderr, /no api key was provided on stdin/);
     assert.equal(existsSync(join(home, "tokenplan", "credential.json")), false);
   } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("uninstall retries an ambiguous 401 and removes only managed files after external revocation", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tokenplan-denied-"));
+  const cfg = join(home, "config.toml");
+  const key = join(home, "tokenplan", "credential.json");
+  try {
+    writeFileSync(cfg, 'web_search = "live"\nmodel_provider = "openai"\n');
+    const install = await runCli(home, "install");
+    assert.equal(install.code, 0, install.stderr);
+    const before = [readFileSync(cfg), readFileSync(key)];
+    denial = "delete";
+    const failed = await runCli(home, "uninstall");
+    assert.notEqual(failed.code, 0);
+    assert.deepEqual([readFileSync(cfg), readFileSync(key)], before);
+    denial = "both";
+    const removed = await runCli(home, "uninstall");
+    assert.equal(removed.code, 0, removed.stderr);
+    assert.match(removed.stderr, /больше не принимает ключ/);
+    assert.ok(!(removed.stdout + removed.stderr).includes(API_KEY));
+    assert.ok(!existsSync(key));
+    assert.match(readFileSync(cfg, "utf8"), /web_search\s*=\s*"live"/);
+    assert.doesNotMatch(readFileSync(cfg, "utf8"), /model_providers\.tokenplan/);
+    assert.equal((await runCli(home, "uninstall")).code, 0);
+  } finally {
+    denial = "none";
     rmSync(home, { recursive: true, force: true });
   }
 });

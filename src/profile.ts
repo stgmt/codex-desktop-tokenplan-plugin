@@ -59,6 +59,9 @@ export function applyProfile(existing: Table, options: ProfileOptions): Table {
   // model_catalog_json pointing at our old local catalog file is dropped:
   // the catalog now comes from the gateway per provider.
   profile.model_provider = PROVIDER;
+  // Tokenplan's Responses bridge does not accept Codex's built-in search
+  // tool. This is profile-local, so native Codex chats keep their setting.
+  profile.web_search = "disabled";
   if (options.catalogPath && profile.model_catalog_json === options.catalogPath) {
     delete profile.model_catalog_json;
   }
@@ -107,6 +110,7 @@ function providerTable(options: ProfileOptions): Table {
     base_url: options.baseUrl,
     model_catalog_url: options.catalogUrl,
     wire_api: "responses",
+    supports_websockets: false,
     requires_openai_auth: false,
     auth: { command: nodeCommand(options.cliPath), args: [options.cliPath, "auth"] },
   };
@@ -129,7 +133,11 @@ export function restoreDesktopConfig(current: Table, original: Table, installed:
   const provider = table(providers[PROVIDER]);
   const expected = providerTable(installed);
   const auth = { ...table(provider.auth) };
-  const ours = isDeepStrictEqual({ ...provider, auth }, expected);
+  // Earlier managed providers predate the explicit HTTP transport flag.
+  const legacy = { ...expected };
+  delete legacy.supports_websockets;
+  const normalized = { ...provider, auth };
+  const ours = isDeepStrictEqual(normalized, expected) || isDeepStrictEqual(normalized, legacy);
   if (!ours && isDeepStrictEqual(auth, expected.auth)) {
     // Deleting the credential would break this edited provider. Stop before
     // changing anything; the user can switch its auth or remove it explicitly.

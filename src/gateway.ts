@@ -217,13 +217,39 @@ export async function fetchModels(gatewayBase: string, apiKey: string, timeoutMs
   return { catalog, payload };
 }
 
-export async function revokeDevice(apiBase: string, apiKey: string, tokenId: string): Promise<void> {
-  const res = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/devices/${encodeURIComponent(tokenId)}`, {
-    method: "DELETE",
-    headers: { authorization: `Bearer ${apiKey}`, "user-agent": USER_AGENT },
+// TokenAuth rejects invalid keys before the device controller. Do not treat
+// proxy logins or arbitrary HTTP errors as confirmation that a key is inactive.
+async function tokenDenied(res: Response): Promise<boolean> {
+  const text = await res.text();
+  if (res.status !== 401 || res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+    return false;
+  }
+  try {
+    const error = JSON.parse(text)?.error;
+    return error?.type === "new_api_error" && error.code === ""
+      && typeof error.message === "string" && error.message.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export async function revokeDevice(
+  apiBase: string, apiKey: string, tokenId: string, options: { confirmInactive?: boolean } = {},
+): Promise<"revoked" | "inactive"> {
+  const base = trimSlash(apiBase);
+  const headers = { authorization: `Bearer ${apiKey}`, "user-agent": USER_AGENT, accept: "application/json" };
+  const res = await fetchWithTimeout(`${base}/api/client/devices/${encodeURIComponent(tokenId)}`, {
+    method: "DELETE", headers,
   }, 15_000);
-  await res.text().catch(() => "");
-  if (!res.ok) throw new Error(`revoke failed (HTTP ${res.status})`);
+  if (res.ok) {
+    await res.text().catch(() => "");
+    return "revoked";
+  }
+  if (await tokenDenied(res) && options.confirmInactive) {
+    const check = await fetchWithTimeout(`${base}/api/client/usage`, { headers, cache: "no-store" }, 15_000);
+    if (await tokenDenied(check)) return "inactive";
+  }
+  throw new Error(`revoke failed (HTTP ${res.status})`);
 }
 
 export interface UsageWindow {

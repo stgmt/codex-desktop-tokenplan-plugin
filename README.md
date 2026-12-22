@@ -1,5 +1,23 @@
 # Tokenplan for Codex Desktop
 
+## Сессия Codex
+
+При генерации Codex сам выставляет User-Agent и `thread-id`. Плагин не закрепляет заголовки за профилем. Субагент имеет собственный `thread-id`, а `session-id` может совпадать с родительским. Шлюз передаёт в OpenCode Go значение `thread-id` под именем `x-opencode-session`. При возобновлении чата сохраняется прежний UUID.
+
+Маршрут Tokenplan Responses не поддерживает встроенный поиск Codex. Команда `codex -p tokenplan` использует `web_search = "disabled"` только в файле `tokenplan.config.toml`. Глобальную настройку поиска установщик оставляет прежней.
+
+В Desktop плагин запускает `app-server` через входящий в поставку shim. Для `thread/start`, `thread/resume` и `thread/fork` shim применяет `config.web_search = "disabled"` к потоку Tokenplan. Чат определяется по явно выбранному провайдеру или модели из его каталога. Явно выбранный сторонний провайдер сохраняется. При продолжении без модели и без провайдера в запросе shim не может установить принадлежность потока.
+
+Для своего клиента app-server указывайте `modelProvider: "tokenplan"` при создании, продолжении и ответвлении. Запускайте app-server через shim. Если вы запускаете исходный бинарник напрямую, передавайте `config: {web_search: "disabled"}` для этих потоков самостоятельно. Без этой настройки шлюз отклоняет неподдерживаемый инструмент с HTTP 400 `unsupported_web_search`. Никогда не записывайте постоянные `thread-id` и User-Agent в таблицу провайдера.
+
+## Удаление после отзыва на другом устройстве
+
+Обычное удаление вызывает DELETE устройства. При ответе Tokenplan 401 плагин проверяет тем же ключом GET `/api/client/usage` на том же сервере. Только два согласованных ответа об отказе ключу позволяют завершить локальную очистку. В этом случае плагин сообщает, что не может подтвердить новый отзыв на сервере. Пустой ответ, HTML, другой формат ошибки, действующий ключ, таймаут, перенаправление, 403 или 5xx сохраняют возможность повторить удаление. Откат неудачной установки по-прежнему требует успешного отзыва. Ключи, введённые вручную, не отзываются.
+
+Для локальной проверки укажите путь к настоящему исполняемому файлу Codex в `TOKENPLAN_REAL_CODEX_EXE`. После `npm ci` выполните `npm run test:sessions` с Go 1.26.4 и Node 22.18 или новее. Тест собирает shim, запускает app-server в изолированном профиле и проверяет авторизацию плагина, дочерний поток, перезапуск, ответвление, новый чат и отсутствие встроенного поиска на HTTP-приёмнике внутри машины. Проверка не требует действующего ключа. Отдельный ручной сценарий `scripts/e2e-stand.mjs` вызывает платного поставщика через API локального одноразового стенда. Он проверяет учёт одного HTTP-запроса. Для сквозной приёмки нужны независимые пользователи и процессы Codex.
+
+Вне CI укажите адрес стенда на loopback в `TOKENPLAN_STAND_URL`, сессию его владельца в `TOKENPLAN_OWNER_SESSION`, назначенный внешний прокси в `TOKENPLAN_PROXY_URL`, идентификатор квоты в `TOKENPLAN_GO_SCOPE`, подтверждённую цену в `TOKENPLAN_GO_PRICE_USD` и ключ в `OPENCODE_GO_API_KEY`. Передавайте секреты через защищённое окружение. Скрипт проверяет результат импорта и пробу прокси до чтения ключа. После привязки через `proxy_ids` он перечитывает объект, назначение и окна. При ошибке остановите запуск, не переключайте маршрут. Удалите одноразовый стенд после проверки.
+
 ## Windows: единый установщик (кандидат, не релиз)
 
 Сборка `1.4.0-rc.1` проходит проверку. Публичный маркетплейс не заменяет
@@ -91,8 +109,8 @@ On Windows, setup also copies the merged-picker shim (`shim/codex.exe`
 from this bundle) to `~/.codex/tokenplan/shim/` and sets the user
 environment variable `CODEX_CLI_PATH` to the versioned executable. If
 `CODEX_CLI_PATH` already points somewhere else, setup stops without replacing
-it. `--no-shim` skips this step (the provider still works per
-chat via the `tokenplan` profile). Uninstall removes the variable again
+it. `--no-shim` skips this step. The standalone CLI profile remains usable.
+Direct app-server clients must disable web search for Tokenplan threads. Uninstall removes the variable again
 when it still points at our shim.
 
 Start Codex CLI with the profile: `codex -p tokenplan`.
