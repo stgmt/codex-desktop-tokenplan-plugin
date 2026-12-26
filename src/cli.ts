@@ -25,7 +25,7 @@ import {
   revokeDevice,
   type GatewayConfig,
 } from "./gateway.ts";
-import { applyDesktopProvider, applyProfile, checkDesktopProvider, isManaged, parseProfile, PROVIDER, renderConfig, renderProfile, restoreDesktopConfig } from "./profile.ts";
+import { applyDesktopProvider, applyProfile, checkDesktopProvider, desktopProviderToRestore, isManaged, parseProfile, PROVIDER, renderConfig, renderProfile, restoreDesktopConfig } from "./profile.ts";
 import { table } from "./table.ts";
 import { VERSION } from "./version.ts";
 import { EmptyCatalogError } from "./models.ts";
@@ -506,8 +506,9 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
     // recovery data intact so the user can correct the file and retry.
     const current = text.trim() ? parseProfile(text) : {};
     const original = backup?.trim() ? parseProfile(backup) : {};
+    const profile = parseProfile(await readFile(p.profile, "utf8"));
     const restored = restoreDesktopConfig(current, original, {
-      profile: parseProfile(await readFile(p.profile, "utf8")),
+      profile,
       baseUrl: credential?.gateway_base ?? "",
       catalogPath: p.catalog,
     });
@@ -519,7 +520,7 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
     // Keep the original snapshot for manual recovery if a managed provider
     // was edited in place or could not be identified.
     if (backup !== null && isDeepStrictEqual(
-      table(restored.model_providers)[PROVIDER], table(original.model_providers)[PROVIDER],
+      table(restored.model_providers)[PROVIDER], desktopProviderToRestore(original, profile),
     )) {
       await rm(desktopBak, { force: true });
     }

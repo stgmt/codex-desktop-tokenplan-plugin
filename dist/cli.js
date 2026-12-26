@@ -1632,22 +1632,35 @@ function checkDesktopProvider(current, profile, baseUrl, action) {
   }
   return false;
 }
+function desktopProviderToRestore(original, profile) {
+  const saved = table(original.model_providers)[PROVIDER];
+  const installed = table(table(profile.model_providers)[PROVIDER]);
+  const previous = table(saved);
+  if (installed.auth && previous.base_url === installed.base_url && isDeepStrictEqual(previous.auth, installed.auth)) {
+    return void 0;
+  }
+  return saved;
+}
 function restoreDesktopConfig(current, original, installed) {
   const config = { ...current };
   const providers = table(current.model_providers);
-  const oldProviders = table(original.model_providers);
+  const previous = desktopProviderToRestore(original, installed.profile);
   const ours = checkDesktopProvider(current, installed.profile, installed.baseUrl, "uninstall");
   const active = current.model_provider === PROVIDER && (ours || !Object.hasOwn(providers, PROVIDER));
   if (ours) {
     const restored = { ...providers };
-    if (Object.hasOwn(oldProviders, PROVIDER)) restored[PROVIDER] = oldProviders[PROVIDER];
+    if (previous !== void 0) restored[PROVIDER] = previous;
     else delete restored[PROVIDER];
     if (Object.keys(restored).length > 0) config.model_providers = restored;
     else delete config.model_providers;
   }
-  if (active) restoreKey("model_provider");
+  if (active) {
+    if (original.model_provider === PROVIDER && previous === void 0) delete config.model_provider;
+    else restoreKey("model_provider");
+  }
   if (current.model_catalog_json === installed.catalogPath) {
-    restoreKey("model_catalog_json");
+    if (original.model_catalog_json === installed.catalogPath) delete config.model_catalog_json;
+    else restoreKey("model_catalog_json");
   }
   const hooks = table(config.hooks);
   const sessionStart = withRefreshHook(hooks.SessionStart, void 0);
@@ -2159,8 +2172,9 @@ async function uninstall(options, config) {
     const backup = existsSync(desktopBak) ? await readFile4(desktopBak, "utf8") : null;
     const current = text.trim() ? parseProfile(text) : {};
     const original = backup?.trim() ? parseProfile(backup) : {};
+    const profile = parseProfile(await readFile4(p.profile, "utf8"));
     const restored = restoreDesktopConfig(current, original, {
-      profile: parseProfile(await readFile4(p.profile, "utf8")),
+      profile,
       baseUrl: credential?.gateway_base ?? "",
       catalogPath: p.catalog
     });
@@ -2171,7 +2185,7 @@ async function uninstall(options, config) {
     }
     if (backup !== null && isDeepStrictEqual2(
       table(restored.model_providers)[PROVIDER],
-      table(original.model_providers)[PROVIDER]
+      desktopProviderToRestore(original, profile)
     )) {
       await rm3(desktopBak, { force: true });
     }

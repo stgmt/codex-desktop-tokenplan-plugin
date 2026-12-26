@@ -84,6 +84,7 @@ begin
   ExtractTemporaryFiles('{app}\*');
   Stage := ExpandConstant('{tmp}\') + '{app}';
   Code := CodexState(Stage);
+  Log('Tokenplan: Codex state=' + IntToStr(Code));
   if Code <> 0 then begin
     if Code = 1 then
       Result := 'Codex Desktop запущен. Сохраните работу, полностью закройте Codex Desktop (включая окно чата) и повторите установку или обновление.'

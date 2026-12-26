@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -397,4 +398,37 @@ test("retry removes only verified rollback copies and leaves unrelated user data
   assert.equal(runSetup(["upgrade", ctx.root], options(ctx, ctx.stage)), 0);
   assert.equal(readFileSync(personal, "utf8"), "do not remove");
   assert.equal(existsSync(join(backup, "0")), false);
+});
+
+test("Inno refuses installation and upgrade without Codex Desktop before modifying any files", {
+  skip: !process.env.TOKENPLAN_CI_SETUP,
+}, t => {
+  assert.equal(process.platform, "win32");
+  assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
+  const shell = join(process.env.SystemRoot!, "System32/WindowsPowerShell/v1.0/powershell.exe");
+  const checkClean = () => execFileSync(shell, ["-NoProfile", "-NonInteractive", "-Command",
+    "$ErrorActionPreference='Stop'; if (Get-AppxPackage OpenAI.Codex) {throw 'Expected no Desktop package'}; " +
+    "if (Test-Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Tokenplan.CodexDesktop_is1') {throw 'Unexpected registration'}"]);
+  checkClean();
+  const base = mkdtempSync(join(tmpdir(), "tp-inno-absent-"));
+  t.after(() => rmSync(base, { recursive: true, maxRetries: 5 }));
+  const home = join(base, "profile"), app = join(base, "app");
+  for (const upgrading of [false, true]) {
+    // РИСК: маркер только выбирает путь обновления; полноценный RC проверяется отдельно.
+    const stub = { "connected-profile.json": "leave intact" };
+    if (upgrading) put(app, stub);
+    const log = join(base, `setup-${upgrading}.log`);
+    const result = spawnSync(process.env.TOKENPLAN_CI_SETUP!, ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", `/DIR=${app}`, `/LOG=${log}`], {
+      timeout: 90000, env: { ...process.env, CODEX_HOME: home, TOKENPLAN_NO_BROWSER: "1", TOKENPLAN_API_URL: "http://127.0.0.1:1" },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 7);
+    assert.ok(readFileSync(log, "utf8").includes("Tokenplan: Codex state=2"), "not the missing Desktop check");
+    checkClean();
+    assert.ok(!existsSync(home));
+    if (upgrading) {
+      assert.deepEqual(readdirSync(app), Object.keys(stub));
+      assert.equal(readFileSync(join(app, "connected-profile.json"), "utf8"), stub["connected-profile.json"]);
+    } else assert.ok(!existsSync(app));
+  }
 });

@@ -83,8 +83,21 @@ jobs:
       - run: python hud/tools/build_exe.py
       - run: npm run build
       - run: git diff --exit-code --stat -- plugins/codex-desktop-tokenplan/shim/codex.exe
-      - run: npm test
+      - name: Test Windows upgrade from the published v1.4.0-rc.1 CLI
+        shell: pwsh
+        run: |
+          $rc = 'e329d62c669e880436c2cfe3ff43ea9ca0c6afa2'
+          git fetch --depth 1 origin $rc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $archive = Join-Path $env:RUNNER_TEMP 'tokenplan-rc.zip'
+          git archive --format=zip --output $archive $rc plugins/codex-desktop-tokenplan .agents/plugins/marketplace.json scripts/windows-setup.mjs LICENSE NOTICE
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Expand-Archive -Path $archive -DestinationPath (Join-Path $env:RUNNER_TEMP 'tokenplan-rc')
+          $env:TOKENPLAN_RC_CLI = Join-Path $env:RUNNER_TEMP 'tokenplan-rc/plugins/codex-desktop-tokenplan/dist/cli.js'
+          if ((Get-FileHash $env:TOKENPLAN_RC_CLI).Hash -ne '2FB677C555C5B77AD82D94DBBF82B194B22FC7A4212B1FE79A4DB2B26ADAFDA7') { throw 'Unexpected release CLI' }
+          npm test
       - name: Shipped Windows picker with real Codex against loopback
+        id: sessions
         shell: pwsh
         run: |
           $pkg = Join-Path $env:RUNNER_TEMP 'codex.tgz'
@@ -94,7 +107,14 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:TOKENPLAN_REAL_CODEX_EXE = Join-Path $env:RUNNER_TEMP 'package/vendor/x86_64-pc-windows-msvc/bin/codex.exe'
           npm run test:sessions
-      - name: Compile the Windows installer without publishing it
+      - name: Register the RC, roll back a failed upgrade, upgrade and remove with real Codex CLI
+        shell: pwsh
+        run: |
+          $env:TOKENPLAN_REAL_CODEX_EXE = Join-Path $env:RUNNER_TEMP 'package/vendor/x86_64-pc-windows-msvc/bin/codex.exe'
+          $env:TOKENPLAN_CI_RC = Join-Path $env:RUNNER_TEMP 'tokenplan-rc'
+          node --test --test-name-pattern 'Windows registration with real Codex' test/integration.test.ts
+      - name: Compile the Windows installer and verify rejection without Desktop
+        if: ${{ !cancelled() && steps.sessions.outcome == 'success' }}
         shell: pwsh
         run: |
           $license = Join-Path $env:RUNNER_TEMP 'node-LICENSE.txt'
@@ -102,4 +122,6 @@ jobs:
           $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
           ./scripts/build-windows.ps1 -NodeLicense $license -NodeBinary (Get-Command node.exe).Source -Compiler $compiler -OutputDir $env:RUNNER_TEMP
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
-          Get-FileHash (Join-Path $env:RUNNER_TEMP "Tokenplan-Codex-$version-x64.exe")
+          $env:TOKENPLAN_CI_SETUP = Join-Path $env:RUNNER_TEMP "Tokenplan-Codex-$version-x64.exe"
+          Get-FileHash $env:TOKENPLAN_CI_SETUP
+          node --test --test-name-pattern 'Inno refuses' test/windows-setup.test.ts

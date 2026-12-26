@@ -241,6 +241,62 @@ test("Windows picker: fail closed, restore override on HUD failure, run real CLI
   }
 });
 
+// РИСК: команды плагинов Codex и установочные файлы настоящие, но путь
+// к CLI подставлен вместо AppX, вход локальный, нет мастера и запуска HUD.
+test("Windows registration with real Codex: RC, rollback, update and removal", {
+  skip: !process.env.TOKENPLAN_CI_RC,
+}, async t => {
+  assert.equal(process.platform, "win32");
+  assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
+  const base = mkdtempSync(join(tmpdir(), "tp-codex-ci-"));
+  t.after(() => rmSync(base, { recursive: true, maxRetries: 8, retryDelay: 150 }));
+  const home = join(base, "profile"), root = join(base, "Tokenplan test"), stage = join(base, "stage");
+  const location = join(base, "Codex CLI");
+  const repository = fileURLToPath(new URL("../", import.meta.url));
+  const driver = join(repository, "test", "fixtures", "ci-setup.mjs");
+  cpSync(process.env.TOKENPLAN_REAL_CODEX_EXE!, join(location, "app", "resources", "codex.exe"));
+  mkdirSync(home);
+  const config = join(home, "config.toml"), key = join(home, "tokenplan", "credential.json");
+  const marker = join(root, "connected-profile.json");
+  const cli = join("plugins", "codex-desktop-tokenplan", "dist", "cli.js");
+  const cached = (version: string) => join(home, "plugins", "cache", "tokenplan", "codex-desktop-tokenplan", version, "dist", "cli.js");
+  writeFileSync(config, 'model = "native"\n');
+  for (const [source, dest] of [[process.env.TOKENPLAN_CI_RC!, root], [repository, stage]] as const) {
+    for (const item of ["plugins/codex-desktop-tokenplan", ".agents/plugins/marketplace.json", "LICENSE", "NOTICE"]) {
+      cpSync(join(source, item), join(dest, item), { recursive: true });
+    }
+    cpSync(join(source, "scripts", "windows-setup.mjs"), join(dest, "windows-setup.mjs"));
+    cpSync(process.execPath, join(dest, "runtime", "node.exe"));
+  }
+  const run = (action: string) => promisify(execFile)(process.execPath, [driver,
+    action === "upgrade" ? stage : root, location, action, root], {
+    env: { ...process.env, CODEX_HOME: home, TOKENPLAN_API_URL: apiBase, TOKENPLAN_NO_BROWSER: "1",
+      TOKENPLAN_NO_SHIM: "1", TOKENPLAN_NO_HUD: "1", TOKENPLAN_NO_UPDATE_CHECK: "1" }, timeout: 120000,
+  });
+  const start = seenPaths.length;
+  revoked.length = 0;
+  await run("install");
+  const rc = readFileSync(join(root, cli)), device = readFileSync(key), prior = readFileSync(config);
+  assert.ok(readFileSync(cached("1.4.0-rc.1")).equals(rc));
+  modelResponse = { data: [] };
+  try { await assert.rejects(run("upgrade"), { code: 21 }); } finally { modelResponse = undefined; }
+  assert.ok(readFileSync(join(root, cli)).equals(rc) && readFileSync(cached("1.4.0-rc.1")).equals(rc));
+  assert.ok(readFileSync(config).equals(prior) && readFileSync(key).equals(device));
+  assert.equal(JSON.parse(readFileSync(marker, "utf8")).phase, "active");
+  await run("upgrade");
+  const incoming = readFileSync(join(stage, cli));
+  const version = JSON.parse(readFileSync(join(stage, "plugins/codex-desktop-tokenplan/.codex-plugin/plugin.json"), "utf8")).version;
+  assert.ok(!incoming.equals(rc) && readFileSync(cached(version)).equals(incoming));
+  assert.ok(readFileSync(join(root, cli)).equals(incoming) && readFileSync(key).equals(device));
+  assert.equal(seenPaths.slice(start).filter(path => path === "POST /api/client/device/start").length, 1);
+  assert.deepEqual(revoked, []);
+  await run("uninstall");
+  assert.deepEqual(revoked, ["424242"]);
+  assert.ok(!existsSync(key) && !existsSync(marker));
+  assert.equal(parseProfile(readFileSync(config, "utf8")).model, "native");
+  assert.doesNotMatch(readFileSync(config, "utf8"), /codex-desktop-tokenplan@tokenplan|model_providers\.tokenplan/);
+});
+
 // Dedicated VM only: the Windows package registers a per-user uninstaller.
 // РИСК: loopback simulates device approval, not a live subscription or visible HUD.
 test("Windows setup: reject failed login, retry, enable in Codex and uninstall", {
@@ -1111,6 +1167,55 @@ test("repeat installation without an original config cannot restore a dangling p
     assert.ok(!existsSync(`${config}.bak-tokenplan`));
     assert.ok(!existsSync(join(home, "tokenplan", "credential.json")));
   } finally { rmSync(home, {recursive:true, force:true}); }
+});
+
+// РИСК: реальная CLI опубликованного RC, но вход и каталог на loopback;
+// это не запуск Inno, не реестр Windows и не проверка видимой панели.
+test("published RC reinstalled without an original config upgrades in place and leaves no dead auth on removal", {
+  skip: !process.env.TOKENPLAN_RC_CLI,
+}, async () => {
+  const rc = readFileSync(process.env.TOKENPLAN_RC_CLI!);
+  assert.equal(createHash("sha256").update(rc).digest("hex"), "2fb677c555c5b77ad82d94dbbf82b194b22fc7a4212b1fe79a4db2b26adafda7");
+  const base = mkdtempSync(join(tmpdir(), "tp-rc-upgrade-"));
+  const home = join(base, "Профиль с пробелами");
+  const config = join(home, "config.toml");
+  const credential = join(home, "tokenplan", "credential.json");
+  const dist = join(base, "app", "plugins", "codex-desktop-tokenplan", "dist");
+  const cli = join(dist, "cli.js");
+  const run = (action: string) => runCliEnv(home, [action], {}, "", cli);
+  const start = seenPaths.length;
+  revoked.length = 0;
+  try {
+    mkdirSync(home);
+    mkdirSync(dist, { recursive: true });
+    writeFileSync(join(dist, "package.json"), '{"type":"module"}');
+    writeFileSync(cli, rc);
+    if (process.platform === "win32") {
+      cpSync(fileURLToPath(new URL("../plugins/codex-desktop-tokenplan/dist/hud/codex-hud.exe", import.meta.url)), join(dist, "hud", "codex-hud.exe"));
+    }
+    for (let i = 0; i < 2; i++) {
+      const installed = await run("install");
+      assert.equal(installed.code, 0, installed.stderr);
+    }
+    assert.match(readFileSync(`${config}.bak-tokenplan`, "utf8"), /model_providers\.tokenplan/);
+    const key = readFileSync(credential);
+    const before = readFileSync(config, "utf8");
+    writeFileSync(config, 'model = "native"\n' + before);
+    cpSync(CLI, cli);
+    const upgraded = await runCliEnv(home, ["install"], { TOKENPLAN_REQUIRE_PROFILE: "1" }, "", cli);
+    assert.equal(upgraded.code, 0, upgraded.stderr);
+    assert.ok(readFileSync(credential).equals(key), "upgrade replaced the connected device");
+    assert.equal(seenPaths.slice(start).filter(path => path === "POST /api/client/device/start").length, 1);
+    assert.deepEqual(revoked, []);
+    assert.match(readFileSync(config, "utf8"), /supports_websockets = false/);
+    const removed = await run("uninstall");
+    assert.equal(removed.code, 0, removed.stderr);
+    assert.deepEqual(revoked, ["424242"]);
+    assert.equal(parseProfile(readFileSync(config, "utf8")).model, "native");
+    assert.equal(parseProfile(readFileSync(config, "utf8")).model_providers, undefined);
+    assert.ok(!existsSync(`${config}.bak-tokenplan`));
+    assert.ok(!existsSync(credential));
+  } finally { rmSync(base, { recursive: true, force: true, maxRetries: 5 }); }
 });
 
 test("Desktop updates and uninstall keep manual changes to the installed provider", async () => {

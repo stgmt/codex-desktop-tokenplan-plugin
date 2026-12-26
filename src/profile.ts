@@ -143,17 +143,29 @@ export function checkDesktopProvider(current: Table, profile: Table, baseUrl: st
   return false;
 }
 
+// A snapshot can itself contain a previously installed provider. Restoring
+// its auth command would point Desktop at the executable we are removing.
+export function desktopProviderToRestore(original: Table, profile: Table) {
+  const saved = table(original.model_providers)[PROVIDER];
+  const installed = table(table(profile.model_providers)[PROVIDER]);
+  const previous = table(saved);
+  if (installed.auth && previous.base_url === installed.base_url && isDeepStrictEqual(previous.auth, installed.auth)) {
+    return undefined;
+  }
+  return saved;
+}
+
 // Use the original only as a source of values we overwrote. Never replace
 // the current config with it: other settings may have changed since install.
 export function restoreDesktopConfig(current: Table, original: Table, installed: { profile: Table; baseUrl: string; catalogPath: string }): Table {
   const config = { ...current };
   const providers = table(current.model_providers);
-  const oldProviders = table(original.model_providers);
+  const previous = desktopProviderToRestore(original, installed.profile);
   const ours = checkDesktopProvider(current, installed.profile, installed.baseUrl, "uninstall");
   const active = current.model_provider === PROVIDER && (ours || !Object.hasOwn(providers, PROVIDER));
   if (ours) {
     const restored = { ...providers };
-    if (Object.hasOwn(oldProviders, PROVIDER)) restored[PROVIDER] = oldProviders[PROVIDER];
+    if (previous !== undefined) restored[PROVIDER] = previous;
     else delete restored[PROVIDER];
     if (Object.keys(restored).length > 0) config.model_providers = restored;
     else delete config.model_providers;
@@ -162,9 +174,13 @@ export function restoreDesktopConfig(current: Table, original: Table, installed:
   // Top level: only values that are still ours (old installs, or a default
   // the user later switched to Tokenplan in Desktop settings) return to the
   // pre-install original. A later foreign selection stays untouched.
-  if (active) restoreKey("model_provider");
+  if (active) {
+    if (original.model_provider === PROVIDER && previous === undefined) delete config.model_provider;
+    else restoreKey("model_provider");
+  }
   if (current.model_catalog_json === installed.catalogPath) {
-    restoreKey("model_catalog_json");
+    if (original.model_catalog_json === installed.catalogPath) delete config.model_catalog_json;
+    else restoreKey("model_catalog_json");
   }
 
   const hooks = table(config.hooks);

@@ -200,3 +200,19 @@ test("prior managed provider without supports_websockets restores, modified prov
   delete (installed.profile.model_providers as Record<string, Record<string, unknown>>).tokenplan!.supports_websockets;
   assert.deepEqual(restoreDesktopConfig(current, original, installed), original);
 });
+
+test("desktop restore does not revive a provider that needs the CLI being removed", () => {
+  const installed = { ...options, profile: applyProfile({}, options) };
+  const current = applyDesktopProvider({ model: "native", model_providers: { other: { name: "other" } } }, options);
+  const snapshot = applyDesktopProvider({}, options);
+  const copied = (snapshot.model_providers as Record<string, Record<string, unknown>>).tokenplan!;
+  delete copied.supports_websockets;
+  const cleaned = restoreDesktopConfig(current, snapshot, installed);
+  assert.deepEqual(cleaned, { model: "native", model_providers: { other: { name: "other" } } });
+  const selected = { model_provider: "tokenplan", model_catalog_json: options.catalogPath };
+  assert.deepEqual(restoreDesktopConfig({ ...current, ...selected }, { ...snapshot, ...selected }, installed), cleaned);
+  const unrelated = { model_providers: { tokenplan: { ...copied, auth: { command: "node", args: ["elsewhere.js", "auth"] } } } };
+  assert.deepEqual(restoreDesktopConfig(current, unrelated, installed).model_providers, {
+    ...unrelated.model_providers, other: { name: "other" },
+  });
+});
