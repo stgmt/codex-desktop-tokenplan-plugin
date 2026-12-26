@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { activateHud } from "../src/hud-lifecycle.ts";
+import { activateHud, hudEnvironment } from "../src/hud-lifecycle.ts";
+
+test("HUD starts with the newly registered picker, including after rollback", () => {
+  // РИСК: проверяем окружение запуска, а не фактические процессы и HKCU гостя.
+  const inherited = { Codex_Cli_Path: "rc.exe", CODEX_HOME: "other", Path: "tools" };
+  const updated = hudEnvironment(inherited, "installed", "release.exe");
+  assert.deepEqual(updated, { CODEX_HOME: "installed", CODEX_CLI_PATH: "release.exe", Path: "tools" });
+  assert.equal(hudEnvironment(updated, "installed", "rc.exe").CODEX_CLI_PATH, "rc.exe");
+  assert.equal(hudEnvironment(updated, "installed", null).CODEX_CLI_PATH, undefined);
+  assert.equal(inherited.Codex_Cli_Path, "rc.exe");
+});
 
 for (const active of [false, true]) for (const failure of ["write", "startup"]) {
   test(`HUD ${failure} rollback restores previous running state (${active})`, async () => {

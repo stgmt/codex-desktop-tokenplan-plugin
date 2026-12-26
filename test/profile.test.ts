@@ -131,7 +131,7 @@ test('desktop config gains only the provider table and keeps the native default'
   assert.equal(withTokenplan.hooks, undefined);
   assert.equal(withTokenplan.features, undefined);
 
-  const cleaned = restoreDesktopConfig(withTokenplan, base, options) as Record<string, any>;
+  const cleaned = restoreDesktopConfig(withTokenplan, base, { ...options, profile: applyProfile({}, options) }) as Record<string, any>;
   assert.equal(cleaned.model_provider, 'openai');
   assert.equal(cleaned.model_catalog_json, undefined);
   assert.deepEqual(cleaned.model_providers, { openai: { name: 'OpenAI' } });
@@ -162,7 +162,7 @@ test('desktop config keeps a foreign SessionStart hook and removes only ours', (
   const withOurs = { hooks: { SessionStart: [{ hooks: [foreign] }, { hooks: [ours] }] } };
   const migrated = applyDesktopProvider(withOurs, options) as Record<string, any>;
   assert.deepEqual(migrated.hooks.SessionStart, [{ hooks: [foreign] }]);
-  const cleaned = restoreDesktopConfig(withTokenplan, base, options) as Record<string, any>;
+  const cleaned = restoreDesktopConfig(withTokenplan, base, { ...options, profile: applyProfile({}, options) }) as Record<string, any>;
   assert.deepEqual(cleaned.hooks.SessionStart, [{ hooks: [foreign] }]);
 });
 
@@ -192,8 +192,11 @@ test("prior managed provider without supports_websockets restores, modified prov
   const provider = (current.model_providers as Record<string, Record<string, unknown>>).tokenplan!;
   assert.equal(provider.supports_websockets, false);
   assert.equal(current.web_search, "live");
+  const installed = { ...options, profile: applyProfile({}, options) };
   provider.supports_websockets = true;
-  assert.throws(() => restoreDesktopConfig(current, original, options), /modified/);
+  assert.throws(() => restoreDesktopConfig(current, original, installed), /modified/);
   delete provider.supports_websockets;
-  assert.deepEqual(restoreDesktopConfig(current, original, options), original);
+  assert.throws(() => restoreDesktopConfig(current, original, installed), /modified/);
+  delete (installed.profile.model_providers as Record<string, Record<string, unknown>>).tokenplan!.supports_websockets;
+  assert.deepEqual(restoreDesktopConfig(current, original, installed), original);
 });

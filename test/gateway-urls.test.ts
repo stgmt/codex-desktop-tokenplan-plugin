@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 
-import { deviceStart, fetchUsage, pollDeviceToken, revokeDevice } from "../src/gateway.ts";
+import { deviceStart, fetchUsage, newerTagNotice, pollDeviceToken, revokeDevice } from "../src/gateway.ts";
 
 interface Recorded {
   url: string;
@@ -36,6 +36,26 @@ function stubFetch(handlers: Array<(call: Recorded) => Response | undefined>): v
 afterEach(() => {
   globalThis.fetch = originalFetch;
   calls.length = 0;
+});
+
+test("update notice requires a newer stable installer, not an arbitrary tag or marketplace upgrade", async () => {
+  const release = {tag_name:"v1.4.0", draft:false, prerelease:false, assets:[{name:"Tokenplan-Codex-1.4.0-x64.exe"}]};
+  // РИСК: имитируем метаданные GitHub; доступность файла проверяется после публикации.
+  stubFetch([() => jsonResponse(200, release)]);
+  for (const installed of ["1.4.0-rc.1", "1.3.10"]) {
+    const notice = await newerTagNotice(installed);
+    assert.match(notice ?? "", /Tokenplan-Codex-1\.4\.0-x64\.exe/);
+    assert.match(notice ?? "", /https:\/\/github\.com\/stgmt\/codex-desktop-tokenplan-plugin\/releases\/tag\/v1\.4\.0/);
+    assert.doesNotMatch(notice ?? "", /marketplace/);
+  }
+  assert.ok(calls.every(c => c.url === "https://api.github.com/repos/stgmt/codex-desktop-tokenplan-plugin/releases/latest"));
+  for (const installed of ["1.4.0", "1.4.1", "1.10.0", "2.0.0-rc.1"]) assert.equal(await newerTagNotice(installed), null);
+  for (const invalid of [{draft:true}, {prerelease:true}, {tag_name:"v1.4.0-rc.2"}, {assets:[]}, {tag_name:"v1.5.0"}]) {
+    stubFetch([() => jsonResponse(200, {...release,...invalid})]);
+    assert.equal(await newerTagNotice("1.3.0"), null);
+  }
+  stubFetch([() => jsonResponse(404,{})]);
+  assert.equal(await newerTagNotice("1.3.0"), null);
 });
 
 test("device start posts to the universal /api/client route", async () => {
@@ -89,10 +109,27 @@ test("device token poll posts the code to the universal /api/client route", asyn
 
 test("device revoke deletes the universal /api/client devices path with the bearer key", async () => {
   stubFetch([(call) => (call.url.endsWith("/api/client/devices/7") ? jsonResponse(200, { revoked: true }) : undefined)]);
-  await revokeDevice("https://gw.example", "key-1", "7");
+  assert.equal(await revokeDevice("https://gw.example", "key-1", "7"), "revoked");
   assert.equal(calls[0]!.method, "DELETE");
   assert.equal(calls[0]!.url, "https://gw.example/api/client/devices/7");
   assert.equal(calls[0]!.headers.authorization, "Bearer key-1");
+});
+
+test("an HTTP success without a confirmed device revocation never authorizes cleanup", async () => {
+  // РИСК: проверяем контракт ответов, а не доступность сервера или факт отзыва на нём.
+  for (const response of [
+    new Response("<html>login</html>", {headers: {"content-type": "text/html"}}),
+    new Response('{"revoked":true}'),
+    new Response("{", {headers: {"content-type": "application/json"}}),
+    new Response(null, {status: 204}),
+    jsonResponse(202, {revoked:true}), jsonResponse(200, {}),
+    jsonResponse(200, {revoked:false}), jsonResponse(200, {revoked:"true"}),
+  ]) {
+    calls.length = 0;
+    stubFetch([() => response]);
+    await assert.rejects(revokeDevice("https://gw.example", "key-1", "7", {confirmInactive:true}), /revoke failed/);
+    assert.deepEqual(calls.map(c => c.method), ["DELETE"]);
+  }
 });
 
 test("usage reads the universal /api/client path and labels its failure", async () => {

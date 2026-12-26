@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -19,6 +19,7 @@ const shim = join(home, process.platform === "win32" ? "shim.exe" : "shim");
 const model = "deepseek-flash";
 const calls = [];
 let expectedUA;
+// РИСК: локальный сервер имитирует каталог и ответы, а не работающую подписку.
 const server = createServer(async (req, res) => {
   if (req.url.startsWith("/v1/codex/models")) {
     res.writeHead(200, { "content-type": "application/json" });
@@ -68,7 +69,7 @@ async function chat(previous, fork = false) {
       const row = await lines.next();
       assert.ok(!row.done, "Codex exited before completion");
       const message = JSON.parse(row.value);
-      assert.ok(!message.error && message.method !== "error", "Codex protocol failure");
+      assert.ok(!message.error && message.method !== "error", `Codex protocol failure: ${message.id ?? message.method}, code ${message.error?.code}`);
       if (predicate(message)) return message;
     }
   }
@@ -77,8 +78,14 @@ async function chat(previous, fork = false) {
       capabilities: { experimentalApi: true } }, 1);
     expectedUA = (await wait((m) => m.id === 1)).result.userAgent;
     send("initialized", {});
+    if (!previous) {
+      send("model/list", {}, 4);
+      const { data } = (await wait((m) => m.id === 4)).result;
+      assert.equal(data.filter(m => m.model === model && m.isDefault === false).length, 1, "Tokenplan model missing from picker");
+      assert.ok(data.some(m => m.model !== model && m.isDefault), "Native default lost");
+    }
     send(fork ? "thread/fork" : previous ? "thread/resume" : "thread/start", {
-      ...(previous ? { threadId: previous } : { model }), cwd: home, sandbox: "read-only", approvalPolicy: "never",
+      ...(previous ? { threadId: previous } : { model, modelProvider: "openai" }), cwd: home, sandbox: "read-only", approvalPolicy: "never",
     }, 2);
     const result = (await wait((m) => m.id === 2)).result;
     // Fail before sending a prompt if fork selected the default provider.
@@ -96,7 +103,11 @@ async function chat(previous, fork = false) {
 }
 
 try {
-  execFileSync("go", ["build", "-buildvcs=false", "-o", shim, "."], { cwd: join(root, "shim") });
+  if (process.platform === "win32") {
+    copyFileSync(join(root, "plugins/codex-desktop-tokenplan/shim/codex.exe"), shim);
+  } else {
+    execFileSync("go", ["build", "-buildvcs=false", "-o", shim, "."], { cwd: join(root, "shim") });
+  }
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const baseUrl = "http://127.0.0.1:" + server.address().port + "/v1";

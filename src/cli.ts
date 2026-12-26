@@ -7,8 +7,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { nodeCommand } from "./runtime.ts";
-import { activateHud } from "./hud-lifecycle.ts";
+import { activateHud, hudEnvironment } from "./hud-lifecycle.ts";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { codexHomeOf, effectiveApiBase, effectiveGatewayBase, pathsFor, readCredential, writeCredential, INSTALL_HINT } from "./credential.ts";
@@ -26,7 +25,7 @@ import {
   revokeDevice,
   type GatewayConfig,
 } from "./gateway.ts";
-import { applyDesktopProvider, applyProfile, isManaged, parseProfile, PROVIDER, renderConfig, renderProfile, restoreDesktopConfig } from "./profile.ts";
+import { applyDesktopProvider, applyProfile, checkDesktopProvider, isManaged, parseProfile, PROVIDER, renderConfig, renderProfile, restoreDesktopConfig } from "./profile.ts";
 import { table } from "./table.ts";
 import { VERSION } from "./version.ts";
 import { EmptyCatalogError } from "./models.ts";
@@ -194,8 +193,9 @@ function hudProcess(exe: string, home: string) {
     let started = false;
     let child: ReturnType<typeof spawn> | undefined;
     try {
+      const current = hudEnvironment(process.env, home, pickerPath());
       child = spawn(exe, ["--daemon"], {detached:true, stdio:"ignore", windowsHide:true,
-        env: {...env, TOKENPLAN_HUD_LAUNCH:ticket}});
+        env: {...current, TOKENPLAN_HUD_LAUNCH:ticket}});
       let failed: Error | undefined;
       child.once("error", error => { failed = error; });
       child.unref();
@@ -330,6 +330,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     const desktopExisting = desktopText?.trim() ? parseProfile(desktopText) : {};
     const existingText = existsSync(p.profile) ? await readFile(p.profile, "utf8") : null;
     const existing = existingText?.trim() ? parseProfile(existingText) : {};
+    if (managed) checkDesktopProvider(desktopExisting, existing, config.gatewayBase, "install");
     await replace(p.credential, () => writeCredential(p.credential, {
       version: 1,
       api_key: loginResult.apiKey,
@@ -361,7 +362,9 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     // Codex Desktop reads <CODEX_HOME>/config.toml, not the CLI profile: add
     // only the provider table there (the native default stays), with a
     // one-time backup of the owner's original file.
-    if (desktopText !== null && !existsSync(desktopBak)) {
+    // A missing file before the first install has no snapshot. A later
+    // reinstall must never turn our own provider into the user's original.
+    if (!managed && desktopText !== null) {
       await replace(desktopBak, () => writeFile(desktopBak, desktopText, {flag: "wx", mode: 0o600}));
     }
     await replace(desktopPath, () => writeAtomic(desktopPath, renderConfig(applyDesktopProvider(desktopExisting, profileOptions))));
@@ -503,25 +506,10 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
     // recovery data intact so the user can correct the file and retry.
     const current = text.trim() ? parseProfile(text) : {};
     const original = backup?.trim() ? parseProfile(backup) : {};
-    // Codex can invoke uninstall from a different installed bundle than the
-    // one used during setup. Our marked profile records the original path.
-    let installedCli = SELF_CLI;
-    if (existsSync(p.profile)) {
-      const profile = await readFile(p.profile, "utf8");
-      if (isManaged(profile)) {
-        const parsed = parseProfile(profile);
-        const auth = table(table(table(parsed.model_providers)[PROVIDER]).auth);
-        if (Array.isArray(auth.args) && auth.args.length === 2
-          && typeof auth.args[0] === "string" && auth.args[1] === "auth" && auth.command === nodeCommand(auth.args[0])) {
-          installedCli = auth.args[0];
-        }
-      }
-    }
     const restored = restoreDesktopConfig(current, original, {
+      profile: parseProfile(await readFile(p.profile, "utf8")),
       baseUrl: credential?.gateway_base ?? "",
       catalogPath: p.catalog,
-      catalogUrl: credential?.gateway_base ? `${credential.gateway_base.replace(/\/+$/, "")}/codex/models` : "",
-      cliPath: installedCli,
     });
     await disconnectDevice();
     if (!isDeepStrictEqual(current, restored)) {
@@ -538,7 +526,7 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
   } else {
     await disconnectDevice();
   }
-  if (process.platform === "win32") {
+  if (process.platform === "win32" && process.env.TOKENPLAN_NO_SHIM !== "1") {
     const shimDir = join(p.tokenplanDir, "shim");
     const current = pickerPath();
     const ours = isOurShimPath(current, shimDir);

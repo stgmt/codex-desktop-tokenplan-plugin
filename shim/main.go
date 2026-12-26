@@ -5,11 +5,12 @@
 //   - start, resume and fork of a Tokenplan thread select its provider
 //     and disable the unsupported web_search tool for that thread only.
 //
-// Everything else is forwarded byte-for-byte. Parse failures fail open.
-// Tokenplan models come from the gateway Codex catalog endpoint
-// ({gateway_base}/codex/models, the provider's own model_catalog_url);
-// the plugin's local catalog file is only a fallback when the gateway is
-// unreachable. Desktop finds this binary through CODEX_CLI_PATH.
+// Everything else is forwarded byte-for-byte. Parse failures fail open, except
+// an ambiguous ID-only resume/fork of a thread whose owner cannot be verified:
+// it gets an explicit JSON-RPC error instead of being forwarded to a possibly
+// different provider. Tokenplan models come only from the gateway Codex catalog
+// endpoint ({gateway_base}/codex/models, the provider's own model_catalog_url).
+// Desktop finds this binary through CODEX_CLI_PATH.
 package main
 
 import (
@@ -30,9 +31,10 @@ import (
 )
 
 const tokenplanProviderID = "tokenplan"
-const catalogRefreshTTL = 5 * time.Minute
 const catalogNegativeTTL = time.Minute
 const catalogFetchTimeout = 5 * time.Second
+const defaultThreadLookupTimeout = 5 * time.Second
+const rpcLookupErrorCode = -32000
 
 func logf(format string, args ...any) {
 	if path := os.Getenv("TOKENPLAN_SHIM_LOG"); path != "" {
@@ -112,38 +114,36 @@ type tpModel struct {
 }
 
 type catalogSource struct {
-	mu        sync.Mutex
-	models    []tpModel
-	fetchedAt time.Time
+	// Only the app-server stdout reader fetches catalogs. The client stdin
+	// reader needs just the identifiers published in a completed response.
 	nextRetry time.Time
+	mu        sync.Mutex
+	added     map[string]bool
 }
 
 func (s *catalogSource) get() []tpModel {
+	if time.Now().Before(s.nextRetry) {
+		return nil
+	}
+	models, err := fetchGatewayCatalog()
+	if err != nil || len(models) == 0 {
+		logf("catalog: no available models (error: %v)", err)
+		s.nextRetry = time.Now().Add(catalogNegativeTTL)
+		return nil
+	}
+	return models
+}
+
+func (s *catalogSource) setAdded(slugs map[string]bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now()
-	if len(s.models) > 0 && now.Sub(s.fetchedAt) < catalogRefreshTTL {
-		return s.models
-	}
-	if now.Before(s.nextRetry) {
-		return s.models
-	}
-	if models, err := fetchGatewayCatalog(); err == nil && len(models) > 0 {
-		s.models = models
-		s.fetchedAt = now
-		logf("catalog: loaded %d models from gateway", len(models))
-		return s.models
-	} else if err != nil {
-		logf("catalog: gateway fetch failed: %v", err)
-	}
-	s.nextRetry = now.Add(catalogNegativeTTL)
-	if len(s.models) == 0 {
-		s.models = loadCatalogFile()
-		if len(s.models) > 0 {
-			logf("catalog: loaded %d models from local file", len(s.models))
-		}
-	}
-	return s.models
+	s.added = slugs
+}
+
+func (s *catalogSource) isAdded(slug string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.added[slug]
 }
 
 func parseCatalog(raw []byte) ([]tpModel, error) {
@@ -228,18 +228,6 @@ func fetchGatewayCatalog() ([]tpModel, error) {
 	return parseCatalog(raw)
 }
 
-func loadCatalogFile() []tpModel {
-	raw, err := os.ReadFile(filepath.Join(codexHome(), "tokenplan", "models.json"))
-	if err != nil {
-		return nil
-	}
-	models, err := parseCatalog(raw)
-	if err != nil {
-		return nil
-	}
-	return models
-}
-
 type rpcMessage struct {
 	ID     json.RawMessage `json:"id"`
 	Method string          `json:"method"`
@@ -251,6 +239,41 @@ func idKey(raw json.RawMessage) string {
 	return strings.TrimSpace(string(raw))
 }
 
+type serialWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *serialWriter) write(p []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.w.Write(p)
+	return err
+}
+
+func rpcErrorLine(id json.RawMessage, code int, message string) []byte {
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	var resp struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Error   struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	resp.JSONRPC = "2.0"
+	resp.ID = id
+	resp.Error.Code = code
+	resp.Error.Message = message
+	out, err := json.Marshal(resp)
+	if err != nil {
+		return nil
+	}
+	return append(out, '\n')
+}
+
 func main() {
 	realPath, err := resolveRealCodex()
 	if err != nil {
@@ -258,11 +281,11 @@ func main() {
 		os.Exit(126)
 	}
 	catalog := &catalogSource{}
-	logf("start args=%v real=%s", os.Args[1:], realPath)
+	logf("starting Codex")
 
 	env := make([]string, 0, len(os.Environ()))
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "CODEX_CLI_PATH=") {
+		if key, _, _ := strings.Cut(kv, "="); strings.EqualFold(key, "CODEX_CLI_PATH") {
 			continue
 		}
 		env = append(env, kv)
@@ -289,6 +312,7 @@ func main() {
 	var mu sync.Mutex
 	pendingMerge := map[string]bool{}
 	var lookup threadLookup
+	clientOut := &serialWriter{w: os.Stdout}
 
 	go func() {
 		defer stdin.Close()
@@ -296,11 +320,17 @@ func main() {
 		for {
 			line, err := reader.ReadBytes('\n')
 			if len(line) > 0 {
-				line = lookup.resolve(line, func(request []byte) error {
+				forward, reply := lookup.resolve(line, func(request []byte) error {
 					_, err := stdin.Write(request)
 					return err
 				})
-				out := clientLine(line, catalog, pendingMerge, &mu)
+				if len(reply) > 0 {
+					if werr := clientOut.write(reply); werr != nil {
+						return
+					}
+					continue
+				}
+				out := clientLine(forward, catalog, pendingMerge, &mu)
 				if _, werr := stdin.Write(out); werr != nil {
 					return
 				}
@@ -317,7 +347,9 @@ func main() {
 			line, err := reader.ReadBytes('\n')
 			if len(line) > 0 && !lookup.consume(line) {
 				out := serverLine(line, catalog, pendingMerge, &mu)
-				os.Stdout.Write(out)
+				if clientOut.write(out) != nil {
+					return
+				}
 			}
 			if err != nil {
 				return
@@ -340,22 +372,30 @@ func main() {
 // The single stdin reader preserves request order. The stdout reader can keep
 // forwarding notifications and responses while the lookup is in flight.
 type threadLookup struct {
-	mu    sync.Mutex
-	id    string
-	reply chan json.RawMessage
+	mu      sync.Mutex
+	id      string
+	reply   chan json.RawMessage
+	timeout time.Duration
 }
 
 // Private per-process namespace lets us discard a late metadata reply even
 // after another lookup has started, without reserving any public client IDs.
 var lookupPrefix = "tokenplan-thread-read-" + rand.Text() + "-"
 
-func (q *threadLookup) resolve(line []byte, send func([]byte) error) []byte {
+func (q *threadLookup) waitTimeout() time.Duration {
+	if q.timeout > 0 {
+		return q.timeout
+	}
+	return defaultThreadLookupTimeout
+}
+
+func (q *threadLookup) resolve(line []byte, send func([]byte) error) (forward, reply []byte) {
 	if !bytes.Contains(line, []byte("thread/resume")) && !bytes.Contains(line, []byte("thread/fork")) {
-		return line
+		return line, nil
 	}
 	var msg rpcMessage
 	if json.Unmarshal(line, &msg) != nil || (msg.Method != "thread/resume" && msg.Method != "thread/fork") {
-		return line
+		return line, nil
 	}
 	var p struct {
 		ThreadID, Model, ModelProvider string
@@ -367,11 +407,11 @@ func (q *threadLookup) resolve(line []byte, send func([]byte) error) []byte {
 		}
 	}
 	if json.Unmarshal(msg.Params, &p) != nil || p.ThreadID == "" || p.Path != nil || p.History != nil || p.Model != "" || p.Config.Model != "" {
-		return line
+		return line, nil
 	}
 	for _, provider := range []string{p.ModelProvider, p.Config.ModelProvider} {
 		if provider != "" && provider != tokenplanProviderID {
-			return line
+			return line, nil
 		}
 	}
 	id := lookupPrefix + rand.Text()
@@ -379,33 +419,81 @@ func (q *threadLookup) resolve(line []byte, send func([]byte) error) []byte {
 		"jsonrpc": "2.0", "id": id, "method": "thread/read",
 		"params": map[string]any{"threadId": p.ThreadID, "includeTurns": false},
 	})
-	reply := make(chan json.RawMessage, 1)
+	replyCh := make(chan json.RawMessage, 1)
 	q.mu.Lock()
-	q.id, q.reply = id, reply
+	q.id, q.reply = id, replyCh
 	q.mu.Unlock()
+	clear := func() {
+		q.mu.Lock()
+		if q.id == id {
+			q.id, q.reply = "", nil
+		}
+		q.mu.Unlock()
+	}
+	fail := func(reason string) ([]byte, []byte) {
+		return nil, rpcErrorLine(msg.ID, rpcLookupErrorCode,
+			"cannot safely forward "+msg.Method+": "+reason)
+	}
 	if send(append(request, '\n')) != nil {
-		return line
+		clear()
+		return fail("thread/read request failed")
+	}
+	timer := time.NewTimer(q.waitTimeout())
+	defer timer.Stop()
+	var data json.RawMessage
+	select {
+	case data = <-replyCh:
+	case <-timer.C:
+		clear()
+		return fail("thread/read timed out")
+	}
+	var response struct {
+		Result json.RawMessage `json:"result"`
+		Error  *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(data, &response) != nil {
+		return fail("invalid thread/read response")
+	}
+	if response.Error != nil {
+		return fail(fmt.Sprintf("thread/read failed (%d): %s", response.Error.Code, response.Error.Message))
 	}
 	var result struct {
 		Thread struct{ ID, ModelProvider, Model string }
 	}
-	select {
-	case data := <-reply:
-		if json.Unmarshal(data, &result) != nil || result.Thread.ID != p.ThreadID || result.Thread.ModelProvider != tokenplanProviderID || result.Thread.Model == "" {
-			return line
-		}
-	case <-time.After(5 * time.Second):
-		return line
+	if json.Unmarshal(response.Result, &result) != nil || result.Thread.ID == "" {
+		return fail("invalid thread/read result")
+	}
+	if result.Thread.ID != p.ThreadID {
+		return fail("thread/read returned another thread")
+	}
+	if result.Thread.ModelProvider == "" {
+		return fail("thread/read returned no provider")
+	}
+	if result.Thread.ModelProvider != tokenplanProviderID {
+		return line, nil
+	}
+	if result.Thread.Model == "" {
+		return fail("Tokenplan thread/read returned no model")
 	}
 	var envelope, params map[string]json.RawMessage
-	if json.Unmarshal(line, &envelope) != nil || json.Unmarshal(msg.Params, &params) != nil {
-		return line
+	if json.Unmarshal(line, &envelope) != nil || envelope == nil || json.Unmarshal(msg.Params, &params) != nil || params == nil {
+		return fail("invalid request")
 	}
 	params["model"], _ = json.Marshal(result.Thread.Model)
 	params["modelProvider"], _ = json.Marshal(tokenplanProviderID)
-	envelope["params"], _ = json.Marshal(params)
-	out, _ := json.Marshal(envelope)
-	return append(out, '\n')
+	encoded, err := json.Marshal(params)
+	if err != nil {
+		return fail("cannot encode rewritten params")
+	}
+	envelope["params"] = encoded
+	out, err := json.Marshal(envelope)
+	if err != nil {
+		return fail("cannot encode rewritten request")
+	}
+	return append(out, '\n'), nil
 }
 
 func (q *threadLookup) consume(line []byte) bool {
@@ -422,7 +510,7 @@ func (q *threadLookup) consume(line []byte) bool {
 	if q.id != id {
 		return true
 	}
-	q.reply <- msg.Result
+	q.reply <- append(json.RawMessage(nil), line...)
 	q.id, q.reply = "", nil
 	return true
 }
@@ -486,13 +574,8 @@ func configureThread(line []byte, raw json.RawMessage, catalog *catalogSource) [
 		}
 	}
 	owned := provider == tokenplanProviderID || override == tokenplanProviderID
-	if !owned && model != "" {
-		for _, m := range catalog.get() {
-			if m.Slug == model {
-				owned = true
-				break
-			}
-		}
+	if !owned && model != "" && catalog.isAdded(model) {
+		owned = true
 	}
 	if !owned || (provider == tokenplanProviderID && (cfg["model_provider"] == nil || override == tokenplanProviderID) && string(cfg["web_search"]) == `"disabled"`) {
 		return line
@@ -525,7 +608,7 @@ func serverLine(line []byte, catalog *catalogSource, pending map[string]bool, mu
 		return line
 	}
 	var msg rpcMessage
-	if err := json.Unmarshal(line, &msg); err != nil || len(msg.ID) == 0 || len(msg.Result) == 0 {
+	if err := json.Unmarshal(line, &msg); err != nil || len(msg.ID) == 0 || msg.Method != "" {
 		return line
 	}
 	key := idKey(msg.ID)
@@ -538,18 +621,23 @@ func serverLine(line []byte, catalog *catalogSource, pending map[string]bool, mu
 	if !tracked || !mergeable {
 		return line
 	}
-	models := catalog.get()
-	if len(models) == 0 {
+	if len(msg.Result) == 0 {
+		catalog.setAdded(nil)
 		return line
 	}
-	var result struct {
-		Data []map[string]json.RawMessage `json:"data"`
+	models := catalog.get()
+	if len(models) == 0 {
+		catalog.setAdded(nil)
+		return line
 	}
-	if err := json.Unmarshal(msg.Result, &result); err != nil || len(result.Data) == 0 {
+	var result map[string]json.RawMessage
+	var data []map[string]json.RawMessage
+	if json.Unmarshal(msg.Result, &result) != nil || json.Unmarshal(result["data"], &data) != nil || len(data) == 0 {
+		catalog.setAdded(nil)
 		return line
 	}
 	existing := map[string]bool{}
-	for _, item := range result.Data {
+	for _, item := range data {
 		for _, field := range []string{"model", "id", "slug"} {
 			if raw, ok := item[field]; ok {
 				var s string
@@ -559,10 +647,10 @@ func serverLine(line []byte, catalog *catalogSource, pending map[string]bool, mu
 			}
 		}
 	}
-	template := result.Data[0]
-	added := 0
+	template := data[0]
+	addedSet := map[string]bool{}
 	for _, m := range models {
-		if existing[m.Slug] {
+		if existing[m.Slug] || addedSet[m.Slug] {
 			continue
 		}
 		item := map[string]json.RawMessage{}
@@ -602,25 +690,31 @@ func serverLine(line []byte, catalog *catalogSource, pending map[string]bool, mu
 				item["inputModalities"] = b
 			}
 		}
-		result.Data = append(result.Data, item)
-		added++
+		data = append(data, item)
+		addedSet[m.Slug] = true
 	}
-	if added == 0 {
+	if len(addedSet) == 0 {
+		catalog.setAdded(nil)
 		return line
 	}
+	result["data"], _ = json.Marshal(data)
 	newResult, err := json.Marshal(result)
 	if err != nil {
+		catalog.setAdded(nil)
 		return line
 	}
 	var full map[string]json.RawMessage
 	if err := json.Unmarshal(line, &full); err != nil {
+		catalog.setAdded(nil)
 		return line
 	}
 	full["result"] = newResult
 	out, err := json.Marshal(full)
 	if err != nil {
+		catalog.setAdded(nil)
 		return line
 	}
-	logf("model/list id=%s appended %d tokenplan models", key, added)
+	catalog.setAdded(addedSet)
+	logf("model/list id=%s appended %d tokenplan models", key, len(addedSet))
 	return append(out, '\n')
 }

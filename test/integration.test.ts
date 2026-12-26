@@ -26,6 +26,7 @@ let modelsReject = false;
 let modelResponse: unknown;
 let gatewayDown = false;
 let revokeUnavailable = false;
+let revokeUnconfirmed = false;
 let denial: "none" | "delete" | "both" = "none";
 const invalidKey = { error: { type: "new_api_error", message: "Invalid token", code: "" } };
 let rejectDuplicateRevoke = false;
@@ -90,6 +91,12 @@ before(async () => {
       json(200, { api_key: API_KEY, token_id: 424242, device_label: "test-device" });
       return;
     }
+    // РИСК: это локальная выдача каталога для настоящего app-server, не проверка подписки.
+    if (req.method === "GET" && req.url?.split("?")[0] === "/v1/codex/models") {
+      if (req.headers.authorization !== `Bearer ${API_KEY}`) { json(401, invalidKey); return; }
+      json(200, { models: [{ slug: modelId, display_name: "Tokenplan One" }] });
+      return;
+    }
     if (req.method === "GET" && req.url === "/v1/models") {
       if (gatewayDown) {
         json(500, { error: "server_error" });
@@ -118,10 +125,11 @@ before(async () => {
     if (req.method === "DELETE" && req.url?.startsWith("/api/client/devices/")) {
       if (denial !== "none") { json(401, invalidKey); return; }
       if (revokeUnavailable) { json(503, {error: "unavailable"}); return; }
+      if (revokeUnconfirmed) { json(200, {revoked: false}); return; }
       if (rejectDuplicateRevoke && revoked.length) { json(401, {error:"invalid_token"}); return; }
       if (req.headers.authorization !== `Bearer ${API_KEY}`) { json(401, {}); return; }
       revoked.push(decodeURIComponent(req.url.slice("/api/client/devices/".length)));
-      json(200, {});
+      json(200, {revoked: true});
       return;
     }
     json(404, { error: "not_found" });
@@ -196,6 +204,7 @@ test("Windows picker: fail closed, restore override on HUD failure, run real CLI
     const installed = current();
     assert.ok(installed.startsWith(shim + "\\codex-") && installed.endsWith(".exe"));
     assert.match(execFileSync(installed, ["--version"], {encoding:"utf8", timeout:15000, env:{...process.env,CODEX_HOME:home}}), /codex-cli/);
+    const beforeList = seenPaths.length;
     const app = spawn(installed, ["app-server"], {env:{...process.env,CODEX_HOME:home},timeout:30000});
     const closed = once(app, "close");
     app.stderr.resume();
@@ -219,6 +228,7 @@ test("Windows picker: fail closed, restore override on HUD failure, run real CLI
         }
       }
       assert.ok(listed, "Codex app-server did not return model/list");
+      assert.ok(seenPaths.slice(beforeList).includes("GET /v1/codex/models?client_version=shim"));
     } finally {
       app.stdin.end();
       await closed;
@@ -830,6 +840,14 @@ test("repeat installation uses one device, failed revocation is retryable, paste
     assert.ok(existsSync(join(home, "tokenplan", "credential.json")));
     assert.equal((await runCli(home, "doctor")).code, 0);
     revokeUnavailable = false;
+    const key = join(home, "tokenplan", "credential.json");
+    const original = readFileSync(key);
+    revokeUnconfirmed = true;
+    try {
+      assert.notEqual((await runCli(home, "uninstall")).code, 0);
+      assert.ok(readFileSync(key).equals(original), "a retry needs the original device ID and key");
+      assert.equal((await runCli(home, "doctor")).code, 0);
+    } finally { revokeUnconfirmed = false; }
     assert.equal((await runCli(home, "uninstall")).code, 0);
     assert.deepEqual(revoked, ["424242"]);
     assert.equal((await runCliEnv(home, ["install", "--paste"], {}, API_KEY + "\n")).code, 0);
@@ -1054,21 +1072,43 @@ test("Desktop uninstall keeps a later provider selection and its catalog", async
   }
 });
 
-test("Desktop uninstall does not delete auth for an edited provider", async () => {
+test("repeat installation without an original config cannot restore a dangling provider on uninstall", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tokenplan-empty-desktop-"));
+  const config = join(home, "config.toml");
+  try {
+    assert.equal((await runCliEnv(home, ["install", "--paste"], {}, API_KEY + "\n")).code, 0);
+    writeFileSync(config, 'model = "native"\n' + readFileSync(config, "utf8"));
+    for (const command of ["install", "uninstall"]) {
+      const result = await runCli(home, command);
+      assert.equal(result.code, 0, result.stderr);
+    }
+    assert.equal(parseProfile(readFileSync(config, "utf8")).model, "native");
+    assert.equal(parseProfile(readFileSync(config, "utf8")).model_providers, undefined);
+    assert.ok(!existsSync(`${config}.bak-tokenplan`));
+    assert.ok(!existsSync(join(home, "tokenplan", "credential.json")));
+  } finally { rmSync(home, {recursive:true, force:true}); }
+});
+
+test("Desktop updates and uninstall keep manual changes to the installed provider", async () => {
   const home = mkdtempSync(join(tmpdir(), "tokenplan-codex-edited-desktop-"));
   const path = join(home, "config.toml");
   try {
     writeFileSync(path, 'model_provider = "original"\n');
     const installed = await runCliEnv(home, ["install", "--paste", "--no-hook"], {}, API_KEY + "\n");
     assert.equal(installed.code, 0, installed.stderr);
-    const edited = readFileSync(path, "utf8").replace(/^name = .*$/m, 'name = "Edited provider"');
-    writeFileSync(path, edited);
-    const result = await runCli(home, "uninstall");
-    assert.notEqual(result.code, 0);
-    assert.match(result.stderr, /provider was modified/);
-    assert.equal(readFileSync(path, "utf8"), edited);
-    assert.ok(existsSync(join(home, "tokenplan", "credential.json")));
-    assert.ok(existsSync(join(home, "config.toml.bak-tokenplan")));
+    const config = readFileSync(path, "utf8");
+    for (const edited of [config.replace(/^name = .*$/m, 'name = "Edited provider"'), config.replace(/^supports_websockets = false$/m, "")]) {
+      assert.notEqual(edited, config);
+      writeFileSync(path, edited);
+      for (const command of ["uninstall", "install"]) {
+        const result = await runCli(home, command);
+        assert.notEqual(result.code, 0, `${command} accepted a modified provider`);
+        assert.match(result.stderr, /provider was modified/);
+        assert.equal(readFileSync(path, "utf8"), edited);
+        assert.ok(existsSync(join(home, "tokenplan", "credential.json")));
+        assert.ok(existsSync(join(home, "config.toml.bak-tokenplan")));
+      }
+    }
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

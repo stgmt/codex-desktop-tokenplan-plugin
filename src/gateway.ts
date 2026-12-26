@@ -217,20 +217,23 @@ export async function fetchModels(gatewayBase: string, apiKey: string, timeoutMs
   return { catalog, payload };
 }
 
-// TokenAuth rejects invalid keys before the device controller. Do not treat
-// proxy logins or arbitrary HTTP errors as confirmation that a key is inactive.
-async function tokenDenied(res: Response): Promise<boolean> {
+// The device controller confirms revocation with JSON. A 2xx login page or
+// an incomplete response must leave the local device ID available for retry.
+interface DeviceReply {
+  revoked?: unknown;
+  error?: { type?: unknown; code?: unknown; message?: unknown };
+}
+
+async function deviceReply(res: Response): Promise<DeviceReply | null> {
   const text = await res.text();
-  if (res.status !== 401 || res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
-    return false;
-  }
-  try {
-    const error = JSON.parse(text)?.error;
-    return error?.type === "new_api_error" && error.code === ""
-      && typeof error.message === "string" && error.message.trim().length > 0;
-  } catch {
-    return false;
-  }
+  if (res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") return null;
+  try { return JSON.parse(text); } catch { return null; }
+}
+
+function tokenDenied(status: number, reply: DeviceReply | null): boolean {
+  const error = reply?.error;
+  return status === 401 && error?.type === "new_api_error" && error.code === ""
+    && typeof error.message === "string" && error.message.trim().length > 0;
 }
 
 export async function revokeDevice(
@@ -241,13 +244,11 @@ export async function revokeDevice(
   const res = await fetchWithTimeout(`${base}/api/client/devices/${encodeURIComponent(tokenId)}`, {
     method: "DELETE", headers,
   }, 15_000);
-  if (res.ok) {
-    await res.text().catch(() => "");
-    return "revoked";
-  }
-  if (await tokenDenied(res) && options.confirmInactive) {
+  const reply = await deviceReply(res);
+  if (res.status === 200 && reply?.revoked === true) return "revoked";
+  if (options.confirmInactive && tokenDenied(res.status, reply)) {
     const check = await fetchWithTimeout(`${base}/api/client/usage`, { headers, cache: "no-store" }, 15_000);
-    if (await tokenDenied(check)) return "inactive";
+    if (tokenDenied(check.status, await deviceReply(check))) return "inactive";
   }
   throw new Error(`revoke failed (HTTP ${res.status})`);
 }
@@ -312,31 +313,28 @@ export function formatUsage(usage: Usage): string {
   return lines.join("\n");
 }
 
-// Best-effort update notice: asks GitHub for the newest tag, never throws.
+// Only offer an installer from a published stable release. A tag alone
+// doesn't mean the corresponding Windows download is available.
 export async function newerTagNotice(currentVersion: string): Promise<string | null> {
   if (process.env.TOKENPLAN_NO_UPDATE_CHECK === "1") return null;
   try {
     const res = await fetchWithTimeout(
-      "https://api.github.com/repos/stgmt/codex-desktop-tokenplan-plugin/tags?per_page=1",
+      "https://api.github.com/repos/stgmt/codex-desktop-tokenplan-plugin/releases/latest",
       { headers: { accept: "application/vnd.github+json", "user-agent": USER_AGENT } },
       5_000,
     );
     if (!res.ok) return null;
-    const body = (await res.json()) as unknown;
-    if (!Array.isArray(body) || body.length === 0) return null;
-    const name = (body[0] as Record<string, unknown> | undefined)?.name;
-    if (typeof name !== "string") return null;
-    const tag = name.replace(/^v/, "");
-    const parse = (v: string) => v.split(".").map((part) => Number.parseInt(part, 10) || 0);
-    const a = parse(tag);
-    const b = parse(currentVersion);
-    for (let i = 0; i < Math.max(a.length, b.length); i++) {
-      const av = a[i] ?? 0;
-      const bv = b[i] ?? 0;
-      if (av > bv) return `update available: ${name} (you have v${currentVersion}) — update via marketplace upgrade and plugin add`;
-      if (av < bv) return null;
-    }
-    return null;
+    const release = await res.json() as { tag_name?: string; draft?: boolean; prerelease?: boolean; assets?: {name:string}[] };
+    const tag = release.tag_name;
+    if (release.draft !== false || release.prerelease !== false || typeof tag !== "string" || !/^v\d+\.\d+\.\d+$/.test(tag)) return null;
+    const version = tag.slice(1);
+    const file = `Tokenplan-Codex-${version}-x64.exe`;
+    if (!release.assets?.some(asset => asset.name === file)) return null;
+    const [current, suffix] = currentVersion.split("-", 2);
+    if (!current || !/^\d+\.\d+\.\d+$/.test(current)) return null;
+    const order = version.localeCompare(current, "en", {numeric:true});
+    if (order < 0 || (order === 0 && !suffix)) return null;
+    return `Обновление ${tag} для Windows: закройте Codex и запустите ${file} со страницы https://github.com/stgmt/codex-desktop-tokenplan-plugin/releases/tag/${tag}`;
   } catch {
     return null;
   }
