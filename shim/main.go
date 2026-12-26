@@ -525,20 +525,18 @@ func clientLine(line []byte, catalog *catalogSource, pending map[string]bool, mu
 		return line
 	}
 	if msg.Method == "model/list" && len(msg.ID) > 0 {
-		mergeable := true
-		if len(msg.Params) > 0 {
-			var params map[string]json.RawMessage
-			if json.Unmarshal(msg.Params, &params) == nil {
-				if raw, ok := params["modelProvider"]; ok {
-					var p string
-					if json.Unmarshal(raw, &p) == nil && p != "" && p != "openai" {
-						mergeable = false
-					}
-				}
-			}
+		var params struct {
+			ModelProvider string          `json:"modelProvider"`
+			Cursor        json.RawMessage `json:"cursor"`
+		}
+		if len(msg.Params) > 0 && json.Unmarshal(msg.Params, &params) != nil {
+			return line
+		}
+		if params.ModelProvider != "" && params.ModelProvider != "openai" {
+			return line
 		}
 		mu.Lock()
-		pending[idKey(msg.ID)] = mergeable
+		pending[idKey(msg.ID)] = params.Cursor == nil || string(params.Cursor) == "null"
 		mu.Unlock()
 		return line
 	}
@@ -618,21 +616,21 @@ func serverLine(line []byte, catalog *catalogSource, pending map[string]bool, mu
 		delete(pending, key)
 	}
 	mu.Unlock()
-	if !tracked || !mergeable {
+	if !tracked {
 		return line
 	}
-	if len(msg.Result) == 0 {
+	// We can only exclude native slug collisions with a complete list. A
+	// continuation can also end with nextCursor:null, so check both cursors.
+	var result map[string]json.RawMessage
+	var data []map[string]json.RawMessage
+	if !mergeable || json.Unmarshal(msg.Result, &result) != nil ||
+		(result["nextCursor"] != nil && string(result["nextCursor"]) != "null") ||
+		json.Unmarshal(result["data"], &data) != nil || len(data) == 0 {
 		catalog.setAdded(nil)
 		return line
 	}
 	models := catalog.get()
 	if len(models) == 0 {
-		catalog.setAdded(nil)
-		return line
-	}
-	var result map[string]json.RawMessage
-	var data []map[string]json.RawMessage
-	if json.Unmarshal(msg.Result, &result) != nil || json.Unmarshal(result["data"], &data) != nil || len(data) == 0 {
 		catalog.setAdded(nil)
 		return line
 	}

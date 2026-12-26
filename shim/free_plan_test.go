@@ -93,3 +93,39 @@ func TestPickerPreservesNativeMetadataAndAvoidsDuplicateEntries(t *testing.T) {
 		t.Fatalf("unexpected merged list: %s", out)
 	}
 }
+
+func TestPickerDoesNotRouteAcrossIncompleteNativePages(t *testing.T) {
+	// РИСК: страницы и локальный ответ повторяют форму JSON-RPC, не запускают Desktop.
+	catalogGateway(t, `{"models":[{"slug":"second-native"},{"slug":"tp"}]}`)
+	for _, page := range []struct {
+		name, params, result string
+	}{
+		{"first", `{"cursor":null}`, `{"data":[{"model":"first-native"}],"nextCursor":"x"}`},
+		{"continuation", `{"cursor":"x"}`, `{"data":[{"model":"second-native"}],"nextCursor":null}`},
+	} {
+		t.Run(page.name, func(t *testing.T) {
+			catalog := &catalogSource{added: map[string]bool{"second-native": true}}
+			pending := map[string]bool{}
+			var mu sync.Mutex
+			clientLine([]byte(`{"method":"model/list","id":1,"params":`+page.params+`}`), catalog, pending, &mu)
+			line := []byte(`{"id":1,"result":` + page.result + `}`)
+			if got := serverLine(line, catalog, pending, &mu); !bytes.Equal(got, line) || len(pending) != 0 {
+				t.Fatalf("modified a partial picker or kept its pending id: %s", got)
+			}
+			native := []byte(`{"method":"thread/start","id":2,"params":{"modelProvider":"openai","model":"second-native"}}`)
+			if got := clientLine(native, catalog, pending, &mu); !bytes.Equal(got, native) {
+				t.Fatalf("redirected a native model after incomplete model/list: %s", got)
+			}
+			clientLine([]byte(`{"method":"model/list","id":3,"params":{"cursor":null}}`), catalog, pending, &mu)
+			got := serverLine([]byte(`{"id":3,"result":{"data":[{"model":"second-native"}],"nextCursor":null}}`), catalog, pending, &mu)
+			if !bytes.Contains(got, []byte(`"tp"`)) || !catalog.isAdded("tp") || catalog.isAdded("second-native") {
+				t.Fatalf("did not recover from a complete response: %s", got)
+			}
+			clientLine([]byte(`{"method":"model/list","id":4,"params":{"modelProvider":"another","cursor":"y"}}`), catalog, pending, &mu)
+			_ = serverLine([]byte(`{"id":4,"result":{"data":[{"model":"tp"}]}}`), catalog, pending, &mu)
+			if !catalog.isAdded("tp") {
+				t.Fatal("foreign provider cleared the default picker")
+			}
+		})
+	}
+}

@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -61,6 +62,7 @@ async function chat(previous, fork = false) {
   });
   const closed = once(proc, "close");
   const lines = createInterface({ input: proc.stdout })[Symbol.asyncIterator]();
+  let completed = false;
   function send(method, params, id) {
     proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params, id }) + "\n");
   }
@@ -95,10 +97,12 @@ async function chat(previous, fork = false) {
     send("turn/start", { threadId, input: [{ type: "text", text: "One test subagent. Reply OK." }] }, 3);
     const done = await wait((m) => m.method === "turn/completed" && m.params.threadId === threadId);
     assert.equal(done.params.turn.status, "completed");
+    completed = true;
     return threadId;
   } finally {
     proc.stdin.end();
-    await closed;
+    const [exit, signal] = await closed;
+    if (completed) assert.equal(exit, 0, `app-server exit: ${exit ?? signal}`);
   }
 }
 
@@ -146,9 +150,11 @@ try {
   assert.equal(code, 0, "CLI profile execution failed");
   assert.ok(calls.length > count && calls.at(-1).thread, "CLI did not use the Tokenplan gateway");
   assert.ok(calls.every(r => !r.search), "Tokenplan thread advertised unsupported web search");
-  console.log("PASS native app-server, CLI profile, plugin auth, child, resume, fork and new thread. Requests:", calls.length);
 } finally {
   server.close();
   server.closeAllConnections();
-  rmSync(home, { recursive: true, force: true });
+  // Windows can briefly retain handles to the profile after Codex exits.
+  // Failure to remove the directory still fails the test.
+  await rm(home, { recursive: true, maxRetries: 8, retryDelay: 150 });
 }
+console.log("PASS native app-server, CLI profile, plugin auth, child, resume, fork, new thread and cleanup. Requests:", calls.length);
