@@ -135,6 +135,7 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
   const opts = { windowsHide: true, encoding: 'utf8', timeout: 60000 };
   const plugin = join(root, 'plugins', PLUGIN);
   const cli = join(plugin, 'dist', 'cli.js');
+  const retrySame = 'Подключение не завершено. Закройте Codex Desktop и повторно запустите тот же установщик Tokenplan.';
 
   function save(phase, files = state.files, cleanup = undefined, rollback = undefined) {
     const tmp = `${marker}.${randomUUID()}`;
@@ -146,6 +147,7 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
     } finally { rmSync(tmp, { force: true }); }
   }
   const digest = file => createHash('sha256').update(readFileSync(file)).digest('hex');
+  const hash = path => existsSync(path) ? digest(path) : null;
   function inventory(dir) {
     return readdirSync(dir, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).map(entry => {
       const source = join(entry.parentPath, entry.name);
@@ -356,7 +358,6 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
   function disconnect() {
     const profile = join(home, 'tokenplan.config.toml'), backup = `${profile}.bak`;
     const key = join(home, 'tokenplan', 'credential.json');
-    const hash = path => existsSync(path) ? digest(path) : null;
     if (state.phase === 'connecting') {
       // No successful login yet: there is no device or profile for us to remove.
       if (existsSync(key)) throw Error('Подключение было прервано. Завершите его тем же установщиком перед удалением.');
@@ -399,7 +400,6 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
   // An interrupted login or profile activation may already have changed the
   // user profile. Resume only from the same package and exact installed bytes.
   if (action !== 'uninstall' && hasRecord && ['connecting', 'applying'].includes(state.phase)) {
-    const retrySame = 'Подключение не завершено. Закройте Codex Desktop и повторно запустите тот же установщик Tokenplan.';
     if (!upgrade && !argv[1]) throw Error(retrySame);
     const applying = state.phase === 'applying';
     const expected = validateManifest(state.files);
@@ -465,7 +465,8 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
       dir: basename(backup), previousVersion: previous, needsRegister: false,
       changes: changes.map(({ path, oldHash, newHash }) => ({ path, oldHash, newHash })),
     };
-    let pending = false;
+    let pending = false, beforeProfile;
+    const profile = join(home, 'tokenplan.config.toml');
     try {
       for (let index = 0; index < changes.length; index++) {
         const change = changes[index];
@@ -490,6 +491,7 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
       }
       save('rollback', priorFiles, undefined, { ...rollback, needsRegister: true });
       register(version);
+      beforeProfile = hash(profile);
       save('applying', priorFiles, undefined, state.rollback);
       configure('install');
     } catch (error) {
@@ -497,6 +499,9 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
         discardCopies(backup, changes);
         throw error;
       }
+      // An interrupted CLI may not have run its own undo. Do not downgrade
+      // the program under a profile that already points at the new version.
+      if (state.phase === 'applying' && hash(profile) !== beforeProfile) throw Error(retrySame);
       try {
         if (state.phase === 'applying') save('rollback', priorFiles, undefined, state.rollback);
         recoverRollback();

@@ -389,6 +389,28 @@ test("upgrade configures the copied plugin using the installed runtime rather th
   assert.deepEqual(observed, { root: ctx.root, cli: ctx.cliFile, runtime: join(ctx.root, "runtime", "node.exe"), connected: true });
 });
 
+// РИСК: дочерний процесс после записи одного профиля смоделирован кодом
+// выхода. Прерывание настоящего CLI отдельно проверяется с пакетом RC.
+test("an abnormal CLI exit after replacing the profile must not roll back only the program", t => {
+  for (const status of [1, 86]) {
+    const ctx = fixture(t);
+    const profile = join(ctx.home, "tokenplan.config.toml");
+    writeFileSync(profile, "old-profile");
+    ctx.io.configure = () => {
+      writeFileSync(profile, "new-profile");
+      return status;
+    };
+    assert.equal(main(["upgrade", ctx.root], options(ctx, ctx.stage)), 1);
+    assert.equal(readMarker(ctx).phase, "applying");
+    assert.equal(readFileSync(ctx.cliFile, "utf8"), "new-cli");
+    assert.match(ctx.calls.errors[0]!, /тот же установщик/);
+    ctx.io.configure = () => 0;
+    assert.equal(main(["upgrade", ctx.root], options(ctx, ctx.stage)), 0);
+    assert.equal(readMarker(ctx).phase, "active");
+    assert.deepEqual(ctx.calls.registrations, ["1.1.0", "1.1.0"]);
+  }
+});
+
 // РИСК: временная блокировка записи журнала смоделирована каталогом,
 // а изменения профиля — одним файлом вместо запуска Codex Desktop.
 test("a failed journal commit after configuration must not downgrade files underneath an updated profile", t => {

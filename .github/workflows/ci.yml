@@ -125,3 +125,20 @@ jobs:
           $env:TOKENPLAN_CI_SETUP = Join-Path $env:RUNNER_TEMP "Tokenplan-Codex-$version-x64.exe"
           Get-FileHash $env:TOKENPLAN_CI_SETUP
           node --test --test-name-pattern 'Inno refuses' test/windows-setup.test.ts
+      - name: Exercise Inno install, registry, Start menu, rollback and removal with a test-only Desktop location
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable Windows runner required' }
+          # РИСК: отдельная тестовая сборка, не выпуск. На Windows Server нет AppX.
+          $fixture = Join-Path $env:RUNNER_TEMP 'inno-fixture'
+          New-Item -ItemType Directory -Path "$fixture/scripts", "$fixture/cli/app/resources" | Out-Null
+          Copy-Item "$env:RUNNER_TEMP/package/vendor/x86_64-pc-windows-msvc/bin/codex.exe" "$fixture/cli/app/resources/codex.exe"
+          Copy-Item -Recurse plugins,.agents,LICENSE,NOTICE $fixture
+          Copy-Item scripts/tokenplan.iss "$fixture/scripts/"
+          Copy-Item test/fixtures/inno-entry.mjs "$fixture/scripts/windows-setup.mjs"
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          & $compiler /Q "/DPluginVersion=$version" "/DNodeBinary=$((Get-Command node.exe).Source)" "/DNodeLicense=$env:RUNNER_TEMP/node-LICENSE.txt" "/O$fixture" /Ftest-only "$fixture/scripts/tokenplan.iss"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:TOKENPLAN_VM_SETUP = Join-Path $fixture 'test-only.exe'
+          node --test --test-name-pattern 'Windows setup: reject failed login' test/integration.test.ts

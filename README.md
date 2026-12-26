@@ -231,6 +231,8 @@ npm test
 delivery check. Windows CI uses a real Codex CLI, a local test server and an
 isolated `CODEX_HOME` to register the published RC package, roll back a failed
 update, update in place and uninstall. It also checks that the installer refuses
-to proceed without Codex Desktop. These checks do not prove that the Windows
-wizard, sign-in or usage panel works in Desktop. Run the separate Windows VM
-tests and verify the actual subscription and visible panel before release.
+to proceed without Codex Desktop. A separate CI-only installer exercises the
+Windows registry, Start menu and uninstaller using a known CLI directory in
+place of Desktop discovery. Neither test proves that the Windows wizard,
+sign-in or usage panel works in Desktop. Run the separate Windows 11 tests
+with the unmodified installer and verify the subscription and visible panel.

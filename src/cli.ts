@@ -330,7 +330,25 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     const desktopExisting = desktopText?.trim() ? parseProfile(desktopText) : {};
     const existingText = existsSync(p.profile) ? await readFile(p.profile, "utf8") : null;
     const existing = existingText?.trim() ? parseProfile(existingText) : {};
-    if (managed) checkDesktopProvider(desktopExisting, existing, config.gatewayBase, "install");
+    const profileOptions = {
+      baseUrl: config.gatewayBase,
+      catalogPath: p.catalog,
+      catalogUrl: `${config.gatewayBase.replace(/\/+$/, "")}/codex/models`,
+      cliPath: SELF_CLI,
+    };
+    const profile = applyProfile(existing, profileOptions);
+    const stamp = backupStamp(managed ? savedBackup : existingText);
+    const profileText = `${renderProfile(profile)}\n${stamp}\n`;
+    // The profile and Desktop config are separate atomic writes. Only the exact
+    // staged profile and its previously verified provider may resume mid-pair.
+    const provider = table(desktopExisting.model_providers)[PROVIDER];
+    const fingerprint = createHash("sha256").update(JSON.stringify(provider ?? null)).digest("hex");
+    const pending = `${profileText}# tokenplan-pending-desktop: ${fingerprint}`;
+    const initial = desktopText !== null && (!managed || existingText === `${pending} initial\n`);
+    const changing = provider !== undefined && !isDeepStrictEqual(provider, table(profile.model_providers)[PROVIDER]);
+    const staged = initial ? `${pending} initial\n` : changing ? `${pending} update\n` : profileText;
+    const resuming = staged !== profileText && existingText === staged;
+    if (managed && !resuming) checkDesktopProvider(desktopExisting, existing, config.gatewayBase, "install");
     await replace(p.credential, () => writeCredential(p.credential, {
       version: 1,
       api_key: loginResult.apiKey,
@@ -348,26 +366,22 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     if (existingText !== null && !isManaged(existingText) && !existsSync(p.profileBak)) {
       await replace(p.profileBak, () => writeFile(p.profileBak, existingText, {flag: "wx", mode: 0o600}));
     }
-    const catalogUrl = `${config.gatewayBase.replace(/\/+$/, "")}/codex/models`;
-    const profileOptions = {
-      baseUrl: config.gatewayBase,
-      catalogPath: p.catalog,
-      catalogUrl,
-      cliPath: SELF_CLI,
-    };
-    const profile = applyProfile(existing, profileOptions);
-    const stamp = backupStamp(managed ? savedBackup : existingText);
-    await replace(p.profile, () => writeAtomic(p.profile, `${renderProfile(profile)}\n${stamp}\n`));
+    await replace(p.profile, () => writeAtomic(p.profile, staged));
 
     // Codex Desktop reads <CODEX_HOME>/config.toml, not the CLI profile: add
     // only the provider table there (the native default stays), with a
     // one-time backup of the owner's original file.
     // A missing file before the first install has no snapshot. A later
     // reinstall must never turn our own provider into the user's original.
-    if (!managed && desktopText !== null) {
-      await replace(desktopBak, () => writeFile(desktopBak, desktopText, {flag: "wx", mode: 0o600}));
+    if (initial) {
+      if (resuming && existsSync(desktopBak)) {
+        if (await readFile(desktopBak, "utf8") !== desktopText) throw Error("Копия настроек Codex не совпадает с исходной. Проверьте её перед повтором.");
+      } else {
+        await replace(desktopBak, () => writeFile(desktopBak, desktopText, {flag: "wx", mode: 0o600}));
+      }
     }
     await replace(desktopPath, () => writeAtomic(desktopPath, renderConfig(applyDesktopProvider(desktopExisting, profileOptions))));
+    if (staged !== profileText) await writeAtomic(p.profile, profileText);
 
     if (process.platform !== "win32") {
       shimNote = "merged-picker shim is Windows-only; the provider still works per chat";

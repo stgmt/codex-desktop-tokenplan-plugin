@@ -2012,7 +2012,28 @@ async function install(options, config) {
     const desktopExisting = desktopText?.trim() ? parseProfile(desktopText) : {};
     const existingText = existsSync(p.profile) ? await readFile4(p.profile, "utf8") : null;
     const existing = existingText?.trim() ? parseProfile(existingText) : {};
-    if (managed) checkDesktopProvider(desktopExisting, existing, config.gatewayBase, "install");
+    const profileOptions = {
+      baseUrl: config.gatewayBase,
+      catalogPath: p.catalog,
+      catalogUrl: `${config.gatewayBase.replace(/\/+$/, "")}/codex/models`,
+      cliPath: SELF_CLI
+    };
+    const profile = applyProfile(existing, profileOptions);
+    const stamp = backupStamp(managed ? savedBackup : existingText);
+    const profileText = `${renderProfile(profile)}
+${stamp}
+`;
+    const provider = table(desktopExisting.model_providers)[PROVIDER];
+    const fingerprint = createHash("sha256").update(JSON.stringify(provider ?? null)).digest("hex");
+    const pending = `${profileText}# tokenplan-pending-desktop: ${fingerprint}`;
+    const initial = desktopText !== null && (!managed || existingText === `${pending} initial
+`);
+    const changing = provider !== void 0 && !isDeepStrictEqual2(provider, table(profile.model_providers)[PROVIDER]);
+    const staged = initial ? `${pending} initial
+` : changing ? `${pending} update
+` : profileText;
+    const resuming = staged !== profileText && existingText === staged;
+    if (managed && !resuming) checkDesktopProvider(desktopExisting, existing, config.gatewayBase, "install");
     await replace(p.credential, () => writeCredential(p.credential, {
       version: 1,
       api_key: loginResult.apiKey,
@@ -2027,22 +2048,16 @@ async function install(options, config) {
     if (existingText !== null && !isManaged(existingText) && !existsSync(p.profileBak)) {
       await replace(p.profileBak, () => writeFile2(p.profileBak, existingText, { flag: "wx", mode: 384 }));
     }
-    const catalogUrl = `${config.gatewayBase.replace(/\/+$/, "")}/codex/models`;
-    const profileOptions = {
-      baseUrl: config.gatewayBase,
-      catalogPath: p.catalog,
-      catalogUrl,
-      cliPath: SELF_CLI
-    };
-    const profile = applyProfile(existing, profileOptions);
-    const stamp = backupStamp(managed ? savedBackup : existingText);
-    await replace(p.profile, () => writeAtomic(p.profile, `${renderProfile(profile)}
-${stamp}
-`));
-    if (!managed && desktopText !== null) {
-      await replace(desktopBak, () => writeFile2(desktopBak, desktopText, { flag: "wx", mode: 384 }));
+    await replace(p.profile, () => writeAtomic(p.profile, staged));
+    if (initial) {
+      if (resuming && existsSync(desktopBak)) {
+        if (await readFile4(desktopBak, "utf8") !== desktopText) throw Error("\u041A\u043E\u043F\u0438\u044F \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A Codex \u043D\u0435 \u0441\u043E\u0432\u043F\u0430\u0434\u0430\u0435\u0442 \u0441 \u0438\u0441\u0445\u043E\u0434\u043D\u043E\u0439. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0435\u0451 \u043F\u0435\u0440\u0435\u0434 \u043F\u043E\u0432\u0442\u043E\u0440\u043E\u043C.");
+      } else {
+        await replace(desktopBak, () => writeFile2(desktopBak, desktopText, { flag: "wx", mode: 384 }));
+      }
     }
     await replace(desktopPath, () => writeAtomic(desktopPath, renderConfig(applyDesktopProvider(desktopExisting, profileOptions))));
+    if (staged !== profileText) await writeAtomic(p.profile, profileText);
     if (process.platform !== "win32") {
       shimNote = "merged-picker shim is Windows-only; the provider still works per chat";
     } else if (options.noShim || process.env.TOKENPLAN_NO_SHIM === "1") {

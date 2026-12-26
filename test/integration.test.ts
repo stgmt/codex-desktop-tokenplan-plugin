@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { parseProfile } from "../src/profile.ts";
 
 const CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+const interruptProfile = `--import=${new URL("./fixtures/interrupt-profile-write.mjs", import.meta.url).href}`;
 const API_KEY = "tp-test-key-123";
 
 let server: Server;
@@ -268,9 +269,9 @@ test("Windows registration with real Codex: RC, rollback, update and removal", {
     cpSync(join(source, "scripts", "windows-setup.mjs"), join(dest, "windows-setup.mjs"));
     cpSync(process.execPath, join(dest, "runtime", "node.exe"));
   }
-  const run = (action: string) => promisify(execFile)(process.execPath, [driver,
+  const run = (action: string, env: Record<string, string> = {}) => promisify(execFile)(process.execPath, [driver,
     action === "upgrade" ? stage : root, location, action, root], {
-    env: { ...process.env, CODEX_HOME: home, TOKENPLAN_API_URL: apiBase, TOKENPLAN_NO_BROWSER: "1",
+    env: { ...process.env, ...env, CODEX_HOME: home, TOKENPLAN_API_URL: apiBase, TOKENPLAN_NO_BROWSER: "1",
       TOKENPLAN_NO_SHIM: "1", TOKENPLAN_NO_HUD: "1", TOKENPLAN_NO_UPDATE_CHECK: "1" }, timeout: 120000,
   });
   const start = seenPaths.length;
@@ -283,7 +284,14 @@ test("Windows registration with real Codex: RC, rollback, update and removal", {
   assert.ok(readFileSync(join(root, cli)).equals(rc) && readFileSync(cached("1.4.0-rc.1")).equals(rc));
   assert.ok(readFileSync(config).equals(prior) && readFileSync(key).equals(device));
   assert.equal(JSON.parse(readFileSync(marker, "utf8")).phase, "active");
+  // РИСК: прерывание дочернего CLI после первого файла, не выключение Windows.
+  await assert.rejects(run("upgrade", { NODE_OPTIONS: interruptProfile }), { code: 1 });
+  assert.equal(JSON.parse(readFileSync(marker, "utf8")).phase, "applying");
+  assert.ok(readFileSync(config).equals(prior) && readFileSync(key).equals(device));
+  assert.match(readFileSync(join(home, "tokenplan.config.toml"), "utf8"), /supports_websockets = false/);
   await run("upgrade");
+  assert.equal(JSON.parse(readFileSync(marker, "utf8")).phase, "active");
+  assert.match(readFileSync(config, "utf8"), /supports_websockets = false/);
   const incoming = readFileSync(join(stage, cli));
   const version = JSON.parse(readFileSync(join(stage, "plugins/codex-desktop-tokenplan/.codex-plugin/plugin.json"), "utf8")).version;
   assert.ok(!incoming.equals(rc) && readFileSync(cached(version)).equals(incoming));
@@ -297,8 +305,10 @@ test("Windows registration with real Codex: RC, rollback, update and removal", {
   assert.doesNotMatch(readFileSync(config, "utf8"), /codex-desktop-tokenplan@tokenplan|model_providers\.tokenplan/);
 });
 
-// Dedicated VM only: the Windows package registers a per-user uninstaller.
+// Dedicated Windows VM only: the package registers a per-user uninstaller.
 // РИСК: loopback simulates device approval, not a live subscription or visible HUD.
+// Hosted CI uses a separate test-only Inno package with a known CLI location;
+// the Windows 11 acceptance run uses the actual release executable and AppX.
 test("Windows setup: reject failed login, retry, enable in Codex and uninstall", {
   skip: process.platform !== "win32" || !process.env.TOKENPLAN_VM_SETUP,
 }, async (t) => {
@@ -1171,7 +1181,9 @@ test("repeat installation without an original config cannot restore a dangling p
 
 // РИСК: реальная CLI опубликованного RC, но вход и каталог на loopback;
 // это не запуск Inno, не реестр Windows и не проверка видимой панели.
-test("published RC reinstalled without an original config upgrades in place and leaves no dead auth on removal", {
+for (const interrupted of [false, true]) test(interrupted
+  ? "published RC: resume after interruption between profile files without overwriting a user's changes"
+  : "published RC reinstalled without an original config upgrades in place and leaves no dead auth on removal", {
   skip: !process.env.TOKENPLAN_RC_CLI,
 }, async () => {
   const rc = readFileSync(process.env.TOKENPLAN_RC_CLI!);
@@ -1202,6 +1214,22 @@ test("published RC reinstalled without an original config upgrades in place and 
     const before = readFileSync(config, "utf8");
     writeFileSync(config, 'model = "native"\n' + before);
     cpSync(CLI, cli);
+    if (interrupted) {
+      const current = readFileSync(config, "utf8");
+      assert.doesNotMatch(current, /supports_websockets/);
+      const stopped = await runCliEnv(home, ["install"], { TOKENPLAN_REQUIRE_PROFILE: "1", NODE_OPTIONS: interruptProfile }, "", cli);
+      assert.equal(stopped.code, 86, stopped.stderr);
+      assert.match(readFileSync(join(home, "tokenplan.config.toml"), "utf8"), /supports_websockets = false/);
+      assert.equal(readFileSync(config, "utf8"), current);
+      const modified = current.replace(/^name = .*$/m, 'name = "Manual"');
+      assert.notEqual(current, modified);
+      writeFileSync(config, modified);
+      const refused = await runCliEnv(home, ["install"], { TOKENPLAN_REQUIRE_PROFILE: "1" }, "", cli);
+      assert.notEqual(refused.code, 0);
+      assert.match(refused.stderr, /provider was modified/);
+      assert.equal(readFileSync(config, "utf8"), modified);
+      writeFileSync(config, current);
+    }
     const upgraded = await runCliEnv(home, ["install"], { TOKENPLAN_REQUIRE_PROFILE: "1" }, "", cli);
     assert.equal(upgraded.code, 0, upgraded.stderr);
     assert.ok(readFileSync(credential).equals(key), "upgrade replaced the connected device");
@@ -1216,6 +1244,32 @@ test("published RC reinstalled without an original config upgrades in place and 
     assert.ok(!existsSync(`${config}.bak-tokenplan`));
     assert.ok(!existsSync(credential));
   } finally { rmSync(base, { recursive: true, force: true, maxRetries: 5 }); }
+});
+
+// РИСК: прерывание после записи одного файла, с тестовым сервером вместо
+// браузера. Исходные пользовательские профили и CLI — настоящие файлы.
+test("interrupted first install preserves the original Desktop provider and the original CLI profile", async t => {
+  const home = mkdtempSync(join(tmpdir(), "tp-first-interrupt-"));
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }));
+  const config = join(home, "config.toml"), profile = join(home, "tokenplan.config.toml");
+  const desktop = 'model = "native"\n[model_providers.tokenplan]\nname = "Original provider"\n';
+  const prior = 'model = "original profile"\n';
+  writeFileSync(config, desktop);
+  writeFileSync(profile, prior);
+  const start = seenPaths.length;
+  const stopped = await runCliEnv(home, ["install"], { NODE_OPTIONS: interruptProfile });
+  assert.equal(stopped.code, 86, stopped.stderr);
+  assert.equal(readFileSync(config, "utf8"), desktop);
+  assert.match(readFileSync(profile, "utf8"), /supports_websockets = false/);
+  const resumed = await runCli(home, "install");
+  assert.equal(resumed.code, 0, resumed.stderr);
+  assert.equal(readFileSync(`${config}.bak-tokenplan`, "utf8"), desktop);
+  const removed = await runCli(home, "uninstall");
+  assert.equal(removed.code, 0, removed.stderr);
+  assert.equal(readFileSync(profile, "utf8"), prior);
+  assert.deepEqual(parseProfile(readFileSync(config, "utf8")), parseProfile(desktop));
+  assert.equal(seenPaths.slice(start).filter(path => path === "POST /api/client/device/start").length, 1);
+  assert.equal(seenPaths.slice(start).filter(path => path.startsWith("DELETE ")).length, 1);
 });
 
 test("Desktop updates and uninstall keep manual changes to the installed provider", async () => {
