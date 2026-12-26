@@ -1,21 +1,29 @@
 """Exercise the shipped Tokenplan panel without opening the user's Codex."""
 
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
 
+import pytest
 from playwright.sync_api import expect, sync_playwright
 from PyInstaller.archive.readers import CArchiveReader
 
 from codex_usage_hud import tokenplan_usage
+from codex_usage_hud.platforms.codex_theme import CodexThemeSnapshot, _contrast_ratio
 from codex_usage_hud.renderer_catalog import renderer_hud_script_with_model_catalog
+from codex_usage_hud.renderer_payload_builder import _renderer_theme_payload
 from codex_usage_hud.renderer_payloads import payload_domains
 
 
 ROOT = Path(__file__).resolve().parents[1]
 HUD = ROOT / "plugins/codex-desktop-tokenplan/dist/hud/codex-hud.exe"
+THEMES = {
+    "light": {"surface": "#f7f8fb", "ink": "#171717", "accent": "#339cff"},
+    "dark": {"surface": "#0f0f11", "ink": "#e3e4e6", "accent": "#5e6ad2"},
+}
 
 # РИСК: подставляем разметку поля ввода и ответы шлюза. Применение скрипта
 # в самом Codex Desktop, фоновый таймер и списание по подписке тут не проверяются.
@@ -29,7 +37,39 @@ COMPOSER = """
 """
 
 
-def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, monkeypatch):
+def text_contrast(label):
+    expect(label).to_be_visible()
+    # Draw two pixels with the actual CSS backgrounds, adding the text colour
+    # and label opacity only to the second pixel. The pill itself is transparent.
+    pixels = label.evaluate("""node => {
+        const ctx = new OffscreenCanvas(2, 1).getContext('2d');
+        const layers = [];
+        for (let el = node; el; el = el.parentElement) layers.unshift(getComputedStyle(el));
+        for (const style of layers) {
+            ctx.fillStyle = style.backgroundColor;
+            ctx.fillRect(0, 0, 2, 1);
+        }
+        ctx.fillStyle = getComputedStyle(node).color;
+        ctx.globalAlpha = Number(getComputedStyle(node).opacity);
+        ctx.fillRect(1, 0, 1, 1);
+        return Array.from(ctx.getImageData(0, 0, 2, 1).data);
+    }""")
+    return _contrast_ratio("#" + bytes(pixels[:3]).hex(), "#" + bytes(pixels[4:7]).hex())
+
+
+def capture(page, variant, state):
+    destination = os.environ.get("TOKENPLAN_HUD_ARTIFACTS")
+    if destination:
+        page.screenshot(path=Path(destination) / f"{variant}-{state}.png",
+                        clip={"x": 20, "y": 350, "width": 800, "height": 240})
+
+
+@pytest.mark.parametrize("variant", ["light", "dark"])
+def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, monkeypatch, variant):
+    theme = CodexThemeSnapshot.from_probe_result({
+        "mode": variant, "effectiveVariant": variant,
+        "lightTheme": THEMES["light"], "darkTheme": THEMES["dark"],
+    }, source="cdp")
     template = CArchiveReader(str(HUD)).extract(r"codex_usage_hud\assets\renderer.bundle.js")
     script = renderer_hud_script_with_model_catalog([], template=template.decode("utf-8"))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
@@ -66,13 +106,17 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            page = browser.new_page(viewport={"width": 840, "height": 600})
+            page = browser.new_page(viewport={"width": 840, "height": 600}, color_scheme=variant)
             page.route("**/*", lambda route: route.fulfill(content_type="text/html", body=COMPOSER))
             page.goto("http://127.0.0.1/")
+            page.add_style_tag(content=f"html {{ background: {THEMES[variant]['surface']}; color-scheme: {variant} }}")
             page.add_script_tag(content=script)
 
             def refresh():
-                domains = payload_domains({"tokenplan": tokenplan_usage.tokenplan_snapshot()})
+                domains = payload_domains({
+                    "tokenplan": tokenplan_usage.tokenplan_snapshot(),
+                    "theme": _renderer_theme_payload(theme),
+                })
                 assert key not in json.dumps(domains)
                 assert page.evaluate("d => window.__codexUsageHudUpdate({payloadDomains: d})", domains)
 
@@ -81,6 +125,8 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
             button = panel.locator(".codex-usage-hud-main")
             expect(button).to_be_visible()
             expect(button).to_have_accessible_name("Tokenplan · нед. 20% · мес. 40%")
+            contrasts = {"pill": text_contrast(button.locator(".tokenplan-pill-name:visible"))}
+            capture(page, variant, "closed")
             button.click(timeout=5000)
             card = panel.locator(".codex-usage-hud-expanded-shell")
             expect(card).to_be_visible()
@@ -88,6 +134,11 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
             expect(card).to_contain_text("Неделя: 20% месячного лимита (потолок 50%) · сброс 08.01")
             expect(card).to_contain_text("Месяц: 40% · сброс 15.01")
             expect(card).to_contain_text("Подписка до 15.01")
+            collapse = card.get_by_role("button", name="Свернуть Tokenplan")
+            contrasts["title"] = text_contrast(collapse.locator(".codex-usage-hud-title"))
+            contrasts["chevron"] = text_contrast(collapse.locator('[aria-hidden="true"]'))
+            contrasts["plan"] = text_contrast(card.locator('[data-field="tokenplanPlan"]'))
+            capture(page, variant, "usage")
             now += tokenplan_usage._CACHE_TTL_SECONDS + 1
             refresh()
             expect(card).to_be_visible()
@@ -101,10 +152,12 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
             expect(card).not_to_contain_text("Pro")
             expect(card).not_to_contain_text("15.01")
             expect(card).not_to_contain_text("%")
-            card.get_by_role("button", name="Свернуть Tokenplan").click(timeout=5000)
+            capture(page, variant, "revoked")
+            collapse.click(timeout=5000)
             expect(button).to_be_visible()
             expect(button).to_have_accessible_name("Tokenplan · нужен вход")
             expect(button).not_to_contain_text("%")
+            assert min(contrasts.values()) >= 4.5, contrasts
         finally:
             server.shutdown()
             thread.join()

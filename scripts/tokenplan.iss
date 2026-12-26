@@ -1,4 +1,4 @@
-#ifndef PluginVersion
+﻿#ifndef PluginVersion
   #error PluginVersion must be supplied by the build
 #endif
 [Setup]
@@ -131,21 +131,25 @@ begin
   Target := ExpandFileName(AddBackslash(Home) + 'tokenplan\hud\codex-hud.exe');
   Link := ExpandConstant('{userprograms}\Codex с Tokenplan.lnk');
   if Remove and not FileExists(Link) then Exit;
-  if not Remove and not FileExists(Target) then Exit;
+  if not Remove and not FileExists(Target) then begin
+    Log('Tokenplan: Start menu HUD executable missing');
+    Exit;
+  end;
   try
-    Shell := CreateOleObject('WScript.Shell');
-    Shortcut := Shell.CreateShortcut(Link);
     if FileExists(Link) then begin
+      Shell := CreateOleObject('WScript.Shell');
+      Shortcut := Shell.CreateShortcut(Link);
       Existing := Shortcut.TargetPath;
       Args := Shortcut.Arguments;
       if (CompareText(Existing, Target) <> 0) or (Args <> '--daemon') then Exit;
       if Remove then Result := DeleteFile(Link) else Result := True;
     end else if not Remove then begin
-      Shortcut.TargetPath := Target;
-      Shortcut.Arguments := '--daemon';
-      Shortcut.WorkingDirectory := ExtractFileDir(Target);
-      Shortcut.Description := 'Открыть Codex Desktop с панелью расхода Tokenplan';
-      Shortcut.Save;
+      if not ForceDirectories(ExtractFileDir(Link)) then begin
+        Log('Tokenplan: Start menu Programs folder unavailable');
+        Exit;
+      end;
+      CreateShellLink(Link, 'Открыть Codex Desktop с панелью расхода Tokenplan',
+        Target, '--daemon', ExtractFileDir(Target), '', 0, SW_SHOWNORMAL);
       Result := FileExists(Link);
     end;
   except

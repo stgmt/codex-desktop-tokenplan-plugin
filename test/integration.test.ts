@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { symlinkSync, rmdirSync } from "node:fs";
+import { realpathSync, symlinkSync, rmdirSync } from "node:fs";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { after, before, test } from "node:test";
@@ -337,7 +337,10 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
     "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; " + cmd], {encoding:"utf8"}).trim();
   const uninstallKey = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Tokenplan.CodexDesktop" + (isolated ? ".IsolatedTest" : "") + "_is1";
   assert.equal(ps(`Test-Path -LiteralPath '${uninstallKey}'`), "False", "refusing to overwrite an existing registration");
-  const menuPath = join(ps("[Environment]::GetFolderPath('Programs')"), isolated ? "Tokenplan Codex Isolated Test.lnk" : "Codex с Tokenplan.lnk");
+  // A fresh user profile may not yet have a physical Programs folder.
+  const programs = ps("[Environment]::GetFolderPath('Programs','DoNotVerify')");
+  assert.ok(isAbsolute(programs), "Windows did not provide the per-user Programs path");
+  const menuPath = join(programs, isolated ? "Tokenplan Codex Isolated Test.lnk" : "Codex с Tokenplan.lnk");
   assert.ok(!existsSync(menuPath), "refusing to overwrite an existing Start menu item");
   const menuItem = () => JSON.parse(ps(
     `$link=(New-Object -ComObject WScript.Shell).CreateShortcut('${menuPath.replaceAll("'", "''")}'); ` +
@@ -433,10 +436,17 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   const firstLogin = seenPaths.length;
   revoked.length = 0;
   assert.equal(await exec(setup), 0);
-  assert.ok(existsSync(menuPath), "no way to launch the HUD from Start after a reboot");
+  const hudTarget = join(home, "tokenplan", "hud", "codex-hud.exe");
+  if (!existsSync(menuPath)) {
+    const folder = existsSync(programs);
+    const links = folder ? readdirSync(programs).filter(name => /tokenplan.*\.lnk$/i.test(name)).length : 0;
+    assert.fail(`Missing Start menu shortcut: Programs exists=${folder}, HUD exists=${existsSync(hudTarget)}, Tokenplan links=${links}`);
+  }
   const firstItem = menuItem();
   assert.equal(firstItem.args, "--daemon");
-  assert.ok(readFileSync(firstItem.path).equals(readFileSync(join(home, "tokenplan", "hud", "codex-hud.exe"))));
+  assert.ok(realpathSync.native(firstItem.path).toLowerCase() === realpathSync.native(hudTarget).toLowerCase(),
+    "Start menu shortcut points outside the installed HUD");
+  assert.ok(readFileSync(firstItem.path).equals(readFileSync(hudTarget)));
   // Codex returns the long marketplace path even when Windows supplies an 8.3 TEMP.
   // Reopen the same installation before changing any package files.
   assert.equal(await exec(join(app, 'runtime', 'node.exe'), [join(app, 'windows-setup.mjs'), 'install']), 0,
