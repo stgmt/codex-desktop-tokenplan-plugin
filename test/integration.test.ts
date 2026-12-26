@@ -446,6 +446,9 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   }
   const firstItem = menuItem();
   assert.equal(firstItem.args, "--daemon");
+  const shortcutDigest = () => createHash("sha256").update(readFileSync(menuPath)).digest("hex");
+  const receipt = () => ps(`(Get-ItemProperty -LiteralPath '${uninstallKey}').TokenplanShortcutSHA256`).toLowerCase();
+  assert.equal(receipt(), shortcutDigest(), "installer did not record its own shortcut");
   assert.ok(realpathSync.native(firstItem.path).toLowerCase() === realpathSync.native(hudTarget).toLowerCase(),
     "Start menu shortcut points outside the installed HUD");
   assert.ok(readFileSync(firstItem.path).equals(readFileSync(hudTarget)));
@@ -523,6 +526,7 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   assert.equal(JSON.parse(readFileSync(manifest, "utf8")).version, original.version);
   assert.equal(displayVersion(), original.version);
   assert.deepEqual(menuItem(), firstItem);
+  assert.equal(receipt(), shortcutDigest(), "upgrade lost the shortcut receipt");
   assert.equal(seenPaths.slice(firstLogin).filter(p => p === "POST /api/client/device/start").length, 1);
   assert.deepEqual(revoked, []);
   const current = parseProfile(readFileSync(config, "utf8"));
@@ -637,7 +641,7 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
     renameSync(`${added}.saved`, added);
   }
   await uninstallSetup();
-  assert.ok(!existsSync(menuPath));
+  assert.ok(!existsSync(menuPath), "uninstaller left its own Start menu entry behind");
   assert.equal(ps(`Test-Path -LiteralPath '${uninstallKey}'`), "False");
   assert.equal(readFileSync(personal, "utf8"), "not installed by Tokenplan");
   assert.ok(!existsSync(added));
@@ -649,6 +653,17 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   assert.equal(readFileSync(profile, "utf8"), 'model = "custom"\n');
   assert.ok(!existsSync(runtime));
   assert.ok(!existsSync(join(app, "plugins")));
+  // Only modify the disposable shortcut created by this run.
+  assert.equal(await exec(setup), 0);
+  assert.equal(receipt(), shortcutDigest());
+  const edited = Buffer.from("test: user replaced the shortcut");
+  writeFileSync(menuPath, edited);
+  try {
+    await uninstallSetup();
+    assert.ok(readFileSync(menuPath).equals(edited), "uninstaller deleted a user replacement");
+  } finally {
+    if (existsSync(menuPath) && readFileSync(menuPath).equals(edited)) rmSync(menuPath);
+  }
   rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
 });
 

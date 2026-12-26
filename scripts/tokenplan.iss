@@ -122,8 +122,7 @@ end;
 // created by someone else, or retargeted later, is not ours to overwrite.
 function StartMenuEntry(Remove: Boolean): Boolean;
 var
-  Home, Target, Link, Existing, Args: String;
-  Shell, Folder, Item, Shortcut: Variant;
+  Home, Target, Link, Digest: String;
 begin
   Result := False;
   Home := GetEnv('CODEX_HOME');
@@ -137,14 +136,10 @@ begin
   end;
   try
     if FileExists(Link) then begin
-      // WScript.Shell loses Cyrillic shortcut names on Western Windows.
-      Shell := CreateOleObject('Shell.Application');
-      Folder := Shell.NameSpace(ExtractFileDir(Link));
-      Item := Folder.ParseName(ExtractFileName(Link));
-      Shortcut := Item.GetLink;
-      Existing := Shortcut.Path;
-      Args := Shortcut.Arguments;
-      if (CompareText(Existing, Target) <> 0) or (Args <> '--daemon') then Exit;
+      // The target may be gone by the time an interrupted uninstall resumes.
+      // Never resolve a dangling link or adopt an untracked user shortcut.
+      if not RegQueryStringValue(HKCU, UninstallKey, 'TokenplanShortcutSHA256', Digest) then Exit;
+      if CompareText(Digest, GetSHA256OfFile(Link)) <> 0 then Exit;
       if Remove then Result := DeleteFile(Link) else Result := True;
     end else if not Remove then begin
       if not ForceDirectories(ExtractFileDir(Link)) then begin
@@ -153,7 +148,11 @@ begin
       end;
       CreateShellLink(Link, 'Открыть Codex Desktop с панелью расхода Tokenplan',
         Target, '--daemon', ExtractFileDir(Target), '', 0, SW_SHOWNORMAL);
-      Result := FileExists(Link);
+      if not FileExists(Link) then Exit;
+      Digest := GetSHA256OfFile(Link);
+      Result := RegWriteStringValue(HKCU, UninstallKey, 'TokenplanShortcutSHA256', Digest);
+      if not Result and (CompareText(Digest, GetSHA256OfFile(Link)) = 0) then
+        DeleteFile(Link);
     end;
   except
     Log('Tokenplan: Start menu shortcut unavailable');
