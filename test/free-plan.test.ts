@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { applyDesktopProvider, restoreDesktopConfig } from "../src/profile.ts";
+import { applyDesktopProvider, applyProfile, restoreDesktopConfig } from "../src/profile.ts";
 
 const options = {
   baseUrl: "https://tokenplan.aipomogator.ru/v1",
@@ -29,6 +29,6 @@ test("free ChatGPT plan keeps the unavailable native default and adds only Token
   assert.equal(installed.model_providers.tokenplan.model_catalog_url, options.catalogUrl);
   assert.equal(installed.hooks, undefined);
 
-  const restored = restoreDesktopConfig(installed, base, options);
+  const restored = restoreDesktopConfig(installed, base, { ...options, profile: applyProfile({}, options) });
   assert.deepEqual(JSON.parse(JSON.stringify(restored)), base);
 });

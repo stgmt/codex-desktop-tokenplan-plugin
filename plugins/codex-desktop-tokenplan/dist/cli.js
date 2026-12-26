@@ -10,14 +10,16 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual as isDeepStrictEqual2 } from "node:util";
 
-// src/runtime.ts
-import { resolve } from "node:path";
-function nodeCommand(cliPath) {
-  const runtime = resolve(cliPath, "../../../../runtime/node.exe");
-  return process.platform === "win32" && runtime.toLowerCase() === process.execPath.toLowerCase() ? process.execPath : "node";
-}
-
 // src/hud-lifecycle.ts
+function hudEnvironment(inherited, home, picker) {
+  const env = { ...inherited };
+  for (const key of Object.keys(env)) {
+    if (/^(CODEX_CLI_PATH|CODEX_HOME|TOKENPLAN_HUD_LAUNCH)$/i.test(key)) delete env[key];
+  }
+  env.CODEX_HOME = home;
+  if (picker) env.CODEX_CLI_PATH = picker;
+  return env;
+}
 async function activateHud(process2, replace, undo) {
   if (await process2.running()) {
     const previous = await process2.fingerprint();
@@ -64,7 +66,8 @@ async function readCredential(path) {
       api_key: parsed.api_key,
       token_id: normalizeTokenId(parsed.token_id),
       device_label: typeof parsed.device_label === "string" ? parsed.device_label : null,
-      gateway_base: typeof parsed.gateway_base === "string" ? parsed.gateway_base : ""
+      gateway_base: typeof parsed.gateway_base === "string" ? parsed.gateway_base : "",
+      ...typeof parsed.pending_profile_backup === "string" && { pending_profile_backup: parsed.pending_profile_backup }
     };
   } catch {
     return null;
@@ -107,6 +110,15 @@ var INSTALL_HINT = "run install first: node dist/cli.js install";
 // src/usage-prompt.ts
 import { mkdir as mkdir2, readFile as readFile2, rm as rm2, writeFile } from "node:fs/promises";
 import { join as join2 } from "node:path";
+
+// src/runtime.ts
+import { resolve } from "node:path";
+function nodeCommand(cliPath) {
+  const runtime = resolve(cliPath, "../../../../runtime/node.exe");
+  return process.platform === "win32" && runtime.toLowerCase() === process.execPath.toLowerCase() ? process.execPath : "node";
+}
+
+// src/usage-prompt.ts
 var USAGE_PROMPT_MARKER = 'x-tokenplan-managed: "tokenplanusage-v1"';
 function usagePromptContent(cliPath) {
   const node = nodeCommand(cliPath);
@@ -320,7 +332,7 @@ function toCodexCatalog(payload) {
 }
 
 // src/version.ts
-var VERSION = "1.4.0-rc.1";
+var VERSION = "1.4.0";
 
 // src/gateway.ts
 var DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
@@ -471,27 +483,53 @@ async function pollDeviceToken(apiBase, start) {
   }
   throw new Error("timed out waiting for browser approval (device code expired); run install again");
 }
+var DeviceKeyDenied = class extends Error {
+};
 async function fetchModels(gatewayBase, apiKey, timeoutMs = 15e3) {
   const res = await fetchWithTimeout(`${trimSlash(gatewayBase)}/models`, {
     headers: { authorization: `Bearer ${apiKey}`, accept: "application/json", "user-agent": USER_AGENT }
   }, timeoutMs);
-  const text = await res.text();
   if (res.status === 401 || res.status === 403) {
-    throw new Error(`key validation failed: the gateway rejected the key (HTTP ${res.status})`);
+    const message = `key validation failed: the gateway rejected the key (HTTP ${res.status})`;
+    if (tokenDenied(res.status, await deviceReply(res))) throw new DeviceKeyDenied(message);
+    throw new Error(message);
   }
+  const text = await res.text();
   if (!res.ok) throw new Error(`GET /models failed: ${errorMessage(res.status, text)} (${res.status})`);
   const payload = JSON.parse(text);
   const catalog = toCodexCatalog(payload);
   if (catalog.models.length === 0) throw new EmptyCatalogError(payload);
   return { catalog, payload };
 }
-async function revokeDevice(apiBase, apiKey, tokenId) {
-  const res = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/devices/${encodeURIComponent(tokenId)}`, {
+async function deviceReply(res) {
+  const text = await res.text();
+  if (res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+function tokenDenied(status, reply) {
+  const error = reply?.error;
+  return status === 401 && error?.type === "new_api_error" && error.code === "" && typeof error.message === "string" && error.message.trim().length > 0;
+}
+async function usageRejectsKey(apiBase, apiKey) {
+  const headers = { authorization: `Bearer ${apiKey}`, "user-agent": USER_AGENT, accept: "application/json" };
+  const check = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/usage`, { headers, cache: "no-store" }, 15e3);
+  return tokenDenied(check.status, await deviceReply(check));
+}
+async function revokeDevice(apiBase, apiKey, tokenId, options = {}) {
+  const base = trimSlash(apiBase);
+  const headers = { authorization: `Bearer ${apiKey}`, "user-agent": USER_AGENT, accept: "application/json" };
+  const res = await fetchWithTimeout(`${base}/api/client/devices/${encodeURIComponent(tokenId)}`, {
     method: "DELETE",
-    headers: { authorization: `Bearer ${apiKey}`, "user-agent": USER_AGENT }
+    headers
   }, 15e3);
-  await res.text().catch(() => "");
-  if (!res.ok) throw new Error(`revoke failed (HTTP ${res.status})`);
+  const reply = await deviceReply(res);
+  if (res.status === 200 && reply?.revoked === true) return "revoked";
+  if (options.confirmInactive && tokenDenied(res.status, reply) && await usageRejectsKey(base, apiKey)) return "inactive";
+  throw new Error(`revoke failed (HTTP ${res.status})`);
 }
 function windowOf(value) {
   const w = value !== null && typeof value === "object" ? value : {};
@@ -539,26 +577,22 @@ async function newerTagNotice(currentVersion) {
   if (process.env.TOKENPLAN_NO_UPDATE_CHECK === "1") return null;
   try {
     const res = await fetchWithTimeout(
-      "https://api.github.com/repos/stgmt/codex-desktop-tokenplan-plugin/tags?per_page=1",
+      "https://api.github.com/repos/stgmt/codex-desktop-tokenplan-plugin/releases/latest",
       { headers: { accept: "application/vnd.github+json", "user-agent": USER_AGENT } },
       5e3
     );
     if (!res.ok) return null;
-    const body = await res.json();
-    if (!Array.isArray(body) || body.length === 0) return null;
-    const name = body[0]?.name;
-    if (typeof name !== "string") return null;
-    const tag = name.replace(/^v/, "");
-    const parse2 = (v) => v.split(".").map((part) => Number.parseInt(part, 10) || 0);
-    const a = parse2(tag);
-    const b = parse2(currentVersion);
-    for (let i = 0; i < Math.max(a.length, b.length); i++) {
-      const av = a[i] ?? 0;
-      const bv = b[i] ?? 0;
-      if (av > bv) return `update available: ${name} (you have v${currentVersion}) \u2014 update via marketplace upgrade and plugin add`;
-      if (av < bv) return null;
-    }
-    return null;
+    const release = await res.json();
+    const tag = release.tag_name;
+    if (release.draft !== false || release.prerelease !== false || typeof tag !== "string" || !/^v\d+\.\d+\.\d+$/.test(tag)) return null;
+    const version = tag.slice(1);
+    const file = `Tokenplan-Codex-${version}-x64.exe`;
+    if (!release.assets?.some((asset) => asset.name === file)) return null;
+    const [current, suffix] = currentVersion.split("-", 2);
+    if (!current || !/^\d+\.\d+\.\d+$/.test(current)) return null;
+    const order = version.localeCompare(current, "en", { numeric: true });
+    if (order < 0 || order === 0 && !suffix) return null;
+    return `\u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 ${tag} \u0434\u043B\u044F Windows: \u0437\u0430\u043A\u0440\u043E\u0439\u0442\u0435 Codex \u0438 \u0437\u0430\u043F\u0443\u0441\u0442\u0438\u0442\u0435 ${file} \u0441\u043E \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u044B https://github.com/stgmt/codex-desktop-tokenplan-plugin/releases/tag/${tag}`;
   } catch {
     return null;
   }
@@ -1538,6 +1572,7 @@ function withRefreshHook(groups, command) {
 function applyProfile(existing, options) {
   const profile = { ...existing };
   profile.model_provider = PROVIDER;
+  profile.web_search = "disabled";
   if (options.catalogPath && profile.model_catalog_json === options.catalogPath) {
     delete profile.model_catalog_json;
   }
@@ -1577,6 +1612,7 @@ function providerTable(options) {
     base_url: options.baseUrl,
     model_catalog_url: options.catalogUrl,
     wire_api: "responses",
+    supports_websockets: false,
     requires_openai_auth: false,
     auth: { command: nodeCommand(options.cliPath), args: [options.cliPath, "auth"] }
   };
@@ -1588,28 +1624,50 @@ function withProvider(target, options) {
   };
   return target;
 }
+function checkDesktopProvider(current, profile, baseUrl, action) {
+  const provider = table(current.model_providers)[PROVIDER];
+  if (provider === void 0) return false;
+  const installed = table(table(profile.model_providers)[PROVIDER]);
+  const auth2 = table(installed.auth);
+  if (installed.base_url !== baseUrl || !Array.isArray(auth2.args) || auth2.args.length !== 2 || typeof auth2.args[0] !== "string" || auth2.args[1] !== "auth" || auth2.command !== nodeCommand(auth2.args[0])) {
+    throw new Error("Cannot verify the installed Tokenplan provider in tokenplan.config.toml.");
+  }
+  if (isDeepStrictEqual(provider, installed)) return true;
+  const desktopAuth = table(table(provider).auth);
+  if (action === "install" || Array.isArray(desktopAuth.args) && desktopAuth.args.includes(auth2.args[0])) {
+    throw new Error("Desktop Tokenplan provider was modified; check [model_providers.tokenplan] in config.toml before retrying");
+  }
+  return false;
+}
+function desktopProviderToRestore(original, profile) {
+  const saved = table(original.model_providers)[PROVIDER];
+  const installed = table(table(profile.model_providers)[PROVIDER]);
+  const previous = table(saved);
+  if (installed.auth && previous.base_url === installed.base_url && isDeepStrictEqual(previous.auth, installed.auth)) {
+    return void 0;
+  }
+  return saved;
+}
 function restoreDesktopConfig(current, original, installed) {
   const config = { ...current };
   const providers = table(current.model_providers);
-  const oldProviders = table(original.model_providers);
-  const provider = table(providers[PROVIDER]);
-  const expected = providerTable(installed);
-  const auth2 = { ...table(provider.auth) };
-  const ours = isDeepStrictEqual({ ...provider, auth: auth2 }, expected);
-  if (!ours && isDeepStrictEqual(auth2, expected.auth)) {
-    throw new Error("Desktop Tokenplan provider was modified; remove or update its Tokenplan auth in config.toml before retrying uninstall");
-  }
-  const active = current.model_provider === PROVIDER;
+  const previous = desktopProviderToRestore(original, installed.profile);
+  const ours = checkDesktopProvider(current, installed.profile, installed.baseUrl, "uninstall");
+  const active = current.model_provider === PROVIDER && (ours || !Object.hasOwn(providers, PROVIDER));
   if (ours) {
     const restored = { ...providers };
-    if (Object.hasOwn(oldProviders, PROVIDER)) restored[PROVIDER] = oldProviders[PROVIDER];
+    if (previous !== void 0) restored[PROVIDER] = previous;
     else delete restored[PROVIDER];
     if (Object.keys(restored).length > 0) config.model_providers = restored;
     else delete config.model_providers;
   }
-  if (active) restoreKey("model_provider");
+  if (active) {
+    if (original.model_provider === PROVIDER && previous === void 0) delete config.model_provider;
+    else restoreKey("model_provider");
+  }
   if (current.model_catalog_json === installed.catalogPath) {
-    restoreKey("model_catalog_json");
+    if (original.model_catalog_json === installed.catalogPath) delete config.model_catalog_json;
+    else restoreKey("model_catalog_json");
   }
   const hooks = table(config.hooks);
   const sessionStart = withRefreshHook(hooks.SessionStart, void 0);
@@ -1839,11 +1897,12 @@ function hudProcess(exe, home) {
     let started = false;
     let child;
     try {
+      const current = hudEnvironment(process.env, home, pickerPath());
       child = spawn2(exe, ["--daemon"], {
         detached: true,
         stdio: "ignore",
         windowsHide: true,
-        env: { ...env, TOKENPLAN_HUD_LAUNCH: ticket }
+        env: { ...current, TOKENPLAN_HUD_LAUNCH: ticket }
       });
       let failed;
       child.once("error", (error) => {
@@ -1926,9 +1985,11 @@ async function install(options, config) {
   const p = pathsFor(options.codexHome);
   const savedLogin = await readCredential(p.credential);
   const desktopBak = join3(options.codexHome, "config.toml.bak-tokenplan");
-  const managed = existsSync(p.profile) && isManaged(await readFile4(p.profile, "utf8"));
+  const existingText = existsSync(p.profile) ? await readFile4(p.profile, "utf8") : null;
+  const managed = existingText !== null && isManaged(existingText);
   const savedBackup = managed ? await verifiedBackup(p) : null;
-  if (!managed && (existsSync(p.profileBak) || existsSync(desktopBak))) {
+  const resumeBackup = !managed && existsSync(p.profileBak) && existingText !== null && savedLogin?.pending_profile_backup === backupStamp(existingText);
+  if (!managed && (existsSync(p.profileBak) && !resumeBackup || existsSync(desktopBak))) {
     throw new Error("\u0423\u0436\u0435 \u0441\u0443\u0449\u0435\u0441\u0442\u0432\u0443\u0435\u0442 \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A Codex. \u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u0435 \u0435\u0451 \u043E\u0442\u0434\u0435\u043B\u044C\u043D\u043E \u043F\u0435\u0440\u0435\u0434 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u043E\u0439.");
   }
   if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1" && (!savedLogin || !managed)) {
@@ -1937,7 +1998,7 @@ async function install(options, config) {
   if (savedLogin && savedLogin.gateway_base !== config.gatewayBase) {
     throw new Error("Gateway changed. Disconnect the previous Tokenplan profile before changing servers.");
   }
-  const loginResult = savedLogin && !options.paste ? { apiKey: savedLogin.api_key, tokenId: savedLogin.token_id, deviceLabel: savedLogin.device_label, justIssued: false } : await login(options, config);
+  let loginResult = savedLogin && !options.paste ? { apiKey: savedLogin.api_key, tokenId: savedLogin.token_id, deviceLabel: savedLogin.device_label, justIssued: false } : await login(options, config);
   let models;
   const undo = [];
   async function replace(path, change) {
@@ -1951,45 +2012,75 @@ async function install(options, config) {
   let promptNote = "";
   let hudNote = "";
   try {
-    models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
+    try {
+      models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
+    } catch (error) {
+      if (!(error instanceof DeviceKeyDenied) || process.env.TOKENPLAN_RESUME_LOGIN !== "1" || process.env.TOKENPLAN_REQUIRE_PROFILE === "1" || !savedLogin?.token_id || options.paste || !await usageRejectsKey(effectiveApiBase(savedLogin, config.apiBase), savedLogin.api_key)) throw error;
+      loginResult = await login(options, config);
+      models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
+    }
     if (options.paste && savedLogin?.token_id) {
       throw new Error("Disconnect the linked Tokenplan device before replacing it with a pasted key.");
     }
     const desktopPath = join3(options.codexHome, "config.toml");
     const desktopText = existsSync(desktopPath) ? await readFile4(desktopPath, "utf8") : null;
     const desktopExisting = desktopText?.trim() ? parseProfile(desktopText) : {};
-    const existingText = existsSync(p.profile) ? await readFile4(p.profile, "utf8") : null;
+    if ((existsSync(p.profile) ? await readFile4(p.profile, "utf8") : null) !== existingText) {
+      throw new Error("\u041F\u0440\u043E\u0444\u0438\u043B\u044C Codex \u0438\u0437\u043C\u0435\u043D\u0438\u043B\u0441\u044F \u0432\u043E \u0432\u0440\u0435\u043C\u044F \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F. \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u0435 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0443.");
+    }
     const existing = existingText?.trim() ? parseProfile(existingText) : {};
-    await replace(p.credential, () => writeCredential(p.credential, {
+    const profileOptions = {
+      baseUrl: config.gatewayBase,
+      catalogPath: p.catalog,
+      catalogUrl: `${config.gatewayBase.replace(/\/+$/, "")}/codex/models`,
+      cliPath: SELF_CLI
+    };
+    const profile = applyProfile(existing, profileOptions);
+    const stamp = backupStamp(managed ? savedBackup : existingText);
+    const profileText = `${renderProfile(profile)}
+${stamp}
+`;
+    const provider = table(desktopExisting.model_providers)[PROVIDER];
+    const fingerprint = createHash("sha256").update(JSON.stringify(provider ?? null)).digest("hex");
+    const pending = `${profileText}# tokenplan-pending-desktop: ${fingerprint}`;
+    const initial = desktopText !== null && (!managed || existingText === `${pending} initial
+`);
+    const changing = provider !== void 0 && !isDeepStrictEqual2(provider, table(profile.model_providers)[PROVIDER]);
+    const staged = initial ? `${pending} initial
+` : changing ? `${pending} update
+` : profileText;
+    const resuming = staged !== profileText && existingText === staged;
+    if (managed && !resuming) checkDesktopProvider(desktopExisting, existing, config.gatewayBase, "install");
+    const credential = {
       version: 1,
       api_key: loginResult.apiKey,
       token_id: loginResult.tokenId,
       device_label: loginResult.deviceLabel,
       gateway_base: config.gatewayBase
-    }));
+    };
+    const needsBackup = existingText !== null && !managed;
+    await replace(p.credential, () => writeCredential(p.credential, needsBackup ? { ...credential, pending_profile_backup: stamp } : credential));
     const catalogText = `${JSON.stringify(models.catalog, null, 2)}
 `;
     await replace(p.catalog, () => writeAtomic(p.catalog, catalogText));
     console.log(`${p.catalog}: ${models.catalog.models.length} models`);
-    if (existingText !== null && !isManaged(existingText) && !existsSync(p.profileBak)) {
+    if (needsBackup && !resumeBackup) {
       await replace(p.profileBak, () => writeFile2(p.profileBak, existingText, { flag: "wx", mode: 384 }));
     }
-    const catalogUrl = `${config.gatewayBase.replace(/\/+$/, "")}/codex/models`;
-    const profileOptions = {
-      baseUrl: config.gatewayBase,
-      catalogPath: p.catalog,
-      catalogUrl,
-      cliPath: SELF_CLI
-    };
-    const profile = applyProfile(existing, profileOptions);
-    const stamp = backupStamp(managed ? savedBackup : existingText);
-    await replace(p.profile, () => writeAtomic(p.profile, `${renderProfile(profile)}
-${stamp}
-`));
-    if (desktopText !== null && !existsSync(desktopBak)) {
-      await replace(desktopBak, () => writeFile2(desktopBak, desktopText, { flag: "wx", mode: 384 }));
+    if (resumeBackup && (!(await lstat(p.profileBak)).isFile() || !(await readFile4(p.profileBak)).equals(Buffer.from(existingText)))) {
+      throw new Error("\u041A\u043E\u043F\u0438\u044F \u043F\u0440\u043E\u0444\u0438\u043B\u044F \u0438\u0437\u043C\u0435\u043D\u0438\u043B\u0430\u0441\u044C \u0432\u043E \u0432\u0440\u0435\u043C\u044F \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0435\u0451 \u043F\u0435\u0440\u0435\u0434 \u043F\u043E\u0432\u0442\u043E\u0440\u043E\u043C.");
+    }
+    await replace(p.profile, () => writeAtomic(p.profile, staged));
+    if (needsBackup) await writeCredential(p.credential, credential);
+    if (initial) {
+      if (resuming && existsSync(desktopBak)) {
+        if (await readFile4(desktopBak, "utf8") !== desktopText) throw Error("\u041A\u043E\u043F\u0438\u044F \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A Codex \u043D\u0435 \u0441\u043E\u0432\u043F\u0430\u0434\u0430\u0435\u0442 \u0441 \u0438\u0441\u0445\u043E\u0434\u043D\u043E\u0439. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0435\u0451 \u043F\u0435\u0440\u0435\u0434 \u043F\u043E\u0432\u0442\u043E\u0440\u043E\u043C.");
+      } else {
+        await replace(desktopBak, () => writeFile2(desktopBak, desktopText, { flag: "wx", mode: 384 }));
+      }
     }
     await replace(desktopPath, () => writeAtomic(desktopPath, renderConfig(applyDesktopProvider(desktopExisting, profileOptions))));
+    if (staged !== profileText) await writeAtomic(p.profile, profileText);
     if (process.platform !== "win32") {
       shimNote = "merged-picker shim is Windows-only; the provider still works per chat";
     } else if (options.noShim || process.env.TOKENPLAN_NO_SHIM === "1") {
@@ -2106,7 +2197,12 @@ async function uninstall(options, config) {
       throw new Error("Cannot verify the original Tokenplan server or device ID. Nothing removed.");
     }
     await (await open2(p.credential, "r+")).close();
-    await revokeDevice(effectiveApiBase(credential, config.apiBase), credential.api_key, credential.token_id);
+    const status = await revokeDevice(effectiveApiBase(credential, config.apiBase), credential.api_key, credential.token_id, {
+      confirmInactive: true
+    });
+    if (status === "inactive") {
+      console.warn("Tokenplan: \u0441\u0435\u0440\u0432\u0435\u0440 \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0435 \u043F\u0440\u0438\u043D\u0438\u043C\u0430\u0435\u0442 \u043A\u043B\u044E\u0447 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430. \u041B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0435 \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u0435 \u043F\u0440\u043E\u0434\u043E\u043B\u0436\u0438\u0442\u0441\u044F. \u041E\u0442\u0437\u044B\u0432 \u043D\u0430 \u0441\u0435\u0440\u0432\u0435\u0440\u0435 \u043D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0441\u043F\u0438\u0441\u043E\u043A \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0451\u043D\u043D\u044B\u0445 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432.");
+    }
     await writeCredential(p.credential, { ...credential, token_id: null });
   }
   if (existsSync(desktopPath)) {
@@ -2114,22 +2210,11 @@ async function uninstall(options, config) {
     const backup = existsSync(desktopBak) ? await readFile4(desktopBak, "utf8") : null;
     const current = text.trim() ? parseProfile(text) : {};
     const original = backup?.trim() ? parseProfile(backup) : {};
-    let installedCli = SELF_CLI;
-    if (existsSync(p.profile)) {
-      const profile = await readFile4(p.profile, "utf8");
-      if (isManaged(profile)) {
-        const parsed = parseProfile(profile);
-        const auth2 = table(table(table(parsed.model_providers)[PROVIDER]).auth);
-        if (Array.isArray(auth2.args) && auth2.args.length === 2 && typeof auth2.args[0] === "string" && auth2.args[1] === "auth" && auth2.command === nodeCommand(auth2.args[0])) {
-          installedCli = auth2.args[0];
-        }
-      }
-    }
+    const profile = parseProfile(await readFile4(p.profile, "utf8"));
     const restored = restoreDesktopConfig(current, original, {
+      profile,
       baseUrl: credential?.gateway_base ?? "",
-      catalogPath: p.catalog,
-      catalogUrl: credential?.gateway_base ? `${credential.gateway_base.replace(/\/+$/, "")}/codex/models` : "",
-      cliPath: installedCli
+      catalogPath: p.catalog
     });
     await disconnectDevice();
     if (!isDeepStrictEqual2(current, restored)) {
@@ -2138,14 +2223,14 @@ async function uninstall(options, config) {
     }
     if (backup !== null && isDeepStrictEqual2(
       table(restored.model_providers)[PROVIDER],
-      table(original.model_providers)[PROVIDER]
+      desktopProviderToRestore(original, profile)
     )) {
       await rm3(desktopBak, { force: true });
     }
   } else {
     await disconnectDevice();
   }
-  if (process.platform === "win32") {
+  if (process.platform === "win32" && process.env.TOKENPLAN_NO_SHIM !== "1") {
     const shimDir2 = join3(p.tokenplanDir, "shim");
     const current = pickerPath();
     const ours = isOurShimPath(current, shimDir2);

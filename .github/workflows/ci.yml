@@ -6,6 +6,9 @@ on:
     tags: ["v*"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -19,11 +22,30 @@ jobs:
           node -e "const p=require('./package.json'),m=require('./plugins/codex-desktop-tokenplan/.codex-plugin/plugin.json'); if(p.version!==m.version){console.error('package.json',p.version,'!= plugin.json',m.version);process.exit(1)}; if(process.env.GITHUB_REF_TYPE==='tag'&&process.env.GITHUB_REF_NAME!=='v'+p.version){console.error('tag',process.env.GITHUB_REF_NAME,'!= v'+p.version);process.exit(1)}"
       - run: npm ci
       - run: npm run typecheck
-      - run: npm test
+      - name: Test with a profile created by the released v1.2.0 CLI
+        run: |
+          git fetch --depth 1 origin refs/tags/v1.2.0
+          export TOKENPLAN_PREVIOUS_CLI="$RUNNER_TEMP/tokenplan-previous.mjs"
+          git show FETCH_HEAD:dist/cli.js > "$TOKENPLAN_PREVIOUS_CLI"
+          echo "f6cca5ac9731bc20e87d12c872141c86466a454ceeb1ed4e96bff66f5fa8397c  $TOKENPLAN_PREVIOUS_CLI" | sha256sum --check
+          npm test
       - name: Committed bundles are current
         run: |
           npm run build -- --cli-only
           git diff --exit-code -- dist plugins/codex-desktop-tokenplan/dist
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.4'
+          cache: false
+      - name: Real Codex app-server sessions against loopback
+        run: |
+          go -C shim test -race ./...
+          pkg="$RUNNER_TEMP/codex.tgz"
+          curl --fail --silent --show-error https://registry.npmjs.org/@openai/codex/-/codex-0.179.0-linux-x64.tgz -o "$pkg"
+          echo "d30846a4ec4cf6176887936b204af7cf2125c06869958194856a4cc5d08e4810  $pkg" | sha256sum --check
+          tar -xzf "$pkg" -C "$RUNNER_TEMP"
+          export TOKENPLAN_REAL_CODEX_EXE="$RUNNER_TEMP/package/vendor/x86_64-unknown-linux-musl/bin/codex"
+          npm run test:sessions
   windows:
     runs-on: windows-latest
     env:
@@ -47,7 +69,7 @@ jobs:
       - run: python -m pip install pyinstaller==6.22.3 pytest==9.1.1 playwright==1.61.0 zstandard==0.26.0
       - run: python -m playwright install chromium
       - run: python hud/tools/update_renderer_contract.py --check
-      - run: python -m pytest hud/tests/test_tokenplan_usage.py hud/tests/test_tokenplan_delivery.py hud/tests/test_tokenplan_pill.py hud/tests/test_instance_lock.py
+      - run: python -m pytest hud/tests/test_tokenplan_usage.py hud/tests/test_tokenplan_delivery.py hud/tests/test_tokenplan_pill.py hud/tests/test_instance_lock.py test/test_hud_loopback.py
         env:
           PYTHONPATH: hud/src
       - run: python -m pytest hud/tests/test_codex_app_runtime.py hud/tests/test_renderer_recovery.py -k "windows_waits_for_user_exit or windows_refuses_relaunch or windows_stop_fails_closed or test_automatic_restart_uses_automatic_diagnostic or test_daemon_uses_automatic_restart_callback"
@@ -61,8 +83,38 @@ jobs:
       - run: python hud/tools/build_exe.py
       - run: npm run build
       - run: git diff --exit-code --stat -- plugins/codex-desktop-tokenplan/shim/codex.exe
-      - run: npm test
-      - name: Compile the Windows installer without publishing it
+      - name: Test Windows upgrade from the published v1.4.0-rc.1 CLI
+        shell: pwsh
+        run: |
+          $rc = 'e329d62c669e880436c2cfe3ff43ea9ca0c6afa2'
+          git fetch --depth 1 origin $rc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $archive = Join-Path $env:RUNNER_TEMP 'tokenplan-rc.zip'
+          git archive --format=zip --output $archive $rc plugins/codex-desktop-tokenplan .agents/plugins/marketplace.json scripts/windows-setup.mjs LICENSE NOTICE
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Expand-Archive -Path $archive -DestinationPath (Join-Path $env:RUNNER_TEMP 'tokenplan-rc')
+          $env:TOKENPLAN_RC_CLI = Join-Path $env:RUNNER_TEMP 'tokenplan-rc/plugins/codex-desktop-tokenplan/dist/cli.js'
+          if ((Get-FileHash $env:TOKENPLAN_RC_CLI).Hash -ne '2FB677C555C5B77AD82D94DBBF82B194B22FC7A4212B1FE79A4DB2B26ADAFDA7') { throw 'Unexpected release CLI' }
+          npm test
+      - name: Shipped Windows picker with real Codex against loopback
+        id: sessions
+        shell: pwsh
+        run: |
+          $pkg = Join-Path $env:RUNNER_TEMP 'codex.tgz'
+          Invoke-WebRequest 'https://registry.npmjs.org/@openai/codex/-/codex-0.179.0-win32-x64.tgz' -OutFile $pkg
+          if ((Get-FileHash $pkg).Hash -ne 'AF7BAA2BA1106E278CB26DA29CB6E3F9B7FC8D358E6ED5363AA3A50313889799') { throw 'Unexpected Codex archive' }
+          tar -xzf $pkg -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:TOKENPLAN_REAL_CODEX_EXE = Join-Path $env:RUNNER_TEMP 'package/vendor/x86_64-pc-windows-msvc/bin/codex.exe'
+          npm run test:sessions
+      - name: Register the RC, roll back a failed upgrade, upgrade and remove with real Codex CLI
+        shell: pwsh
+        run: |
+          $env:TOKENPLAN_REAL_CODEX_EXE = Join-Path $env:RUNNER_TEMP 'package/vendor/x86_64-pc-windows-msvc/bin/codex.exe'
+          $env:TOKENPLAN_CI_RC = Join-Path $env:RUNNER_TEMP 'tokenplan-rc'
+          node --test --test-name-pattern 'Windows registration with real Codex' test/integration.test.ts
+      - name: Compile the Windows installer and verify rejection without Desktop
+        if: ${{ !cancelled() && steps.sessions.outcome == 'success' }}
         shell: pwsh
         run: |
           $license = Join-Path $env:RUNNER_TEMP 'node-LICENSE.txt'
@@ -70,4 +122,23 @@ jobs:
           $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
           ./scripts/build-windows.ps1 -NodeLicense $license -NodeBinary (Get-Command node.exe).Source -Compiler $compiler -OutputDir $env:RUNNER_TEMP
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
-          Get-FileHash (Join-Path $env:RUNNER_TEMP "Tokenplan-Codex-$version-x64.exe")
+          $env:TOKENPLAN_CI_SETUP = Join-Path $env:RUNNER_TEMP "Tokenplan-Codex-$version-x64.exe"
+          Get-FileHash $env:TOKENPLAN_CI_SETUP
+          node --test --test-name-pattern 'Inno refuses' test/windows-setup.test.ts
+      - name: Exercise Inno install, registry, Start menu, rollback and removal with a test-only Desktop location
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable Windows runner required' }
+          # РИСК: отдельная тестовая сборка, не выпуск. На Windows Server нет AppX.
+          $fixture = Join-Path $env:RUNNER_TEMP 'inno-fixture'
+          New-Item -ItemType Directory -Path "$fixture/scripts", "$fixture/cli/app/resources" | Out-Null
+          Copy-Item "$env:RUNNER_TEMP/package/vendor/x86_64-pc-windows-msvc/bin/codex.exe" "$fixture/cli/app/resources/codex.exe"
+          Copy-Item -Recurse plugins,.agents,LICENSE,NOTICE $fixture
+          Copy-Item scripts/tokenplan.iss "$fixture/scripts/"
+          Copy-Item test/fixtures/inno-entry.mjs "$fixture/scripts/windows-setup.mjs"
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          & $compiler /Q "/DPluginVersion=$version" "/DNodeBinary=$((Get-Command node.exe).Source)" "/DNodeLicense=$env:RUNNER_TEMP/node-LICENSE.txt" "/O$fixture" /Ftest-only "$fixture/scripts/tokenplan.iss"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:TOKENPLAN_VM_SETUP = Join-Path $fixture 'test-only.exe'
+          node --test --test-name-pattern 'Windows setup: reject failed login' test/integration.test.ts

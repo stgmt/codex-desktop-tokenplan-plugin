@@ -1,0 +1,176 @@
+// Run the real shim + app-server against a loopback Responses fixture.
+// No live account, inherited provider keys or model-produced instructions.
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { copyFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { applyDesktopProvider, applyProfile, renderProfile } from "../src/profile.ts";
+
+const binary = process.env.TOKENPLAN_REAL_CODEX_EXE;
+assert.ok(binary, "Set TOKENPLAN_REAL_CODEX_EXE to the native Codex executable");
+const root = resolve(import.meta.dirname, "..");
+const home = mkdtempSync(join(tmpdir(), "tokenplan-thread-"));
+// Background marketplace git ls-remote processes can outlive app-server and
+// hold its working directory open on Windows. The fixture only uses local files.
+const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home,
+  CODEX_HOME: home, NO_PROXY: "127.0.0.1", GIT_ALLOW_PROTOCOL: "file" };
+const shim = join(home, process.platform === "win32" ? "shim.exe" : "shim");
+const model = "deepseek-flash";
+const calls = [];
+let expectedUA;
+// РИСК: локальный сервер имитирует каталог и ответы, а не работающую подписку.
+const server = createServer(async (req, res) => {
+  if (req.url.startsWith("/v1/codex/models")) {
+    res.writeHead(200, { "content-type": "application/json" });
+    return res.end(JSON.stringify({ models: [{ slug: model, display_name: model, description: "Test model",
+      input_modalities: ["text"], default_reasoning_level: "low",
+      supported_reasoning_levels: [{ effort: "low", description: "Fast" }] }] }));
+  }
+  if (req.url !== "/v1/responses" || req.headers.authorization !== "Bearer local-fixture") {
+    res.writeHead(404);
+    return res.end();
+  }
+  let raw = "";
+  for await (const chunk of req) raw += chunk;
+  const { tools } = JSON.parse(raw);
+  const h = req.headers;
+  const n = calls.push({ search: tools.some(t => ["web_search", "web_search_preview"].includes(t.type)), thread: h["thread-id"], session: h["session-id"],
+    parent: h["x-codex-parent-thread-id"], ua: h["user-agent"], expectedUA });
+  // Let the child start before completing the parent's follow-up.
+  if (n === 2 && !h["x-codex-parent-thread-id"]) await delay(1500);
+  const id = "resp_" + n;
+  const item = n === 1
+    ? { type: "function_call", id: "fc_1", call_id: "call_1", name: "spawn_agent",
+        arguments: JSON.stringify({ message: "Reply OK. No tools." }) }
+    : { type: "message", id: "msg_" + n, role: "assistant", content: [{ type: "output_text", text: "OK" }] };
+  if (n === 1 && tools.some((tool) => tool.name === "multi_agent_v1")) item.namespace = "multi_agent_v1";
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  for (const event of [
+    { type: "response.created", response: { id } },
+    { type: "response.output_item.done", item },
+    { type: "response.completed", response: { id, status: "completed", output: [item],
+        usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 } } },
+  ]) res.write("event: " + event.type + "\ndata: " + JSON.stringify(event) + "\n\n");
+  res.end();
+});
+
+async function chat(previous, fork = false) {
+  const proc = spawn(shim, ["app-server", "--listen", "stdio://"], {
+    cwd: home, stdio: ["pipe", "pipe", "ignore"], timeout: 45000,
+    env: { ...env, TOKENPLAN_REAL_CODEX_EXE: resolve(binary) },
+  });
+  const closed = once(proc, "close");
+  const lines = createInterface({ input: proc.stdout })[Symbol.asyncIterator]();
+  let completed = false;
+  function send(method, params, id) {
+    proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params, id }) + "\n");
+  }
+  async function wait(predicate) {
+    for (;;) {
+      const row = await lines.next();
+      assert.ok(!row.done, "Codex exited before completion");
+      const message = JSON.parse(row.value);
+      assert.ok(!message.error && message.method !== "error", `Codex protocol failure: ${message.id ?? message.method}, code ${message.error?.code}`);
+      if (predicate(message)) return message;
+    }
+  }
+  try {
+    send("initialize", { clientInfo: { name: "tokenplan_protocol_check", version: "1.0" },
+      capabilities: { experimentalApi: true } }, 1);
+    expectedUA = (await wait((m) => m.id === 1)).result.userAgent;
+    send("initialized", {});
+    if (!previous) {
+      send("model/list", {}, 4);
+      const { data } = (await wait((m) => m.id === 4)).result;
+      assert.equal(data.filter(m => m.model === model && m.isDefault === false).length, 1, "Tokenplan model missing from picker");
+      const offered = data.find(m => m.model === model);
+      assert.equal(offered.defaultReasoningEffort, "low");
+      assert.deepEqual(offered.supportedReasoningEfforts, [{ reasoningEffort: "low", description: "Fast" }]);
+      assert.deepEqual(offered.inputModalities, ["text"]);
+      assert.deepEqual(offered.serviceTiers, []);
+      assert.equal(offered.hidden, false);
+      assert.ok(data.some(m => m.model !== model && m.isDefault), "Native default lost");
+    }
+    send(fork ? "thread/fork" : previous ? "thread/resume" : "thread/start", {
+      ...(previous ? { threadId: previous } : { model, modelProvider: "openai" }), cwd: home, sandbox: "read-only", approvalPolicy: "never",
+    }, 2);
+    const result = (await wait((m) => m.id === 2)).result;
+    // Fail before sending a prompt if fork selected the default provider.
+    assert.equal(result.modelProvider, "tokenplan");
+    assert.equal(result.model, model);
+    const threadId = result.thread.id;
+    send("turn/start", { threadId, input: [{ type: "text", text: "One test subagent. Reply OK." }] }, 3);
+    let reply;
+    const done = await wait((m) => {
+      if (m.params?.threadId !== threadId) return false;
+      if (m.method === "item/completed" && m.params.item?.type === "agentMessage") reply = m.params.item.text;
+      return m.method === "turn/completed";
+    });
+    assert.equal(done.params.turn.status, "completed");
+    assert.equal(reply, "OK", "Codex did not deliver the fixture reply to this thread");
+    completed = true;
+    return threadId;
+  } finally {
+    proc.stdin.end();
+    const [exit, signal] = await closed;
+    if (completed) assert.equal(exit, 0, `app-server exit: ${exit ?? signal}`);
+  }
+}
+
+try {
+  if (process.platform === "win32") {
+    copyFileSync(join(root, "plugins/codex-desktop-tokenplan/shim/codex.exe"), shim);
+  } else {
+    execFileSync("go", ["build", "-buildvcs=false", "-o", shim, "."], { cwd: join(root, "shim") });
+  }
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const baseUrl = "http://127.0.0.1:" + server.address().port + "/v1";
+  const profile = applyDesktopProvider({ web_search: "live", check_for_update_on_startup: false }, {
+    baseUrl, catalogUrl: baseUrl + "/codex/models", cliPath: join(root, "dist/cli.js"),
+  });
+  writeFileSync(join(home, "config.toml"), renderProfile(profile));
+  mkdirSync(join(home, "tokenplan"));
+  writeFileSync(join(home, "tokenplan/credential.json"), JSON.stringify({
+    version: 1, api_key: "local-fixture", gateway_base: baseUrl,
+  }), { mode: 0o600 });
+  const parent = await chat();
+  const child = calls.find((r) => r.parent === parent);
+  assert.ok(child && child.thread !== parent && child.session === parent, "Missing independent child thread");
+  assert.ok(calls[0].thread === parent);
+  const resumed = await chat(parent);
+  assert.ok(resumed === parent && calls.at(-1).thread === parent, "Resume changed thread");
+  const fork = await chat(parent, true);
+  assert.ok(fork !== parent && fork !== child.thread && calls.at(-1).thread === fork, "Fork did not get its own thread");
+  const fresh = await chat();
+  assert.ok(fresh !== parent && fresh !== child.thread && calls.at(-1).thread === fresh);
+  assert.ok(calls.every((r) => r.ua && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(r.thread)));
+  assert.ok(calls.every(r => r.ua === r.expectedUA), "Codex initialize and HTTP user agents differ");
+  const count = calls.length;
+  const cliProfile = applyProfile({}, {
+    baseUrl, catalogUrl: baseUrl + "/codex/models", cliPath: join(root, "dist/cli.js"),
+  });
+  writeFileSync(join(home, "tokenplan.config.toml"), renderProfile(cliProfile));
+  const command = spawn(resolve(binary), ["exec", "-p", "tokenplan", "-m", model, "--ephemeral",
+    "--skip-git-repo-check", "--sandbox", "read-only", "Reply OK."], {
+    cwd: home, stdio: "ignore", timeout: 30000,
+    env,
+  });
+  const [code] = await once(command, "close");
+  assert.equal(code, 0, "CLI profile execution failed");
+  assert.ok(calls.length > count && calls.at(-1).thread, "CLI did not use the Tokenplan gateway");
+  assert.ok(calls.every(r => !r.search), "Tokenplan thread advertised unsupported web search");
+} finally {
+  server.close();
+  server.closeAllConnections();
+  // Windows can briefly retain handles to the profile after Codex exits.
+  // Failure to remove the directory still fails the test.
+  await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+}
+console.log("PASS native app-server, CLI profile, plugin auth, child, resume, fork, new thread, replies and cleanup. Requests:", calls.length);
