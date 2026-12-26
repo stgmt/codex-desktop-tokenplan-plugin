@@ -220,5 +220,7 @@ begin
     SuppressibleMsgBox('Удаление Tokenplan не завершено.' + #13#10 + Reason + #13#10 + 'Файлы и данные Tokenplan сохранены для повтора.', mbError, MB_OK, IDOK);
     Abort;
   end;
+  if Reason <> '' then
+    SuppressibleMsgBox(Reason, mbInformation, MB_OK, IDOK);
   StartMenuEntry(True);
 end;

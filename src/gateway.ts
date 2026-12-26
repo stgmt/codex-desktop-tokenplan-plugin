@@ -201,15 +201,19 @@ export interface ModelsResult {
   payload: unknown;
 }
 
+export class DeviceKeyDenied extends Error {}
+
 // Fail-closed catalog read: throws on transport error, non-200, or empty list.
 export async function fetchModels(gatewayBase: string, apiKey: string, timeoutMs = 15_000): Promise<ModelsResult> {
   const res = await fetchWithTimeout(`${trimSlash(gatewayBase)}/models`, {
     headers: { authorization: `Bearer ${apiKey}`, accept: "application/json", "user-agent": USER_AGENT },
   }, timeoutMs);
-  const text = await res.text();
   if (res.status === 401 || res.status === 403) {
-    throw new Error(`key validation failed: the gateway rejected the key (HTTP ${res.status})`);
+    const message = `key validation failed: the gateway rejected the key (HTTP ${res.status})`;
+    if (tokenDenied(res.status, await deviceReply(res))) throw new DeviceKeyDenied(message);
+    throw new Error(message);
   }
+  const text = await res.text();
   if (!res.ok) throw new Error(`GET /models failed: ${errorMessage(res.status, text)} (${res.status})`);
   const payload = JSON.parse(text) as unknown;
   const catalog = toCodexCatalog(payload);
@@ -236,6 +240,12 @@ function tokenDenied(status: number, reply: DeviceReply | null): boolean {
     && typeof error.message === "string" && error.message.trim().length > 0;
 }
 
+export async function usageRejectsKey(apiBase: string, apiKey: string): Promise<boolean> {
+  const headers = { authorization: `Bearer ${apiKey}`, "user-agent": USER_AGENT, accept: "application/json" };
+  const check = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/usage`, { headers, cache: "no-store" }, 15_000);
+  return tokenDenied(check.status, await deviceReply(check));
+}
+
 export async function revokeDevice(
   apiBase: string, apiKey: string, tokenId: string, options: { confirmInactive?: boolean } = {},
 ): Promise<"revoked" | "inactive"> {
@@ -246,10 +256,7 @@ export async function revokeDevice(
   }, 15_000);
   const reply = await deviceReply(res);
   if (res.status === 200 && reply?.revoked === true) return "revoked";
-  if (options.confirmInactive && tokenDenied(res.status, reply)) {
-    const check = await fetchWithTimeout(`${base}/api/client/usage`, { headers, cache: "no-store" }, 15_000);
-    if (tokenDenied(check.status, await deviceReply(check))) return "inactive";
-  }
+  if (options.confirmInactive && tokenDenied(res.status, reply) && await usageRejectsKey(base, apiKey)) return "inactive";
   throw new Error(`revoke failed (HTTP ${res.status})`);
 }
 

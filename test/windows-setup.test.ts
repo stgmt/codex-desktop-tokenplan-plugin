@@ -158,6 +158,15 @@ function makePending(ctx: Fixture) {
 }
 
 // РИСК: процесс Codex и пути его пакета смоделированы строками; реальные окна и процессы не опрашиваются.
+test("the auto-start sandbox service in session zero does not mean Codex Desktop is open", () => {
+  const root = "C:\\WindowsApps\\OpenAI.Codex_example";
+  const service = { name: "codex-windows-sandbox-service", path: root + "\\app\\resources\\codex-windows-sandbox-service.exe", sessionId: 0 };
+  assert.deepEqual(matchingCodexProcesses(root, [service]), []);
+  assert.deepEqual(matchingCodexProcesses(root, [service, { name: "Codex", path: root + "\\app\\Codex.exe", sessionId: 1 }]), ["Codex"]);
+  assert.deepEqual(matchingCodexProcesses(root, [{ ...service, sessionId: 1 }]), [service.name]);
+  assert.deepEqual(matchingCodexProcesses(root, [{ ...service, path: root + "\\app\\other.exe" }]), [service.name]);
+});
+
 test("only ChatGPT.exe and Codex.exe inside OpenAI.Codex count as running Codex", () => {
   const packageRoot = "C:\\Program Files\\WindowsApps\\OpenAI.Codex_1.0.0.0_x64__abc";
   const foreign = "C:\\Users\\owner\\AppData\\Local\\Programs\\ChatGPT\\ChatGPT.exe";
@@ -441,9 +450,84 @@ test("a failed journal commit after configuration must not downgrade files under
   assert.deepEqual(readdirSync(ctx.root).filter(name => name.startsWith(".rollback-")), []);
 });
 
-// РИСК: берём снимок журнала при входе и возвращаем его, как после
-// остановки процесса. Регистрация и ответ браузера смоделированы.
-test("interrupted first browser login is not treated as an already connected user on retry or removal", t => {
+function firstInstall(t: TestContext) {
+  const ctx = fixture(t);
+  unlinkSync(ctx.marker);
+  put(ctx.root, ctx.newFiles);
+  const commands: string[][] = [];
+  const run = ctx.io.runCodex;
+  let registered = false;
+  ctx.io.runCodex = args => {
+    commands.push(args);
+    if (args[0] === "marketplace") {
+      if (args[1] === "list" && !registered) return JSON.stringify({ marketplaces: [] });
+      if (args[1] !== "list") registered = args[1] === "add";
+    }
+    return run(args);
+  };
+  return { ctx, commands };
+}
+
+// РИСК: воспроизводим состояние файлов после прерывания CLI. Сам CLI
+// с прерыванием после замены профиля проверяется в integration.test.ts.
+test("first install retains the journal if the CLI exits after writing the credential or profile", t => {
+  for (const step of ["credential", "profile", "reused-key"]) {
+    const { ctx, commands } = firstInstall(t);
+    const key = join(ctx.home, "tokenplan/credential.json");
+    const profile = join(ctx.home, "tokenplan.config.toml");
+    if (step === "reused-key") put(ctx.home, { "tokenplan/credential.json": "fixture" });
+    writeFileSync(profile, "original");
+    ctx.io.configure = () => {
+      put(ctx.home, { "tokenplan/credential.json": "fixture" });
+      if (step !== "credential") put(ctx.home, {
+        "tokenplan.config.toml.bak": "original", "tokenplan.config.toml": "prepared",
+      });
+      return 86;
+    };
+    assert.equal(main(["install", ctx.stage], options(ctx, ctx.root)), 1);
+    assert.ok(existsSync(ctx.marker), `lost installation record after ${step}`);
+    assert.equal(readMarker(ctx).phase, "connecting");
+    assert.match(ctx.calls.errors[0]!, /тот же установщик/);
+    assert.throws(() => runSetup(["uninstall"], options(ctx, ctx.root)), /перед удалением/);
+    assert.ok(!commands.some(args => args.includes("remove")));
+    assert.equal(readFileSync(key, "utf8"), "fixture");
+    assert.equal(readFileSync(profile, "utf8"), step === "credential" ? "original" : "prepared");
+    ctx.io.configure = (action, { connected }) => {
+      ctx.calls.configure.push(action);
+      if (action === "install") {
+        assert.equal(connected, false);
+        if (step === "credential") writeFileSync(`${profile}.bak`, readFileSync(profile), { flag: "wx" });
+        writeFileSync(profile, "active");
+      } else {
+        assert.equal(connected, true);
+        writeFileSync(key, "revoked");
+      }
+      return 0;
+    };
+    assert.equal(runSetup(["upgrade", ctx.root], options(ctx, ctx.stage)), 0);
+    assert.equal(readMarker(ctx).phase, "active");
+    assert.equal(runSetup(["uninstall"], options(ctx, ctx.root)), 0);
+    assert.deepEqual(ctx.calls.configure, ["install", "uninstall"]);
+    assert.equal(readFileSync(profile, "utf8"), "original");
+    assert.ok(!existsSync(key) && !existsSync(ctx.marker));
+  }
+});
+
+// РИСК: отклонённый вход до записи файлов моделируется кодом завершения CLI.
+test("first install still rolls back rejected login without changing a preexisting profile", t => {
+  const { ctx, commands } = firstInstall(t);
+  put(ctx.home, { "tokenplan.config.toml": "original", "tokenplan/credential.json": "existing" });
+  ctx.io.configure = () => 21;
+  assert.equal(main(["install", ctx.stage], options(ctx, ctx.root)), 21);
+  assert.ok(!existsSync(ctx.marker));
+  assert.deepEqual(commands.slice(-2), [["remove", SELECTOR], ["marketplace", "remove", "tokenplan"]]);
+  assert.equal(readFileSync(join(ctx.home, "tokenplan.config.toml"), "utf8"), "original");
+  assert.equal(readFileSync(join(ctx.home, "tokenplan/credential.json"), "utf8"), "existing");
+});
+
+// РИСК: возвращаем снимок журнала для случая остановки самого установщика
+// до выдачи ключа. Установка с ошибкой дочернего CLI проверяется отдельно.
+test("interrupted setup before a browser reply can be retried or removed", t => {
   const ctx = fixture(t);
   unlinkSync(ctx.marker);
   put(ctx.root, ctx.newFiles);

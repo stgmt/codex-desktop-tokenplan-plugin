@@ -10,8 +10,13 @@ if (basename(process.argv[1]) === "cli.js" && process.argv[2] === "install") {
   assert.equal(process.env.TOKENPLAN_NO_SHIM, "1");
   assert.equal(process.env.TOKENPLAN_NO_HUD, "1");
   const profile = join(process.env.CODEX_HOME, "tokenplan.config.toml");
+  const beforeProfile = process.env.TEST_STOP_AFTER_BACKUP === "1";
   const rename = fs.rename;
   fs.rename = async (source, target) => {
+    if (beforeProfile && target === profile) {
+      await fs.access(profile + ".bak");
+      process.exit(86);
+    }
     await rename(source, target);
     if (target === profile) process.exit(86);
   };

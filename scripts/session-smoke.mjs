@@ -16,6 +16,10 @@ const binary = process.env.TOKENPLAN_REAL_CODEX_EXE;
 assert.ok(binary, "Set TOKENPLAN_REAL_CODEX_EXE to the native Codex executable");
 const root = resolve(import.meta.dirname, "..");
 const home = mkdtempSync(join(tmpdir(), "tokenplan-thread-"));
+// Background marketplace git ls-remote processes can outlive app-server and
+// hold its working directory open on Windows. The fixture only uses local files.
+const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home,
+  CODEX_HOME: home, NO_PROXY: "127.0.0.1", GIT_ALLOW_PROTOCOL: "file" };
 const shim = join(home, process.platform === "win32" ? "shim.exe" : "shim");
 const model = "deepseek-flash";
 const calls = [];
@@ -59,8 +63,7 @@ const server = createServer(async (req, res) => {
 async function chat(previous, fork = false) {
   const proc = spawn(shim, ["app-server", "--listen", "stdio://"], {
     cwd: home, stdio: ["pipe", "pipe", "ignore"], timeout: 45000,
-    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home,
-      CODEX_HOME: home, TOKENPLAN_REAL_CODEX_EXE: resolve(binary), NO_PROXY: "127.0.0.1" },
+    env: { ...env, TOKENPLAN_REAL_CODEX_EXE: resolve(binary) },
   });
   const closed = once(proc, "close");
   const lines = createInterface({ input: proc.stdout })[Symbol.asyncIterator]();
@@ -103,8 +106,14 @@ async function chat(previous, fork = false) {
     assert.equal(result.model, model);
     const threadId = result.thread.id;
     send("turn/start", { threadId, input: [{ type: "text", text: "One test subagent. Reply OK." }] }, 3);
-    const done = await wait((m) => m.method === "turn/completed" && m.params.threadId === threadId);
+    let reply;
+    const done = await wait((m) => {
+      if (m.params?.threadId !== threadId) return false;
+      if (m.method === "item/completed" && m.params.item?.type === "agentMessage") reply = m.params.item.text;
+      return m.method === "turn/completed";
+    });
     assert.equal(done.params.turn.status, "completed");
+    assert.equal(reply, "OK", "Codex did not deliver the fixture reply to this thread");
     completed = true;
     return threadId;
   } finally {
@@ -151,8 +160,7 @@ try {
   const command = spawn(resolve(binary), ["exec", "-p", "tokenplan", "-m", model, "--ephemeral",
     "--skip-git-repo-check", "--sandbox", "read-only", "Reply OK."], {
     cwd: home, stdio: "ignore", timeout: 30000,
-    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home,
-      CODEX_HOME: home, NO_PROXY: "127.0.0.1" },
+    env,
   });
   const [code] = await once(command, "close");
   assert.equal(code, 0, "CLI profile execution failed");
@@ -163,6 +171,6 @@ try {
   server.closeAllConnections();
   // Windows can briefly retain handles to the profile after Codex exits.
   // Failure to remove the directory still fails the test.
-  await rm(home, { recursive: true, maxRetries: 8, retryDelay: 150 });
+  await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
 }
-console.log("PASS native app-server, CLI profile, plugin auth, child, resume, fork, new thread and cleanup. Requests:", calls.length);
+console.log("PASS native app-server, CLI profile, plugin auth, child, resume, fork, new thread, replies and cleanup. Requests:", calls.length);

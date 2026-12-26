@@ -24,7 +24,10 @@ export function matchingCodexProcesses(packageRoot, processes) {
   const names = [];
   for (const entry of Array.isArray(processes) ? processes : []) {
     if (!entry || typeof entry.name !== 'string' || typeof entry.path !== 'string') continue;
-    if (!normalize(entry.path).startsWith(`${root}\\`)) continue;
+    const path = normalize(entry.path);
+    if (!path.startsWith(`${root}\\`)) continue;
+    // This Windows service starts before login and remains after Desktop exits.
+    if (entry.sessionId === 0 && path === `${root}\\app\\resources\\codex-windows-sandbox-service.exe`) continue;
     const name = entry.name.replace(/\.exe$/i, '').replace(/[^0-9A-Za-z._-]/g, '').slice(0, 40);
     if (name && !names.includes(name)) names.push(name);
   }
@@ -49,14 +52,14 @@ function defaultListProcesses(env, packageRoot) {
   const command = [
     '[Console]::OutputEncoding=[Text.Encoding]::UTF8;',
     "$root = [IO.Path]::GetFullPath($env:TOKENPLAN_CODEX_PACKAGE_ROOT).TrimEnd([char]92) + [char]92;",
-    'Get-Process | ForEach-Object { try { $p = $_.Path; if ($p -and $p.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { $_.ProcessName + [char]9 + $p } } catch {} }',
+    'Get-Process | ForEach-Object { try { $p = $_.Path; if ($p -and $p.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { $_.ProcessName + [char]9 + $_.SessionId + [char]9 + $p } } catch {} }',
   ].join(' ');
   let output;
   try { output = ps(env, command, { TOKENPLAN_CODEX_PACKAGE_ROOT: packageRoot }); }
   catch { throw Error('Не удалось проверить запущенные приложения Codex Desktop. Закройте Codex Desktop полностью и повторите установку или обновление.'); }
   return output.split(/\r?\n/).flatMap(line => {
-    const tab = line.indexOf('\t');
-    return tab > 0 ? [{ name: line.slice(0, tab).trim(), path: line.slice(tab + 1).trim() }] : [];
+    const [name, session, path] = line.split('\t');
+    return name && path ? [{ name, sessionId: Number.parseInt(session, 10), path }] : [];
   });
 }
 function safeMessage(error) {
@@ -318,7 +321,8 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
     } catch { throw Error(`Codex Desktop не завершил операцию с плагином. ${retry}`); }
   };
   const rawConfigure = io.configure ?? ((name, info) => spawnSync(info.runtime, [info.cli, name], {
-    stdio: 'inherit', windowsHide: true, env: { ...env, TOKENPLAN_REQUIRE_PROFILE: connected ? '1' : '0' },
+    stdio: 'inherit', windowsHide: true, env: { ...env, TOKENPLAN_REQUIRE_PROFILE: connected ? '1' : '0',
+      TOKENPLAN_RESUME_LOGIN: hasRecord && state.phase === 'connecting' && name === 'install' ? '1' : '0' },
   }).status);
   function configure(name) {
     let status;
@@ -529,15 +533,22 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
       }
       writeFileSync(marker, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
     }
-    let createdMarket = false;
+    let createdMarket = false, beforeLogin;
     try {
       if (!market) {
         run('marketplace', 'add', root);
         createdMarket = true;
       }
       register(pluginVersion(stage));
+      if (!connected) {
+        beforeLogin = ['tokenplan/credential.json', 'tokenplan.config.toml', 'config.toml']
+          .map(name => join(home, name)).map(path => ({ path, original: hash(path) }));
+      }
       configure('install');
     } catch (error) {
+      // The CLI can exit between atomic writes without running its undo.
+      // Keep the connecting journal and registration for the same installer.
+      if (beforeLogin?.some(({ path, original }) => hash(path) !== original)) throw Error(retrySame);
       if (!connected) save(createdMarket ? (added ? 'plugin' : 'market') : 'files');
       if (createdMarket) {
         if (added) {

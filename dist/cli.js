@@ -66,7 +66,8 @@ async function readCredential(path) {
       api_key: parsed.api_key,
       token_id: normalizeTokenId(parsed.token_id),
       device_label: typeof parsed.device_label === "string" ? parsed.device_label : null,
-      gateway_base: typeof parsed.gateway_base === "string" ? parsed.gateway_base : ""
+      gateway_base: typeof parsed.gateway_base === "string" ? parsed.gateway_base : "",
+      ...typeof parsed.pending_profile_backup === "string" && { pending_profile_backup: parsed.pending_profile_backup }
     };
   } catch {
     return null;
@@ -482,14 +483,18 @@ async function pollDeviceToken(apiBase, start) {
   }
   throw new Error("timed out waiting for browser approval (device code expired); run install again");
 }
+var DeviceKeyDenied = class extends Error {
+};
 async function fetchModels(gatewayBase, apiKey, timeoutMs = 15e3) {
   const res = await fetchWithTimeout(`${trimSlash(gatewayBase)}/models`, {
     headers: { authorization: `Bearer ${apiKey}`, accept: "application/json", "user-agent": USER_AGENT }
   }, timeoutMs);
-  const text = await res.text();
   if (res.status === 401 || res.status === 403) {
-    throw new Error(`key validation failed: the gateway rejected the key (HTTP ${res.status})`);
+    const message = `key validation failed: the gateway rejected the key (HTTP ${res.status})`;
+    if (tokenDenied(res.status, await deviceReply(res))) throw new DeviceKeyDenied(message);
+    throw new Error(message);
   }
+  const text = await res.text();
   if (!res.ok) throw new Error(`GET /models failed: ${errorMessage(res.status, text)} (${res.status})`);
   const payload = JSON.parse(text);
   const catalog = toCodexCatalog(payload);
@@ -509,6 +514,11 @@ function tokenDenied(status, reply) {
   const error = reply?.error;
   return status === 401 && error?.type === "new_api_error" && error.code === "" && typeof error.message === "string" && error.message.trim().length > 0;
 }
+async function usageRejectsKey(apiBase, apiKey) {
+  const headers = { authorization: `Bearer ${apiKey}`, "user-agent": USER_AGENT, accept: "application/json" };
+  const check = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/usage`, { headers, cache: "no-store" }, 15e3);
+  return tokenDenied(check.status, await deviceReply(check));
+}
 async function revokeDevice(apiBase, apiKey, tokenId, options = {}) {
   const base = trimSlash(apiBase);
   const headers = { authorization: `Bearer ${apiKey}`, "user-agent": USER_AGENT, accept: "application/json" };
@@ -518,10 +528,7 @@ async function revokeDevice(apiBase, apiKey, tokenId, options = {}) {
   }, 15e3);
   const reply = await deviceReply(res);
   if (res.status === 200 && reply?.revoked === true) return "revoked";
-  if (options.confirmInactive && tokenDenied(res.status, reply)) {
-    const check = await fetchWithTimeout(`${base}/api/client/usage`, { headers, cache: "no-store" }, 15e3);
-    if (tokenDenied(check.status, await deviceReply(check))) return "inactive";
-  }
+  if (options.confirmInactive && tokenDenied(res.status, reply) && await usageRejectsKey(base, apiKey)) return "inactive";
   throw new Error(`revoke failed (HTTP ${res.status})`);
 }
 function windowOf(value) {
@@ -1978,9 +1985,11 @@ async function install(options, config) {
   const p = pathsFor(options.codexHome);
   const savedLogin = await readCredential(p.credential);
   const desktopBak = join3(options.codexHome, "config.toml.bak-tokenplan");
-  const managed = existsSync(p.profile) && isManaged(await readFile4(p.profile, "utf8"));
+  const existingText = existsSync(p.profile) ? await readFile4(p.profile, "utf8") : null;
+  const managed = existingText !== null && isManaged(existingText);
   const savedBackup = managed ? await verifiedBackup(p) : null;
-  if (!managed && (existsSync(p.profileBak) || existsSync(desktopBak))) {
+  const resumeBackup = !managed && existsSync(p.profileBak) && existingText !== null && savedLogin?.pending_profile_backup === backupStamp(existingText);
+  if (!managed && (existsSync(p.profileBak) && !resumeBackup || existsSync(desktopBak))) {
     throw new Error("\u0423\u0436\u0435 \u0441\u0443\u0449\u0435\u0441\u0442\u0432\u0443\u0435\u0442 \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A Codex. \u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u0435 \u0435\u0451 \u043E\u0442\u0434\u0435\u043B\u044C\u043D\u043E \u043F\u0435\u0440\u0435\u0434 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u043E\u0439.");
   }
   if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1" && (!savedLogin || !managed)) {
@@ -1989,7 +1998,7 @@ async function install(options, config) {
   if (savedLogin && savedLogin.gateway_base !== config.gatewayBase) {
     throw new Error("Gateway changed. Disconnect the previous Tokenplan profile before changing servers.");
   }
-  const loginResult = savedLogin && !options.paste ? { apiKey: savedLogin.api_key, tokenId: savedLogin.token_id, deviceLabel: savedLogin.device_label, justIssued: false } : await login(options, config);
+  let loginResult = savedLogin && !options.paste ? { apiKey: savedLogin.api_key, tokenId: savedLogin.token_id, deviceLabel: savedLogin.device_label, justIssued: false } : await login(options, config);
   let models;
   const undo = [];
   async function replace(path, change) {
@@ -2003,14 +2012,22 @@ async function install(options, config) {
   let promptNote = "";
   let hudNote = "";
   try {
-    models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
+    try {
+      models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
+    } catch (error) {
+      if (!(error instanceof DeviceKeyDenied) || process.env.TOKENPLAN_RESUME_LOGIN !== "1" || process.env.TOKENPLAN_REQUIRE_PROFILE === "1" || !savedLogin?.token_id || options.paste || !await usageRejectsKey(effectiveApiBase(savedLogin, config.apiBase), savedLogin.api_key)) throw error;
+      loginResult = await login(options, config);
+      models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
+    }
     if (options.paste && savedLogin?.token_id) {
       throw new Error("Disconnect the linked Tokenplan device before replacing it with a pasted key.");
     }
     const desktopPath = join3(options.codexHome, "config.toml");
     const desktopText = existsSync(desktopPath) ? await readFile4(desktopPath, "utf8") : null;
     const desktopExisting = desktopText?.trim() ? parseProfile(desktopText) : {};
-    const existingText = existsSync(p.profile) ? await readFile4(p.profile, "utf8") : null;
+    if ((existsSync(p.profile) ? await readFile4(p.profile, "utf8") : null) !== existingText) {
+      throw new Error("\u041F\u0440\u043E\u0444\u0438\u043B\u044C Codex \u0438\u0437\u043C\u0435\u043D\u0438\u043B\u0441\u044F \u0432\u043E \u0432\u0440\u0435\u043C\u044F \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F. \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u0435 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0443.");
+    }
     const existing = existingText?.trim() ? parseProfile(existingText) : {};
     const profileOptions = {
       baseUrl: config.gatewayBase,
@@ -2034,21 +2051,27 @@ ${stamp}
 ` : profileText;
     const resuming = staged !== profileText && existingText === staged;
     if (managed && !resuming) checkDesktopProvider(desktopExisting, existing, config.gatewayBase, "install");
-    await replace(p.credential, () => writeCredential(p.credential, {
+    const credential = {
       version: 1,
       api_key: loginResult.apiKey,
       token_id: loginResult.tokenId,
       device_label: loginResult.deviceLabel,
       gateway_base: config.gatewayBase
-    }));
+    };
+    const needsBackup = existingText !== null && !managed;
+    await replace(p.credential, () => writeCredential(p.credential, needsBackup ? { ...credential, pending_profile_backup: stamp } : credential));
     const catalogText = `${JSON.stringify(models.catalog, null, 2)}
 `;
     await replace(p.catalog, () => writeAtomic(p.catalog, catalogText));
     console.log(`${p.catalog}: ${models.catalog.models.length} models`);
-    if (existingText !== null && !isManaged(existingText) && !existsSync(p.profileBak)) {
+    if (needsBackup && !resumeBackup) {
       await replace(p.profileBak, () => writeFile2(p.profileBak, existingText, { flag: "wx", mode: 384 }));
     }
+    if (resumeBackup && (!(await lstat(p.profileBak)).isFile() || !(await readFile4(p.profileBak)).equals(Buffer.from(existingText)))) {
+      throw new Error("\u041A\u043E\u043F\u0438\u044F \u043F\u0440\u043E\u0444\u0438\u043B\u044F \u0438\u0437\u043C\u0435\u043D\u0438\u043B\u0430\u0441\u044C \u0432\u043E \u0432\u0440\u0435\u043C\u044F \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0435\u0451 \u043F\u0435\u0440\u0435\u0434 \u043F\u043E\u0432\u0442\u043E\u0440\u043E\u043C.");
+    }
     await replace(p.profile, () => writeAtomic(p.profile, staged));
+    if (needsBackup) await writeCredential(p.credential, credential);
     if (initial) {
       if (resuming && existsSync(desktopBak)) {
         if (await readFile4(desktopBak, "utf8") !== desktopText) throw Error("\u041A\u043E\u043F\u0438\u044F \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A Codex \u043D\u0435 \u0441\u043E\u0432\u043F\u0430\u0434\u0430\u0435\u0442 \u0441 \u0438\u0441\u0445\u043E\u0434\u043D\u043E\u0439. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0435\u0451 \u043F\u0435\u0440\u0435\u0434 \u043F\u043E\u0432\u0442\u043E\u0440\u043E\u043C.");
@@ -2178,7 +2201,7 @@ async function uninstall(options, config) {
       confirmInactive: true
     });
     if (status === "inactive") {
-      console.warn("Tokenplan \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0435 \u043F\u0440\u0438\u043D\u0438\u043C\u0430\u0435\u0442 \u043A\u043B\u044E\u0447 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430. \u041F\u0440\u043E\u0434\u043E\u043B\u0436\u0430\u044E \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0435 \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u0435. \u041D\u043E\u0432\u044B\u0439 \u043E\u0442\u0437\u044B\u0432 \u043D\u0430 \u0441\u0435\u0440\u0432\u0435\u0440\u0435 \u043D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D.");
+      console.warn("Tokenplan: \u0441\u0435\u0440\u0432\u0435\u0440 \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0435 \u043F\u0440\u0438\u043D\u0438\u043C\u0430\u0435\u0442 \u043A\u043B\u044E\u0447 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430. \u041B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0435 \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u0435 \u043F\u0440\u043E\u0434\u043E\u043B\u0436\u0438\u0442\u0441\u044F. \u041E\u0442\u0437\u044B\u0432 \u043D\u0430 \u0441\u0435\u0440\u0432\u0435\u0440\u0435 \u043D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0441\u043F\u0438\u0441\u043E\u043A \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0451\u043D\u043D\u044B\u0445 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432.");
     }
     await writeCredential(p.credential, { ...credential, token_id: null });
   }
