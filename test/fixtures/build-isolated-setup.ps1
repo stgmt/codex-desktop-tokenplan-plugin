@@ -28,6 +28,7 @@ $iss = [IO.File]::ReadAllText("$root/scripts/tokenplan.iss")
 $changes = [ordered]@{
   'AppId=Tokenplan.CodexDesktop' = 'AppId=Tokenplan.CodexDesktop.IsolatedTest'
   'Uninstall\Tokenplan.CodexDesktop_is1' = 'Uninstall\Tokenplan.CodexDesktop.IsolatedTest_is1'
+  'Software\Tokenplan.CodexDesktop' = 'Software\Tokenplan.CodexDesktop.IsolatedTest'
   'AppName=Tokenplan для Codex Desktop' = 'AppName=Tokenplan Codex Isolated Test'
   'UninstallDisplayName=Tokenplan для Codex Desktop' = 'UninstallDisplayName=Tokenplan Codex Isolated Test'
   'DefaultDirName={localappdata}\Programs\TokenplanCodex' = 'DefaultDirName={localappdata}\Programs\TokenplanCodexIsolatedTest'

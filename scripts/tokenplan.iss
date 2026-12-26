@@ -31,6 +31,8 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion; Check: InitialCopy
 Source: "..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion; Check: InitialCopy
 [Code]
 const UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Tokenplan.CodexDesktop_is1';
+// Inno recreates its uninstall key on every upgrade, including failed ones.
+const ShortcutKey = 'Software\Tokenplan.CodexDesktop';
 var Connected, Upgrading, CatalogUnavailable, RegistryRestored: Boolean;
     Stage, PriorVersion, FinishHeading, FinishText: String;
 
@@ -138,7 +140,7 @@ begin
     if FileExists(Link) then begin
       // The target may be gone by the time an interrupted uninstall resumes.
       // Never resolve a dangling link or adopt an untracked user shortcut.
-      if not RegQueryStringValue(HKCU, UninstallKey, 'TokenplanShortcutSHA256', Digest) then Exit;
+      if not RegQueryStringValue(HKCU, ShortcutKey, 'TokenplanShortcutSHA256', Digest) then Exit;
       if CompareText(Digest, GetSHA256OfFile(Link)) <> 0 then Exit;
       if Remove then Result := DeleteFile(Link) else Result := True;
     end else if not Remove then begin
@@ -150,7 +152,7 @@ begin
         Target, '--daemon', ExtractFileDir(Target), '', 0, SW_SHOWNORMAL);
       if not FileExists(Link) then Exit;
       Digest := GetSHA256OfFile(Link);
-      Result := RegWriteStringValue(HKCU, UninstallKey, 'TokenplanShortcutSHA256', Digest);
+      Result := RegWriteStringValue(HKCU, ShortcutKey, 'TokenplanShortcutSHA256', Digest);
       if not Result and (CompareText(Digest, GetSHA256OfFile(Link)) = 0) then
         DeleteFile(Link);
     end;
@@ -229,4 +231,6 @@ begin
   if Reason <> '' then
     SuppressibleMsgBox(Reason, mbInformation, MB_OK, IDOK);
   StartMenuEntry(True);
+  RegDeleteValue(HKCU, ShortcutKey, 'TokenplanShortcutSHA256');
+  RegDeleteKeyIfEmpty(HKCU, ShortcutKey);
 end;

@@ -336,6 +336,8 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   const ps = (cmd: string) => execFileSync(shell, ["-NoProfile", "-NonInteractive", "-Command",
     "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; " + cmd], {encoding:"utf8"}).trim();
   const uninstallKey = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Tokenplan.CodexDesktop" + (isolated ? ".IsolatedTest" : "") + "_is1";
+  const shortcutKey = "HKCU:\\Software\\Tokenplan.CodexDesktop" + (isolated ? ".IsolatedTest" : "");
+  assert.equal(ps(`Test-Path -LiteralPath '${shortcutKey}'`), "False", "refusing to overwrite an existing shortcut record");
   assert.equal(ps(`Test-Path -LiteralPath '${uninstallKey}'`), "False", "refusing to overwrite an existing registration");
   // A fresh user profile may not yet have a physical Programs folder.
   const programs = ps("[Environment]::GetFolderPath('Programs','DoNotVerify')");
@@ -447,7 +449,7 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   const firstItem = menuItem();
   assert.equal(firstItem.args, "--daemon");
   const shortcutDigest = () => createHash("sha256").update(readFileSync(menuPath)).digest("hex");
-  const receipt = () => ps(`(Get-ItemProperty -LiteralPath '${uninstallKey}').TokenplanShortcutSHA256`).toLowerCase();
+  const receipt = () => ps(`(Get-ItemProperty -LiteralPath '${shortcutKey}').TokenplanShortcutSHA256`).toLowerCase();
   assert.equal(receipt(), shortcutDigest(), "installer did not record its own shortcut");
   assert.ok(realpathSync.native(firstItem.path).toLowerCase() === realpathSync.native(hudTarget).toLowerCase(),
     "Start menu shortcut points outside the installed HUD");
@@ -642,6 +644,7 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   }
   await uninstallSetup();
   assert.ok(!existsSync(menuPath), "uninstaller left its own Start menu entry behind");
+  assert.equal(ps(`Test-Path -LiteralPath '${shortcutKey}'`), "False");
   assert.equal(ps(`Test-Path -LiteralPath '${uninstallKey}'`), "False");
   assert.equal(readFileSync(personal, "utf8"), "not installed by Tokenplan");
   assert.ok(!existsSync(added));
@@ -661,6 +664,7 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   try {
     await uninstallSetup();
     assert.ok(readFileSync(menuPath).equals(edited), "uninstaller deleted a user replacement");
+    assert.equal(ps(`Test-Path -LiteralPath '${shortcutKey}'`), "False");
   } finally {
     if (existsSync(menuPath) && readFileSync(menuPath).equals(edited)) rmSync(menuPath);
   }
