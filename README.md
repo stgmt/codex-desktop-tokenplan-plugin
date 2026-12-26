@@ -37,7 +37,7 @@
 - **Обновить:** полностью выйдите из Codex и запустите новый установщик для того же
   пользователя и профиля. Удалять прежнюю версию не нужно. Действующее подключение
   используется повторно. Плагин не устанавливает обновления автоматически.
-- **Обновление прервалось:** закройте Codex и повторно запустите установщик.
+- **Вход или обновление прервались:** закройте Codex и повторно запустите тот же установщик.
   Если мастер сообщает о незавершённом восстановлении, не удаляйте папку приложения
   или резервные копии. Если ошибка повторяется, сообщите поддержке текст ошибки и время.
 - **Код 21:** Tokenplan не вернул ни одной доступной модели. Подтверждение входа в браузере
@@ -45,6 +45,11 @@
 - **Удалить:** закройте Codex, подключитесь к интернету и выберите **Параметры → Приложения →
   Установленные приложения → Tokenplan для Codex Desktop → Удалить**. Если отзыв устройства
   не подтверждён, повторите удаление позже. Не стирайте файлы вручную.
+
+Если в списке есть только модели ChatGPT, проверьте доступ к Tokenplan и откройте
+список снова через минуту. Плагин добавляет модели, только когда получил каталог
+подписки и полный список Codex. Если Codex вернул лишь часть списка, плагин не
+может исключить совпадение имён и оставляет выбор моделей без изменений.
 
 ## Сессия Codex
 
@@ -223,6 +228,9 @@ npm test
 ```
 
 `npm run build -- --cli-only` rebuilds JavaScript only. It is not a Windows
-delivery check. The installer and picker integration tests use a dedicated
-Windows VM and an isolated `CODEX_HOME`. They use a loopback gateway and do
-not establish access to a real subscription or prove the pill is visible.
+delivery check. Windows CI uses a real Codex CLI, a local test server and an
+isolated `CODEX_HOME` to register the published RC package, roll back a failed
+update, update in place and uninstall. It also checks that the installer refuses
+to proceed without Codex Desktop. These checks do not prove that the Windows
+wizard, sign-in or usage panel works in Desktop. Run the separate Windows VM
+tests and verify the actual subscription and visible panel before release.

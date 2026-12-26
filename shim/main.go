@@ -106,11 +106,35 @@ func codexHome() string {
 }
 
 type tpModel struct {
-	Slug        string
-	DisplayName string
-	Description string
-	Efforts     []string
-	Modalities  []string
+	Slug          string   `json:"slug"`
+	DisplayName   string   `json:"display_name"`
+	Description   string   `json:"description"`
+	Modalities    []string `json:"input_modalities"`
+	DefaultEffort string   `json:"default_reasoning_level"`
+	Efforts       []struct {
+		Effort      string `json:"effort"`
+		Description string `json:"description"`
+	} `json:"supported_reasoning_levels"`
+}
+
+// Match Codex's ModelInfo -> ModelPreset -> v2.Model conversion. A native
+// model is not a template: its upgrades, access programs and tiers are its own.
+func (m tpModel) pickerEntry() map[string]any {
+	levels := make([]map[string]string, 0, len(m.Efforts))
+	for _, level := range m.Efforts {
+		levels = append(levels, map[string]string{"reasoningEffort": level.Effort, "description": level.Description})
+	}
+	if m.DefaultEffort == "" {
+		m.DefaultEffort = "none"
+	}
+	return map[string]any{
+		"model": m.Slug, "id": m.Slug, "displayName": m.DisplayName, "description": m.Description,
+		"inputModalities": append([]string{}, m.Modalities...), "hidden": false, "isDefault": false,
+		"supportedReasoningEfforts": levels, "defaultReasoningEffort": m.DefaultEffort,
+		"upgrade": nil, "upgradeInfo": nil, "availabilityNux": nil, "modelSpecialty": nil,
+		"multiAgentVersion": nil, "supportsPersonality": false, "availableAccessPrograms": nil,
+		"additionalSpeedTiers": []string{}, "serviceTiers": []any{}, "defaultServiceTier": nil,
+	}
 }
 
 type catalogSource struct {
@@ -148,16 +172,7 @@ func (s *catalogSource) isAdded(slug string) bool {
 
 func parseCatalog(raw []byte) ([]tpModel, error) {
 	var catalog struct {
-		Models []struct {
-			Slug                     string `json:"slug"`
-			DisplayName              string `json:"display_name"`
-			Description              string `json:"description"`
-			DefaultReasoningLevel    string `json:"default_reasoning_level"`
-			SupportedReasoningLevels []struct {
-				Effort string `json:"effort"`
-			} `json:"supported_reasoning_levels"`
-			InputModalities []string `json:"input_modalities"`
-		} `json:"models"`
+		Models []tpModel `json:"models"`
 	}
 	if err := json.Unmarshal(raw, &catalog); err != nil {
 		return nil, err
@@ -167,11 +182,7 @@ func parseCatalog(raw []byte) ([]tpModel, error) {
 		if m.Slug == "" {
 			continue
 		}
-		tm := tpModel{Slug: m.Slug, DisplayName: m.DisplayName, Description: m.Description, Modalities: m.InputModalities}
-		for _, l := range m.SupportedReasoningLevels {
-			tm.Efforts = append(tm.Efforts, l.Effort)
-		}
-		out = append(out, tm)
+		out = append(out, m)
 	}
 	return out, nil
 }
@@ -622,71 +633,31 @@ func serverLine(line []byte, catalog *catalogSource, pending map[string]bool, mu
 	// We can only exclude native slug collisions with a complete list. A
 	// continuation can also end with nextCursor:null, so check both cursors.
 	var result map[string]json.RawMessage
-	var data []map[string]json.RawMessage
+	var data []json.RawMessage
 	if !mergeable || json.Unmarshal(msg.Result, &result) != nil ||
 		(result["nextCursor"] != nil && string(result["nextCursor"]) != "null") ||
 		json.Unmarshal(result["data"], &data) != nil || len(data) == 0 {
 		catalog.setAdded(nil)
 		return line
 	}
-	models := catalog.get()
-	if len(models) == 0 {
-		catalog.setAdded(nil)
-		return line
-	}
 	existing := map[string]bool{}
 	for _, item := range data {
-		for _, field := range []string{"model", "id", "slug"} {
-			if raw, ok := item[field]; ok {
-				var s string
-				if json.Unmarshal(raw, &s) == nil {
-					existing[s] = true
-				}
-			}
+		var native struct{ Model, ID, Slug string }
+		if json.Unmarshal(item, &native) != nil || (native.Model == "" && native.ID == "" && native.Slug == "") {
+			catalog.setAdded(nil)
+			return line
 		}
+		existing[native.Model], existing[native.ID], existing[native.Slug] = true, true, true
 	}
-	template := data[0]
 	addedSet := map[string]bool{}
-	for _, m := range models {
+	for _, m := range catalog.get() {
 		if existing[m.Slug] || addedSet[m.Slug] {
 			continue
 		}
-		item := map[string]json.RawMessage{}
-		for k, v := range template {
-			item[k] = v
-		}
-		setStr := func(field, value string) {
-			if _, ok := item[field]; ok && value != "" {
-				b, _ := json.Marshal(value)
-				item[field] = b
-			}
-		}
-		setStr("model", m.Slug)
-		setStr("id", m.Slug)
-		setStr("slug", m.Slug)
-		setStr("displayName", m.DisplayName)
-		setStr("display_name", m.DisplayName)
-		setStr("description", m.Description)
-		if raw, ok := item["isDefault"]; ok && string(raw) == "true" {
-			item["isDefault"] = json.RawMessage("false")
-		}
-		if _, ok := item["supportedReasoningEfforts"]; ok && len(m.Efforts) > 0 {
-			type level struct {
-				ReasoningEffort string `json:"reasoningEffort"`
-				Description     string `json:"description"`
-			}
-			levels := make([]level, 0, len(m.Efforts))
-			for _, e := range m.Efforts {
-				levels = append(levels, level{ReasoningEffort: e})
-			}
-			if b, err := json.Marshal(levels); err == nil {
-				item["supportedReasoningEfforts"] = b
-			}
-		}
-		if _, ok := item["inputModalities"]; ok && len(m.Modalities) > 0 {
-			if b, err := json.Marshal(m.Modalities); err == nil {
-				item["inputModalities"] = b
-			}
+		item, err := json.Marshal(m.pickerEntry())
+		if err != nil {
+			catalog.setAdded(nil)
+			return line
 		}
 		data = append(data, item)
 		addedSet[m.Slug] = true

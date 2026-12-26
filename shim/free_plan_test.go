@@ -94,6 +94,38 @@ func TestPickerPreservesNativeMetadataAndAvoidsDuplicateEntries(t *testing.T) {
 	}
 }
 
+func TestPickerDoesNotCopyNativeModelSettingsToTokenplan(t *testing.T) {
+	// РИСК: проверяем протокол с локальным каталогом, не отрисовку в Desktop.
+	catalogGateway(t, `{"models":[
+		{"slug":"reason","display_name":"Reason","description":"Tokenplan model","default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low","description":"Fast"}],"input_modalities":["text"]},
+		{"slug":"plain","display_name":"Plain","default_reasoning_level":null,"supported_reasoning_levels":[],"input_modalities":["text","image"]}
+	]}`)
+	line := []byte(`{"id":1,"result":{"data":[{"id":"native","model":"native","displayName":"Native","hidden":true,"upgrade":"paid","isDefault":true,"defaultServiceTier":"priority","serviceTiers":[{"id":"priority"}],"defaultReasoningEffort":"xhigh","supportedReasoningEfforts":[{"reasoningEffort":"xhigh","description":"Deep"}],"inputModalities":["text","image"],"experimentalNativeField":true}]}}`)
+	out := serverLine(line, &catalogSource{}, map[string]bool{"1": true}, &sync.Mutex{})
+	var response struct {
+		Result struct{ Data []map[string]json.RawMessage }
+	}
+	if json.Unmarshal(out, &response) != nil || len(response.Result.Data) != 3 {
+		t.Fatalf("bad model list: %s", out)
+	}
+	data := response.Result.Data
+	if string(data[0]["experimentalNativeField"]) != "true" || string(data[0]["defaultServiceTier"]) != `"priority"` {
+		t.Fatal("native model changed")
+	}
+	for i, m := range data[1:] {
+		if m["experimentalNativeField"] != nil || string(m["hidden"]) != "false" || string(m["isDefault"]) != "false" || string(m["upgrade"]) != "null" || string(m["serviceTiers"]) != "[]" || string(m["defaultServiceTier"]) != "null" {
+			t.Errorf("unexpected native capabilities for model %d: %s", i, m)
+		}
+	}
+	var levels []struct{ ReasoningEffort, Description string }
+	if json.Unmarshal(data[1]["supportedReasoningEfforts"], &levels) != nil || len(levels) != 1 || levels[0].ReasoningEffort != "low" || levels[0].Description != "Fast" || string(data[1]["defaultReasoningEffort"]) != `"low"` || string(data[1]["inputModalities"]) != `["text"]` {
+		t.Errorf("wrong capabilities for reason: %s", data[1])
+	}
+	if string(data[2]["defaultReasoningEffort"]) != `"none"` || string(data[2]["supportedReasoningEfforts"]) != "[]" || string(data[2]["inputModalities"]) != `["text","image"]` {
+		t.Errorf("wrong capabilities for plain: %s", data[2])
+	}
+}
+
 func TestPickerDoesNotRouteAcrossIncompleteNativePages(t *testing.T) {
 	// РИСК: страницы и локальный ответ повторяют форму JSON-RPC, не запускают Desktop.
 	catalogGateway(t, `{"models":[{"slug":"second-native"},{"slug":"tp"}]}`)

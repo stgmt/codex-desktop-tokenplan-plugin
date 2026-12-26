@@ -24,7 +24,9 @@ let expectedUA;
 const server = createServer(async (req, res) => {
   if (req.url.startsWith("/v1/codex/models")) {
     res.writeHead(200, { "content-type": "application/json" });
-    return res.end(JSON.stringify({ models: [{ slug: model, display_name: model }] }));
+    return res.end(JSON.stringify({ models: [{ slug: model, display_name: model, description: "Test model",
+      input_modalities: ["text"], default_reasoning_level: "low",
+      supported_reasoning_levels: [{ effort: "low", description: "Fast" }] }] }));
   }
   if (req.url !== "/v1/responses" || req.headers.authorization !== "Bearer local-fixture") {
     res.writeHead(404);
@@ -84,6 +86,12 @@ async function chat(previous, fork = false) {
       send("model/list", {}, 4);
       const { data } = (await wait((m) => m.id === 4)).result;
       assert.equal(data.filter(m => m.model === model && m.isDefault === false).length, 1, "Tokenplan model missing from picker");
+      const offered = data.find(m => m.model === model);
+      assert.equal(offered.defaultReasoningEffort, "low");
+      assert.deepEqual(offered.supportedReasoningEfforts, [{ reasoningEffort: "low", description: "Fast" }]);
+      assert.deepEqual(offered.inputModalities, ["text"]);
+      assert.deepEqual(offered.serviceTiers, []);
+      assert.equal(offered.hidden, false);
       assert.ok(data.some(m => m.model !== model && m.isDefault), "Native default lost");
     }
     send(fork ? "thread/fork" : previous ? "thread/resume" : "thread/start", {

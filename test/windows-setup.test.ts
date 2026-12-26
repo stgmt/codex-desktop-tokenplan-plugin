@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -387,6 +387,68 @@ test("upgrade configures the copied plugin using the installed runtime rather th
   };
   assert.equal(runSetup(["upgrade", ctx.root], options(ctx, ctx.stage)), 0);
   assert.deepEqual(observed, { root: ctx.root, cli: ctx.cliFile, runtime: join(ctx.root, "runtime", "node.exe"), connected: true });
+});
+
+// РИСК: временная блокировка записи журнала смоделирована каталогом,
+// а изменения профиля — одним файлом вместо запуска Codex Desktop.
+test("a failed journal commit after configuration must not downgrade files underneath an updated profile", t => {
+  const ctx = fixture(t);
+  const held = join(ctx.base, "held.json"), profile = join(ctx.home, "profile-version");
+  ctx.io.configure = () => {
+    writeFileSync(profile, readFileSync(ctx.cliFile));
+    renameSync(ctx.marker, held);
+    mkdirSync(ctx.marker);
+    return 0;
+  };
+  assert.equal(main(["upgrade", ctx.root], options(ctx, ctx.stage)), 1);
+  rmSync(ctx.marker, { recursive: true });
+  renameSync(held, ctx.marker);
+  assert.equal(readFileSync(ctx.cliFile, "utf8"), readFileSync(profile, "utf8"));
+  assert.deepEqual(ctx.calls.registrations, ["1.1.0"]);
+  assert.doesNotMatch(ctx.calls.errors[0]!, /предыдущая версия Tokenplan восстановлена/i);
+  assert.throws(() => runSetup(["uninstall"], options(ctx, ctx.root)), /Обновление Tokenplan не завершено/);
+  ctx.io.configure = () => 0;
+  writeFileSync(ctx.cliFile, "unrelated edit");
+  assert.throws(() => runSetup(["upgrade", ctx.root], options(ctx, ctx.stage)), /изменён/i);
+  assert.equal(readFileSync(ctx.cliFile, "utf8"), "unrelated edit");
+  assert.deepEqual(ctx.calls.registrations, ["1.1.0"]);
+  writeFileSync(ctx.cliFile, readFileSync(profile));
+  assert.equal(runSetup(["upgrade", ctx.root], options(ctx, ctx.stage)), 0);
+  assert.equal(readMarker(ctx).phase, "active");
+  assert.deepEqual(ctx.calls.registrations, ["1.1.0", "1.1.0"]);
+  assert.deepEqual(readdirSync(ctx.root).filter(name => name.startsWith(".rollback-")), []);
+});
+
+// РИСК: берём снимок журнала при входе и возвращаем его, как после
+// остановки процесса. Регистрация и ответ браузера смоделированы.
+test("interrupted first browser login is not treated as an already connected user on retry or removal", t => {
+  const ctx = fixture(t);
+  unlinkSync(ctx.marker);
+  put(ctx.root, ctx.newFiles);
+  let interrupted = "";
+  ctx.io.configure = () => {
+    interrupted = readFileSync(ctx.marker, "utf8");
+    return 1;
+  };
+  assert.equal(main(["install", ctx.stage], options(ctx, ctx.root)), 1);
+  assert.ok(interrupted);
+  writeFileSync(ctx.marker, interrupted);
+  ctx.io.configure = (action, { connected }) => {
+    ctx.calls.configure.push(action);
+    return connected ? 1 : 0;
+  };
+  assert.equal(main(["upgrade", ctx.root], options(ctx, ctx.stage)), 0, ctx.calls.errors.join(";"));
+  assert.equal(readMarker(ctx).phase, "active");
+  assert.deepEqual(ctx.calls.configure, ["install"]);
+  writeFileSync(ctx.marker, interrupted);
+  const commands: string[][] = [];
+  const run = ctx.io.runCodex;
+  ctx.io.runCodex = args => { commands.push(args); return run(args); };
+  assert.equal(main(["uninstall"], options(ctx, ctx.root)), 0, ctx.calls.errors.join(";"));
+  assert.deepEqual(ctx.calls.configure, ["install"]);
+  assert.ok(commands.some(([verb]) => verb === "remove"));
+  assert.ok(commands.some(([verb, op]) => verb === "marketplace" && op === "remove"));
+  assert.ok(!existsSync(ctx.marker));
 });
 
 // РИСК: имитируем обрыв установки и файл, не созданный установщиком; Codex не запускается.
