@@ -249,6 +249,17 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   const setup = process.env.TOKENPLAN_VM_SETUP!;
   const normalApp = join(process.env.LOCALAPPDATA!, "Programs", "TokenplanCodex");
   assert.ok(!existsSync(normalApp), "refusing to touch an existing installation");
+  const shell = join(process.env.SystemRoot!, "System32/WindowsPowerShell/v1.0/powershell.exe");
+  const ps = (cmd: string) => execFileSync(shell, ["-NoProfile", "-NonInteractive", "-Command",
+    "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; " + cmd], {encoding:"utf8"}).trim();
+  const uninstallKey = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Tokenplan.CodexDesktop_is1";
+  assert.equal(ps(`Test-Path -LiteralPath '${uninstallKey}'`), "False", "refusing to overwrite an existing registration");
+  const menuPath = join(ps("[Environment]::GetFolderPath('Programs')"), "Codex с Tokenplan.lnk");
+  assert.ok(!existsSync(menuPath), "refusing to overwrite an existing Start menu item");
+  const menuItem = () => JSON.parse(ps(
+    `$link=(New-Object -ComObject WScript.Shell).CreateShortcut('${menuPath.replaceAll("'", "''")}'); ` +
+    `@{path=$link.TargetPath;args=$link.Arguments} | ConvertTo-Json -Compress`));
+  const displayVersion = () => ps(`(Get-ItemProperty -LiteralPath '${uninstallKey}').DisplayVersion`);
   const home = mkdtempSync(join(tmpdir(), "tp-inno-"));
   const app = join(home, "Tokenplan test");
   const config = join(home, "config.toml");
@@ -292,6 +303,7 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   });
   modelsReject = true;
   try { assert.equal(await exec(setup), 20); } finally { modelsReject = false; }
+  assert.ok(!existsSync(menuPath), "failed login must not leave a broken Start menu item");
   assert.ok(!existsSync(join(home, "tokenplan", "credential.json")));
   assert.doesNotMatch(readFileSync(config, "utf8"), /codex-desktop-tokenplan@tokenplan/);
   await uninstallSetup();
@@ -308,6 +320,10 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   const firstLogin = seenPaths.length;
   revoked.length = 0;
   assert.equal(await exec(setup), 0);
+  assert.ok(existsSync(menuPath), "no way to launch the HUD from Start after a reboot");
+  const firstItem = menuItem();
+  assert.equal(firstItem.args, "--daemon");
+  assert.ok(readFileSync(firstItem.path).equals(readFileSync(join(home, "tokenplan", "hud", "codex-hud.exe"))));
   // Codex returns the long marketplace path even when Windows supplies an 8.3 TEMP.
   // Reopen the same installation before changing any package files.
   assert.equal(await exec(join(app, 'runtime', 'node.exe'), [join(app, 'windows-setup.mjs'), 'install']), 0,
@@ -316,6 +332,7 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   const installed = join(app, "plugins", "codex-desktop-tokenplan");
   const manifest = join(installed, ".codex-plugin", "plugin.json");
   const original = JSON.parse(readFileSync(manifest, "utf8"));
+  assert.equal(displayVersion(), original.version);
   // A second source with the same manifest must not take over the first marketplace.
   const other = join(home, 'Tokenplan test copy');
   const otherSetup = join(other, 'windows-setup.mjs');
@@ -359,6 +376,7 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   assert.equal(readFileSync(cache, "utf8") === previous, true, "previous CLI missing from Codex");
   const beforeUpgrade = readFileSync(config);
   const priorKey = readFileSync(join(home, 'tokenplan', 'credential.json'));
+  ps(`Set-ItemProperty -LiteralPath '${uninstallKey}' -Name DisplayVersion -Value '1.4.0-rc.0'`);
   for (const expected of [20, 21]) {
     const beforeReject = seenPaths.length;
     modelsReject = expected === 20;
@@ -369,6 +387,8 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
     }
     assert.ok(seenPaths.slice(beforeReject).includes('GET /v1/models'));
     assert.equal(JSON.parse(readFileSync(manifest, 'utf8')).version, '1.4.0-rc.0');
+    assert.equal(displayVersion(), '1.4.0-rc.0');
+    assert.deepEqual(menuItem(), firstItem);
     assert.ok(readFileSync(cli, 'utf8') === previous && readFileSync(cache, 'utf8') === previous);
     assert.ok(readFileSync(config).equals(beforeUpgrade));
     assert.ok(readFileSync(join(home, 'tokenplan', 'credential.json')).equals(priorKey));
@@ -376,6 +396,8 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   }
   assert.equal(await exec(setup), 0);
   assert.equal(JSON.parse(readFileSync(manifest, "utf8")).version, original.version);
+  assert.equal(displayVersion(), original.version);
+  assert.deepEqual(menuItem(), firstItem);
   assert.equal(seenPaths.slice(firstLogin).filter(p => p === "POST /api/client/device/start").length, 1);
   assert.deepEqual(revoked, []);
   const current = parseProfile(readFileSync(config, "utf8"));
@@ -490,6 +512,8 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
     renameSync(`${added}.saved`, added);
   }
   await uninstallSetup();
+  assert.ok(!existsSync(menuPath));
+  assert.equal(ps(`Test-Path -LiteralPath '${uninstallKey}'`), "False");
   assert.equal(readFileSync(personal, "utf8"), "not installed by Tokenplan");
   assert.ok(!existsSync(added));
   assert.deepEqual(revoked, ["424242"]);
