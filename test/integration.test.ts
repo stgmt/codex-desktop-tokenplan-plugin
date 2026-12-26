@@ -340,11 +340,13 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   // A fresh user profile may not yet have a physical Programs folder.
   const programs = ps("[Environment]::GetFolderPath('Programs','DoNotVerify')");
   assert.ok(isAbsolute(programs), "Windows did not provide the per-user Programs path");
-  const menuPath = join(programs, isolated ? "Tokenplan Codex Isolated Test.lnk" : "Codex с Tokenplan.lnk");
+  const menuName = isolated ? "Codex с Tokenplan (тест).lnk" : "Codex с Tokenplan.lnk";
+  const menuPath = join(programs, menuName);
   assert.ok(!existsSync(menuPath), "refusing to overwrite an existing Start menu item");
   const menuItem = () => JSON.parse(ps(
-    `$link=(New-Object -ComObject WScript.Shell).CreateShortcut('${menuPath.replaceAll("'", "''")}'); ` +
-    `@{path=$link.TargetPath;args=$link.Arguments} | ConvertTo-Json -Compress`));
+    `$folder=(New-Object -ComObject Shell.Application).NameSpace('${programs.replaceAll("'", "''")}'); ` +
+    `$link=$folder.ParseName('${menuName}').GetLink; ` +
+    `@{path=$link.Path;args=$link.Arguments} | ConvertTo-Json -Compress`));
   const displayVersion = () => ps(`(Get-ItemProperty -LiteralPath '${uninstallKey}').DisplayVersion`);
   const home = mkdtempSync(join(tmpdir(), "tp-inno-"));
   const app = join(home, "Tokenplan test");

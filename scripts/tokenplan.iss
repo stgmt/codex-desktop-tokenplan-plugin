@@ -123,7 +123,7 @@ end;
 function StartMenuEntry(Remove: Boolean): Boolean;
 var
   Home, Target, Link, Existing, Args: String;
-  Shell, Shortcut: Variant;
+  Shell, Folder, Item, Shortcut: Variant;
 begin
   Result := False;
   Home := GetEnv('CODEX_HOME');
@@ -137,9 +137,12 @@ begin
   end;
   try
     if FileExists(Link) then begin
-      Shell := CreateOleObject('WScript.Shell');
-      Shortcut := Shell.CreateShortcut(Link);
-      Existing := Shortcut.TargetPath;
+      // WScript.Shell loses Cyrillic shortcut names on Western Windows.
+      Shell := CreateOleObject('Shell.Application');
+      Folder := Shell.NameSpace(ExtractFileDir(Link));
+      Item := Folder.ParseName(ExtractFileName(Link));
+      Shortcut := Item.GetLink;
+      Existing := Shortcut.Path;
       Args := Shortcut.Arguments;
       if (CompareText(Existing, Target) <> 0) or (Args <> '--daemon') then Exit;
       if Remove then Result := DeleteFile(Link) else Result := True;

@@ -31,7 +31,7 @@ $changes = [ordered]@{
   'AppName=Tokenplan для Codex Desktop' = 'AppName=Tokenplan Codex Isolated Test'
   'UninstallDisplayName=Tokenplan для Codex Desktop' = 'UninstallDisplayName=Tokenplan Codex Isolated Test'
   'DefaultDirName={localappdata}\Programs\TokenplanCodex' = 'DefaultDirName={localappdata}\Programs\TokenplanCodexIsolatedTest'
-  '{userprograms}\Codex с Tokenplan.lnk' = '{userprograms}\Tokenplan Codex Isolated Test.lnk'
+  '{userprograms}\Codex с Tokenplan.lnk' = '{userprograms}\Codex с Tokenplan (тест).lnk'
   'OutputBaseFilename=Tokenplan-Codex-{#PluginVersion}-x64' = 'OutputBaseFilename=tokenplan-isolated-test-only'
 }
 foreach ($original in $changes.Keys) {
