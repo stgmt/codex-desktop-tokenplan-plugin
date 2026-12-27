@@ -298,6 +298,8 @@ test("failed rollback registration stays retryable and never exposes raw CLI out
   assert.equal(main(["upgrade", ctx.root], options(ctx, ctx.stage)), 1);
   assert.equal(ctx.calls.errors.length, 1);
   assert.match(ctx.calls.errors[0]!, /продолжит восстановление из резервной копии/);
+  assert.match(ctx.calls.errors[0]!, /^TOKENPLAN_SETUP=ROLLBACK_FAILED$/m);
+  assert.doesNotMatch(ctx.calls.errors[0]!, /TOKENPLAN_STATE=RESTORED/);
   assert.doesNotMatch(ctx.calls.errors[0]!, /SECRET_SERVER_BODY_CLI_OUTPUT/);
   assert.equal(readFileSync(ctx.cliFile, "utf8"), ctx.oldFiles[`${PLUGIN_REL}/dist/cli.js`]);
   assert.equal(readMarker(ctx).phase, "rollback");
@@ -328,6 +330,7 @@ test("successful rollback recovery does not hide a failed new upgrade as success
   assert.deepEqual(readdirSync(ctx.root).filter(name => name.startsWith(".rollback-")), []);
   assert.equal(ctx.calls.errors.length, 1);
   assert.match(ctx.calls.errors[0]!, /Предыдущая версия Tokenplan восстановлена/);
+  assert.match(ctx.calls.errors[0]!, /^TOKENPLAN_STATE=RESTORED$/m);
 });
 
 // РИСК: PowerShell, Codex CLI и CLI Tokenplan заменены функциями io; файлы и журнал настоящие во временной папке.
@@ -488,6 +491,7 @@ test("first install retains the journal if the CLI exits after writing the crede
     assert.ok(existsSync(ctx.marker), `lost installation record after ${step}`);
     assert.equal(readMarker(ctx).phase, "connecting");
     assert.match(ctx.calls.errors[0]!, /тот же установщик/);
+    assert.match(ctx.calls.errors[0]!, /^TOKENPLAN_SETUP=RETRY_SAME$/m);
     assert.throws(() => runSetup(["uninstall"], options(ctx, ctx.root)), /перед удалением/);
     assert.ok(!commands.some(args => args.includes("remove")));
     assert.equal(readFileSync(key, "utf8"), "fixture");
@@ -566,6 +570,22 @@ test("retry removes only verified rollback copies and leaves unrelated user data
   assert.equal(runSetup(["upgrade", ctx.root], options(ctx, ctx.stage)), 0);
   assert.equal(readFileSync(personal, "utf8"), "do not remove");
   assert.equal(existsSync(join(backup, "0")), false);
+});
+
+// Проверяем кодировку и словарь сборки. Отрисовку самого мастера проверяют в Windows.
+test("Inno uses ASCII setup codes and local UTF-8 messages for non-Cyrillic Windows", () => {
+  const file = readFileSync(new URL("../scripts/tokenplan.iss", import.meta.url));
+  assert.equal(file.subarray(0, 3).toString("hex"), "efbbbf");
+  const source = new TextDecoder("utf-8", { fatal: true }).decode(file);
+  const messages = new Map(Array.from(source.matchAll(/'(TOKENPLAN_(?:SETUP|STATE)=[A-Z_]+)' then\s+\w+ := '([^']+)'/g),
+    ([, code, message]) => [code!, message!]));
+  for (const code of ["TOKENPLAN_SETUP=CONNECT_FAILED", "TOKENPLAN_SETUP=DEVICE_INACTIVE", "TOKENPLAN_STATE=RESTORED"]) {
+    assert.ok(messages.has(code), `missing localized message for ${code}`);
+  }
+  for (const [code, message] of messages) {
+    assert.match(message, /[А-Яа-яЁё]{4}/u, code);
+    assert.doesNotMatch(message, /\?\?|\uFFFD/u, code);
+  }
 });
 
 test("Inno refuses installation and upgrade without Codex Desktop before modifying any files", {

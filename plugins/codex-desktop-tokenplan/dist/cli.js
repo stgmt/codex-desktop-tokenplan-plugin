@@ -36,6 +36,23 @@ async function activateHud(process2, replace, undo) {
   await process2.start();
 }
 
+// src/hud-process.ts
+function isHudRunning(pid, exe, windowsCommand2) {
+  if (!/^[1-9]\d{0,9}$/.test(pid) || Number(pid) > 2147483647) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u043F\u0440\u0435\u0434\u0435\u043B\u0438\u0442\u044C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u043F\u0430\u043D\u0435\u043B\u0438.");
+  const path = windowsCommand2(`try {
+    $owner = Get-Process -Id ${pid} -ErrorAction Stop
+  } catch {
+    if ($_.FullyQualifiedErrorId -ne 'NoProcessFoundForGivenId,Microsoft.PowerShell.Commands.GetProcessCommand') { throw }
+    'absent'
+    return
+  }
+  $owner.Path`);
+  if (path === "absent") return false;
+  if (!path) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u043F\u0440\u0435\u0434\u0435\u043B\u0438\u0442\u044C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u043F\u0430\u043D\u0435\u043B\u0438.");
+  if (path.toLowerCase() !== exe.toLowerCase()) throw new Error("\u0417\u0430\u043F\u0443\u0449\u0435\u043D\u0430 \u0434\u0440\u0443\u0433\u0430\u044F \u043F\u0430\u043D\u0435\u043B\u044C. Tokenplan \u043D\u0435 \u0431\u0443\u0434\u0435\u0442 \u0435\u0451 \u043E\u0441\u0442\u0430\u043D\u0430\u0432\u043B\u0438\u0432\u0430\u0442\u044C.");
+  return true;
+}
+
 // src/cli.ts
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -1878,11 +1895,7 @@ function hudProcess(exe, home) {
       if (error.code === "ENOENT") return false;
       throw error;
     }
-    if (!/^[1-9]\d{0,9}$/.test(pid)) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u043F\u0440\u0435\u0434\u0435\u043B\u0438\u0442\u044C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u043F\u0430\u043D\u0435\u043B\u0438.");
-    const path = windowsCommand(`$p=Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { if (!$p.Path) {throw 'unknown owner'}; $p.Path }`);
-    if (!path) return false;
-    if (path.toLowerCase() !== exe.toLowerCase()) throw new Error("\u0417\u0430\u043F\u0443\u0449\u0435\u043D\u0430 \u0434\u0440\u0443\u0433\u0430\u044F \u043F\u0430\u043D\u0435\u043B\u044C. Tokenplan \u043D\u0435 \u0431\u0443\u0434\u0435\u0442 \u0435\u0451 \u043E\u0441\u0442\u0430\u043D\u0430\u0432\u043B\u0438\u0432\u0430\u0442\u044C.");
-    return true;
+    return isHudRunning(pid, exe, windowsCommand);
   }
   async function stop() {
     if (!await running()) return;
@@ -1981,6 +1994,9 @@ async function verifiedBackup(p) {
   }
   return data;
 }
+function reportSetup(code) {
+  if (process.env.TOKENPLAN_SETUP_REPORT === "1") console.error(`TOKENPLAN_SETUP=${code}`);
+}
 async function install(options, config) {
   const p = pathsFor(options.codexHome);
   const savedLogin = await readCredential(p.credential);
@@ -1993,6 +2009,7 @@ async function install(options, config) {
     throw new Error("\u0423\u0436\u0435 \u0441\u0443\u0449\u0435\u0441\u0442\u0432\u0443\u0435\u0442 \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A Codex. \u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u0435 \u0435\u0451 \u043E\u0442\u0434\u0435\u043B\u044C\u043D\u043E \u043F\u0435\u0440\u0435\u0434 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u043E\u0439.");
   }
   if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1" && (!savedLogin || !managed)) {
+    reportSetup(!managed ? "PROFILE_MISSING" : "CREDENTIAL_INVALID");
     throw new Error("\u0423\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043D\u044B\u0439 \u043F\u0440\u043E\u0444\u0438\u043B\u044C Tokenplan \u043F\u043E\u0432\u0440\u0435\u0436\u0434\u0451\u043D \u0438\u043B\u0438 \u0437\u0430\u043C\u0435\u043D\u0451\u043D. \u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043E.");
   }
   if (savedLogin && savedLogin.gateway_base !== config.gatewayBase) {
@@ -2011,6 +2028,7 @@ async function install(options, config) {
   let shimNote = "";
   let promptNote = "";
   let hudNote = "";
+  let step = "GATEWAY_UNAVAILABLE";
   try {
     try {
       models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
@@ -2022,6 +2040,7 @@ async function install(options, config) {
     if (options.paste && savedLogin?.token_id) {
       throw new Error("Disconnect the linked Tokenplan device before replacing it with a pasted key.");
     }
+    step = "PROFILE_CHANGED";
     const desktopPath = join3(options.codexHome, "config.toml");
     const desktopText = existsSync(desktopPath) ? await readFile4(desktopPath, "utf8") : null;
     const desktopExisting = desktopText?.trim() ? parseProfile(desktopText) : {};
@@ -2059,6 +2078,7 @@ ${stamp}
       gateway_base: config.gatewayBase
     };
     const needsBackup = existingText !== null && !managed;
+    step = "CONNECT_FAILED";
     await replace(p.credential, () => writeCredential(p.credential, needsBackup ? { ...credential, pending_profile_backup: stamp } : credential));
     const catalogText = `${JSON.stringify(models.catalog, null, 2)}
 `;
@@ -2086,6 +2106,7 @@ ${stamp}
     } else if (options.noShim || process.env.TOKENPLAN_NO_SHIM === "1") {
       shimNote = "merged-picker shim skipped (--no-shim)";
     } else {
+      step = "PICKER_FAILED";
       const shimDir = join3(p.tokenplanDir, "shim");
       const current = pickerPath();
       if (current !== null && !isOurShimPath(current, shimDir)) {
@@ -2110,6 +2131,7 @@ ${stamp}
     if (process.platform !== "win32") {
       hudNote = "HUD pill is Windows-only; the provider still works per chat";
     } else {
+      step = "HUD_FAILED";
       const hudDest = join3(p.tokenplanDir, "hud", "codex-hud.exe");
       const binary = await readFile4(SELF_HUD);
       if (binary.subarray(0, 2).toString() !== "MZ") throw new Error("Invalid bundled Tokenplan HUD");
@@ -2134,6 +2156,7 @@ ${stamp}
       promptNote = `usage prompt install failed (${error.message})`;
     }
   } catch (error) {
+    reportSetup(error instanceof DeviceKeyDenied ? "CREDENTIAL_INVALID" : step);
     for (const restore of undo.reverse()) {
       try {
         await restore();
@@ -2179,6 +2202,7 @@ async function uninstall(options, config) {
   const p = pathsFor(options.codexHome);
   if (!existsSync(p.profile) || !isManaged(await readFile4(p.profile, "utf8"))) {
     if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1") {
+      reportSetup("PROFILE_MISSING");
       throw new Error("\u041F\u0440\u043E\u0444\u0438\u043B\u044C Tokenplan \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D \u0438\u043B\u0438 \u0437\u0430\u043C\u0435\u043D\u0451\u043D. \u0412\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u0435 \u0435\u0433\u043E \u043F\u0435\u0440\u0435\u0434 \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u0435\u043C.");
     }
     console.log("No managed Tokenplan profile; existing user files were left unchanged.");
@@ -2188,6 +2212,7 @@ async function uninstall(options, config) {
   const desktopBak = join3(options.codexHome, "config.toml.bak-tokenplan");
   const credential = await readCredential(p.credential);
   if (!credential && process.env.TOKENPLAN_REQUIRE_PROFILE === "1") {
+    reportSetup("CREDENTIAL_INVALID");
     throw new Error("\u0414\u0430\u043D\u043D\u044B\u0435 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F Tokenplan \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u044B. \u0423\u0434\u0430\u043B\u0435\u043D\u0438\u0435 \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043E \u0434\u043E \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430.");
   }
   const profileBackup = await verifiedBackup(p);
@@ -2201,6 +2226,7 @@ async function uninstall(options, config) {
       confirmInactive: true
     });
     if (status === "inactive") {
+      reportSetup("DEVICE_INACTIVE");
       console.warn("Tokenplan: \u0441\u0435\u0440\u0432\u0435\u0440 \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0435 \u043F\u0440\u0438\u043D\u0438\u043C\u0430\u0435\u0442 \u043A\u043B\u044E\u0447 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430. \u041B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0435 \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u0435 \u043F\u0440\u043E\u0434\u043E\u043B\u0436\u0438\u0442\u0441\u044F. \u041E\u0442\u0437\u044B\u0432 \u043D\u0430 \u0441\u0435\u0440\u0432\u0435\u0440\u0435 \u043D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0441\u043F\u0438\u0441\u043E\u043A \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0451\u043D\u043D\u044B\u0445 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432.");
     }
     await writeCredential(p.credential, { ...credential, token_id: null });

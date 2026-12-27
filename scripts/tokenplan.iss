@@ -41,13 +41,49 @@ begin
   Result := not Upgrading;
 end;
 
+// A pipe on a non-Cyrillic system can replace Russian text with question
+// marks. Only accept complete ASCII codes and never display child output.
+function SetupFailure(const Line: String): String;
+begin
+  Result := '';
+  if Line = 'TOKENPLAN_SETUP=PROFILE_CHANGED' then
+    Result := 'Настройки профиля Codex изменились. Проверьте профиль и его резервную копию перед повтором.'
+  else if Line = 'TOKENPLAN_SETUP=PROFILE_MISSING' then
+    Result := 'Не найден установленный профиль Tokenplan. Восстановите его перед повтором.'
+  else if Line = 'TOKENPLAN_SETUP=OTHER_PROFILE' then
+    Result := 'Tokenplan настроен для другого профиля Codex. Повторите операцию с тем профилем, который использовали при установке.'
+  else if Line = 'TOKENPLAN_SETUP=CREDENTIAL_INVALID' then
+    Result := 'Не удалось подтвердить ключ устройства. Проверьте подключённые устройства в личном кабинете Tokenplan.'
+  else if Line = 'TOKENPLAN_SETUP=GATEWAY_UNAVAILABLE' then
+    Result := 'Не удалось связаться с Tokenplan. Проверьте подключение к интернету и повторите попытку.'
+  else if Line = 'TOKENPLAN_SETUP=CODEX_RUNNING' then
+    Result := 'Codex Desktop запущен. Сохраните работу, полностью закройте приложение и повторите попытку.'
+  else if Line = 'TOKENPLAN_SETUP=CODEX_FAILED' then
+    Result := 'Codex Desktop не завершил операцию с плагином. Полностью закройте приложение и повторите попытку.'
+  else if Line = 'TOKENPLAN_SETUP=MARKET_CONFLICT' then
+    Result := 'В Codex Desktop уже подключён другой источник плагина Tokenplan. Проверьте источники плагинов.'
+  else if Line = 'TOKENPLAN_SETUP=RETRY_SAME' then
+    Result := 'Установка прервалась. Полностью закройте Codex Desktop и запустите тот же установщик Tokenplan.'
+  else if Line = 'TOKENPLAN_SETUP=ROLLBACK_FAILED' then
+    Result := 'Не удалось восстановить предыдущую версию Tokenplan. Сохраните резервную копию, закройте Codex Desktop и повторите установку.'
+  else if Line = 'TOKENPLAN_SETUP=CONNECT_FAILED' then
+    Result := 'Не удалось подключить Tokenplan. Проверьте вход в личный кабинет, закройте Codex Desktop и повторите установку.'
+  else if Line = 'TOKENPLAN_SETUP=DISCONNECT_FAILED' then
+    Result := 'Не удалось отключить Tokenplan. Полностью закройте Codex Desktop и повторите удаление.'
+  else if Line = 'TOKENPLAN_SETUP=HUD_FAILED' then
+    Result := 'Не удалось запустить панель расхода Tokenplan. Закройте Codex Desktop и другие запущенные панели расхода, затем повторите установку.'
+  else if Line = 'TOKENPLAN_SETUP=PICKER_FAILED' then
+    Result := 'Не удалось подключить список моделей Tokenplan. Полностью закройте Codex Desktop и повторите установку.';
+end;
+
 function RunSetupCaptured(const Exe, Params, WorkDir: String; var Code: Integer): String;
 var
   Output: TExecOutput;
   I: Integer;
-  Line: String;
+  Line, Reason, Previous: String;
 begin
   Result := '';
+  Previous := '';
   Code := -1;
   try
     if not ExecAndCaptureOutput(Exe, Params, WorkDir, SW_HIDE, ewWaitUntilTerminated, Code, Output) then begin
@@ -60,9 +96,19 @@ begin
   end;
   for I := 0 to GetArrayLength(Output.StdErr) - 1 do begin
     Line := Trim(Output.StdErr[I]);
-    if Copy(Line, 1, 10) = 'Tokenplan:' then
-      Result := Trim(Copy(Line, 11, Length(Line) - 10));
+    if Code = 0 then begin
+      if Line = 'TOKENPLAN_SETUP=DEVICE_INACTIVE' then
+        Result := 'Tokenplan больше не принимает ключ устройства. Отзыв ключа на сервере не подтверждён. Проверьте подключённые устройства в личном кабинете.';
+    end else if Line = 'TOKENPLAN_STATE=RESTORED' then
+      Previous := 'Предыдущая версия Tokenplan восстановлена.'
+    else if Line = 'TOKENPLAN_STATE=UNCHANGED' then
+      Previous := 'Предыдущая версия Tokenplan сохранена.'
+    else begin
+      Reason := SetupFailure(Line);
+      if Reason <> '' then Result := Reason;
+    end;
   end;
+  if (Result <> '') and (Previous <> '') then Result := Previous + #13#10 + Result;
 end;
 
 function CodexState(const StageDir: String): Integer;

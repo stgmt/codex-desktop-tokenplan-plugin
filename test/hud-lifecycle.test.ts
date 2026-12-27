@@ -1,6 +1,51 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { join } from "node:path";
 import { test } from "node:test";
 import { activateHud, hudEnvironment } from "../src/hud-lifecycle.ts";
+import { isHudRunning } from "../src/hud-process.ts";
+
+function shellPath(): string {
+  return join(process.env.SystemRoot!, "System32/WindowsPowerShell/v1.0/powershell.exe");
+}
+
+function powershell(command: string): string {
+  const script = `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; ${command}`;
+  const result = spawnSync(shellPath(), ["-NoProfile", "-NonInteractive", "-Command", script],
+    { encoding: "utf8", windowsHide: true, timeout: 30000 });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`PowerShell exit ${result.status}: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+test("Windows HUD accepts a stale PID after the previous process exited", { skip: process.platform !== "win32" }, () => {
+  const previous = spawnSync(process.execPath, ["-e", "process.exit(0)"], { windowsHide: true });
+  assert.equal(previous.status, 0);
+  assert.equal(isHudRunning(String(previous.pid), process.execPath, powershell), false);
+});
+
+test("Windows HUD only accepts a live PID belonging to the expected executable", { skip: process.platform !== "win32" }, () => {
+  const pid = String(process.pid);
+  assert.equal(isHudRunning(pid, process.execPath.toUpperCase(), powershell), true);
+  const other = spawn(shellPath(), ["-NoProfile", "-NonInteractive", "-Command", "[Console]::ReadLine()"], { windowsHide: true });
+  try {
+    assert.ok(other.pid);
+    assert.throws(() => isHudRunning(String(other.pid), process.execPath, powershell), /Запущена другая панель/);
+  } finally {
+    other.stdin.end();
+  }
+  // РИСК: подставляем недоступный путь процесса без изменения прав в Windows.
+  const unreadable = (command: string) => powershell(`function Get-Process { [pscustomobject]@{ Path=$null } }; ${command}`);
+  assert.throws(() => isHudRunning(pid, process.execPath, unreadable), /определить владельца/);
+  const denied = (command: string) => powershell(`function Get-Process { throw 'access denied' }; ${command}`);
+  assert.throws(() => isHudRunning(pid, process.execPath, denied), /access denied/);
+});
+
+test("HUD refuses invalid PIDs before invoking PowerShell", () => {
+  for (const pid of ["", "0", "-1", "2147483648", "1; exit"]) {
+    assert.throws(() => isHudRunning(pid, "panel.exe", () => assert.fail("unexpected command")), /определить владельца/);
+  }
+});
 
 test("HUD starts with the newly registered picker, including after rollback", () => {
   // РИСК: проверяем окружение запуска, а не фактические процессы и HKCU гостя.

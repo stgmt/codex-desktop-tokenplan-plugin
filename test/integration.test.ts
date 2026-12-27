@@ -1097,8 +1097,9 @@ test("Windows HUD write failure rolls back provider, catalog, login and usage pr
     writeFileSync(join(tokenplan, "models.json"), "old catalog");
     writeFileSync(join(tokenplan, "credential.json"), "old credential");
     revoked.length = 0;
-    const result = await runCli(home, "install");
+    const result = await runCliEnv(home, ["install"], { TOKENPLAN_SETUP_REPORT: "1" });
     assert.notEqual(result.code, 0, "HUD write failure must not report install success");
+    assert.match(result.stderr, /^TOKENPLAN_SETUP=HUD_FAILED$/m);
     assert.deepEqual(revoked, ["424242"]);
     assert.equal(readFileSync(config, "utf8"), 'model = "native"\n');
     assert.equal(readFileSync(profile, "utf8"), 'model = "existing"\n');
@@ -1571,9 +1572,10 @@ test("uninstall retries an ambiguous 401 and removes only managed files after ex
     assert.notEqual(failed.code, 0);
     assert.deepEqual([readFileSync(cfg), readFileSync(key)], before);
     denial = "both";
-    const removed = await runCli(home, "uninstall");
+    const removed = await runCliEnv(home, ["uninstall"], { TOKENPLAN_SETUP_REPORT: "1" });
     assert.equal(removed.code, 0, removed.stderr);
     assert.match(removed.stderr, /^Tokenplan: .*больше не принимает ключ/m);
+    assert.match(removed.stderr, /^TOKENPLAN_SETUP=DEVICE_INACTIVE$/m);
     assert.ok(!(removed.stdout + removed.stderr).includes(API_KEY));
     assert.ok(!existsSync(key));
     assert.match(readFileSync(cfg, "utf8"), /web_search\s*=\s*"live"/);

@@ -14,6 +14,13 @@ const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 
 class CatalogUnavailable extends Error {}
 class CodexRunning extends Error {}
+class SetupFailure extends Error {
+  constructor(message, code, previous) {
+    super(message);
+    this.code = code;
+    this.previous = previous;
+  }
+}
 
 // Only processes whose executable is inside the OpenAI.Codex package count;
 // a separately installed ChatGPT.exe is left untouched and does not block setup.
@@ -124,7 +131,7 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
     state = { home, phase: 'connecting', files: [] };
   }
   if (upgrade && !hasRecord) throw Error('Нет подключённой установки Tokenplan.');
-  if (state.home !== home) throw Error('Tokenplan настроен для другого профиля Codex. Настройки не изменены.');
+  if (state.home !== home) throw new SetupFailure('Tokenplan настроен для другого профиля Codex. Настройки не изменены.', 'OTHER_PROFILE');
   if (!PHASES.includes(state.phase) || !Array.isArray(state.files)) throw Error('Повреждена запись установки Tokenplan.');
   if (['rollback', 'applying'].includes(state.phase) && !upgrade) {
     throw Error('Обновление Tokenplan не завершено. Закройте Codex Desktop полностью и повторно запустите тот же установщик.');
@@ -318,10 +325,10 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
     try {
       const output = rawRun(args);
       return typeof output === 'string' ? output : String(output ?? '');
-    } catch { throw Error(`Codex Desktop не завершил операцию с плагином. ${retry}`); }
+    } catch { throw new SetupFailure(`Codex Desktop не завершил операцию с плагином. ${retry}`, 'CODEX_FAILED'); }
   };
   const rawConfigure = io.configure ?? ((name, info) => spawnSync(info.runtime, [info.cli, name], {
-    stdio: 'inherit', windowsHide: true, env: { ...env, TOKENPLAN_REQUIRE_PROFILE: connected ? '1' : '0',
+    stdio: 'inherit', windowsHide: true, env: { ...env, TOKENPLAN_SETUP_REPORT: '1', TOKENPLAN_REQUIRE_PROFILE: connected ? '1' : '0',
       TOKENPLAN_RESUME_LOGIN: hasRecord && state.phase === 'connecting' && name === 'install' ? '1' : '0' },
   }).status);
   function configure(name) {
@@ -355,7 +362,7 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
     if (!listed || !Array.isArray(listed.marketplaces)) throw Error(`Codex Desktop вернул неожиданный список источников плагинов. ${retry}`);
     market = listed.marketplaces.find(entry => entry && entry.name === 'tokenplan');
     if (market && (typeof market.root !== 'string' || realpathSync.native(market.root) !== realpathSync.native(root))) {
-      throw Error('Уже подключён другой источник Tokenplan. Настройки не изменены.');
+      throw new SetupFailure('Уже подключён другой источник Tokenplan. Настройки не изменены.', 'MARKET_CONFLICT');
     }
   }
 
@@ -404,20 +411,20 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
   // An interrupted login or profile activation may already have changed the
   // user profile. Resume only from the same package and exact installed bytes.
   if (action !== 'uninstall' && hasRecord && ['connecting', 'applying'].includes(state.phase)) {
-    if (!upgrade && !argv[1]) throw Error(retrySame);
+    if (!upgrade && !argv[1]) throw new SetupFailure(retrySame, 'RETRY_SAME');
     const applying = state.phase === 'applying';
     const expected = validateManifest(state.files);
     const backup = applying ? validatePending(state.rollback, state.files) : null;
     const incoming = validateManifest(inventory(upgrade ? stage : resolve(argv[1])));
-    if (!applying && incoming.size !== expected.size) throw Error(retrySame);
+    if (!applying && incoming.size !== expected.size) throw new SetupFailure(retrySame, 'RETRY_SAME');
     if (applying) {
       if (!market) throw Error('Не найден подключённый источник Tokenplan.');
       for (const { path, newHash } of state.rollback.changes) {
-        if (incoming.get(path)?.hash !== newHash) throw Error(retrySame);
+        if (incoming.get(path)?.hash !== newHash) throw new SetupFailure(retrySame, 'RETRY_SAME');
         expected.set(path, { path, hash: newHash, inno: expected.get(path)?.inno === true });
       }
     }
-    for (const { path, hash } of incoming.values()) if (expected.get(path)?.hash !== hash) throw Error(retrySame);
+    for (const { path, hash } of incoming.values()) if (expected.get(path)?.hash !== hash) throw new SetupFailure(retrySame, 'RETRY_SAME');
     for (const { path, hash } of expected.values()) {
       if (currentHash(path) !== hash) throw Error(`Файл изменён после прерывания установки Tokenplan: ${path}`);
     }
@@ -460,7 +467,8 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
             `Обновление Tokenplan не завершено: ${safeMessage(error)} Не удалось вернуть регистрацию предыдущей версии в Codex Desktop: ${safeMessage(failure)} Закройте Codex Desktop и повторите установку.`);
         }
         if (error instanceof CatalogUnavailable) throw new CatalogUnavailable('Нет доступных моделей Tokenplan. Предыдущая версия Tokenplan сохранена. Повторите установку, когда модели станут доступны.');
-        throw Error(`${safeMessage(error)} Предыдущая версия Tokenplan сохранена. Закройте Codex Desktop и повторите установку.`);
+        throw new SetupFailure(`${safeMessage(error)} Предыдущая версия Tokenplan сохранена. Закройте Codex Desktop и повторите установку.`,
+          error instanceof SetupFailure ? error.code : undefined, 'UNCHANGED');
       }
       return 0;
     }
@@ -505,7 +513,7 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
       }
       // An interrupted CLI may not have run its own undo. Do not downgrade
       // the program under a profile that already points at the new version.
-      if (state.phase === 'applying' && hash(profile) !== beforeProfile) throw Error(retrySame);
+      if (state.phase === 'applying' && hash(profile) !== beforeProfile) throw new SetupFailure(retrySame, 'RETRY_SAME');
       try {
         if (state.phase === 'applying') save('rollback', priorFiles, undefined, state.rollback);
         recoverRollback();
@@ -514,7 +522,8 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
           `Обновление Tokenplan не завершено: ${safeMessage(error)} Восстановить предыдущую версию полностью не удалось: ${safeMessage(failure)} Закройте Codex Desktop, устраните причину и повторите установку; установщик продолжит восстановление из резервной копии.`);
       }
       if (error instanceof CatalogUnavailable) throw new CatalogUnavailable('Нет доступных моделей Tokenplan. Предыдущая версия Tokenplan восстановлена. Повторите установку, когда модели станут доступны.');
-      throw Error(`${safeMessage(error)} Предыдущая версия Tokenplan восстановлена. Закройте Codex Desktop и повторите установку.`);
+      throw new SetupFailure(`${safeMessage(error)} Предыдущая версия Tokenplan восстановлена. Закройте Codex Desktop и повторите установку.`,
+        error instanceof SetupFailure ? error.code : undefined, 'RESTORED');
     }
     // The CLI has committed the new profile. Rolling back the package alone
     // would leave it pointing at a different version of the picker.
@@ -548,7 +557,7 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
     } catch (error) {
       // The CLI can exit between atomic writes without running its undo.
       // Keep the connecting journal and registration for the same installer.
-      if (beforeLogin?.some(({ path, original }) => hash(path) !== original)) throw Error(retrySame);
+      if (beforeLogin?.some(({ path, original }) => hash(path) !== original)) throw new SetupFailure(retrySame, 'RETRY_SAME');
       if (!connected) save(createdMarket ? (added ? 'plugin' : 'market') : 'files');
       if (createdMarket) {
         if (added) {
@@ -579,7 +588,12 @@ export function main(argv = process.argv.slice(2), options = {}) {
     runSetup(argv, options);
     return 0;
   } catch (error) {
-    (io.error ?? console.error)(`Tokenplan: ${safeMessage(error)}`);
+    const code = error instanceof SetupFailure ? error.code :
+      error instanceof CodexRunning ? 'CODEX_RUNNING' : error instanceof AggregateError ? 'ROLLBACK_FAILED' : undefined;
+    const lines = [`Tokenplan: ${safeMessage(error)}`];
+    if (code) lines.push(`TOKENPLAN_SETUP=${code}`);
+    if (error instanceof SetupFailure && error.previous) lines.push(`TOKENPLAN_STATE=${error.previous}`);
+    (io.error ?? console.error)(lines.join('\n'));
     return error instanceof CatalogUnavailable ? 21 : 1;
   }
 }

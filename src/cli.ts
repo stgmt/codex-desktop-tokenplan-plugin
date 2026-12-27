@@ -8,6 +8,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { activateHud, hudEnvironment } from "./hud-lifecycle.ts";
+import { isHudRunning } from "./hud-process.ts";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { codexHomeOf, effectiveApiBase, effectiveGatewayBase, pathsFor, readCredential, writeCredential, INSTALL_HINT } from "./credential.ts";
@@ -176,11 +177,7 @@ function hudProcess(exe: string, home: string) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
       throw error;
     }
-    if (!/^[1-9]\d{0,9}$/.test(pid)) throw new Error("Не удалось определить владельца панели.");
-    const path = windowsCommand(`$p=Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { if (!$p.Path) {throw 'unknown owner'}; $p.Path }`);
-    if (!path) return false;
-    if (path.toLowerCase() !== exe.toLowerCase()) throw new Error("Запущена другая панель. Tokenplan не будет её останавливать.");
-    return true;
+    return isHudRunning(pid, exe, windowsCommand);
   }
   async function stop() {
     if (!await running()) return;
@@ -288,6 +285,14 @@ async function verifiedBackup(p: ReturnType<typeof pathsFor>) {
   return data;
 }
 
+// The wizard localizes fixed codes. Never send paths, server replies or keys
+// as part of this protocol, including on Windows with a non-Cyrillic code page.
+type SetupNotice = "PROFILE_MISSING" | "PROFILE_CHANGED" | "CREDENTIAL_INVALID" | "GATEWAY_UNAVAILABLE"
+  | "PICKER_FAILED" | "HUD_FAILED" | "DEVICE_INACTIVE" | "CONNECT_FAILED" | "DISCONNECT_FAILED";
+function reportSetup(code: SetupNotice) {
+  if (process.env.TOKENPLAN_SETUP_REPORT === "1") console.error(`TOKENPLAN_SETUP=${code}`);
+}
+
 async function install(options: Options, config: GatewayConfig): Promise<void> {
   const p = pathsFor(options.codexHome);
   const savedLogin = await readCredential(p.credential);
@@ -303,6 +308,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     throw new Error("Уже существует резервная копия настроек Codex. Сохраните её отдельно перед установкой.");
   }
   if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1" && (!savedLogin || !managed)) {
+    reportSetup(!managed ? "PROFILE_MISSING" : "CREDENTIAL_INVALID");
     throw new Error("Установленный профиль Tokenplan повреждён или заменён. Обновление остановлено.");
   }
   if (savedLogin && savedLogin.gateway_base !== config.gatewayBase) {
@@ -327,6 +333,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
   let shimNote = "";
   let promptNote = "";
   let hudNote = "";
+  let step: SetupNotice = "GATEWAY_UNAVAILABLE";
   try {
     try {
       models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
@@ -342,6 +349,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     if (options.paste && savedLogin?.token_id) {
       throw new Error("Disconnect the linked Tokenplan device before replacing it with a pasted key.");
     }
+    step = "PROFILE_CHANGED";
     const desktopPath = join(options.codexHome, "config.toml");
     const desktopText = existsSync(desktopPath) ? await readFile(desktopPath, "utf8") : null;
     const desktopExisting = desktopText?.trim() ? parseProfile(desktopText) : {};
@@ -376,6 +384,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
       gateway_base: config.gatewayBase,
     };
     const needsBackup = existingText !== null && !managed;
+    step = "CONNECT_FAILED";
     await replace(p.credential, () => writeCredential(p.credential, needsBackup
       ? { ...credential, pending_profile_backup: stamp } : credential));
 
@@ -414,6 +423,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     } else if (options.noShim || process.env.TOKENPLAN_NO_SHIM === "1") {
       shimNote = "merged-picker shim skipped (--no-shim)";
     } else {
+      step = "PICKER_FAILED";
       const shimDir = join(p.tokenplanDir, "shim");
       const current = pickerPath();
       if (current !== null && !isOurShimPath(current, shimDir)) {
@@ -436,6 +446,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     if (process.platform !== "win32") {
       hudNote = "HUD pill is Windows-only; the provider still works per chat";
     } else {
+      step = "HUD_FAILED";
       const hudDest = join(p.tokenplanDir, "hud", "codex-hud.exe");
       const binary = await readFile(SELF_HUD);
       if (binary.subarray(0, 2).toString() !== "MZ") throw new Error("Invalid bundled Tokenplan HUD");
@@ -465,6 +476,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     }
 
   } catch (error) {
+    reportSetup(error instanceof DeviceKeyDenied ? "CREDENTIAL_INVALID" : step);
     for (const restore of undo.reverse()) {
       try { await restore(); } catch (failure) {
         console.error(`Tokenplan rollback incomplete: ${(failure as Error).message}`);
@@ -509,6 +521,7 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
   const p = pathsFor(options.codexHome);
   if (!existsSync(p.profile) || !isManaged(await readFile(p.profile, "utf8"))) {
     if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1") {
+      reportSetup("PROFILE_MISSING");
       throw new Error("Профиль Tokenplan не найден или заменён. Восстановите его перед удалением.");
     }
     console.log("No managed Tokenplan profile; existing user files were left unchanged.");
@@ -518,6 +531,7 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
   const desktopBak = join(options.codexHome, "config.toml.bak-tokenplan");
   const credential = await readCredential(p.credential);
   if (!credential && process.env.TOKENPLAN_REQUIRE_PROFILE === "1") {
+    reportSetup("CREDENTIAL_INVALID");
     throw new Error("Данные подключения Tokenplan недоступны. Удаление остановлено до проверки устройства.");
   }
   // Read before revoking: an inaccessible backup must not strand the user.
@@ -533,6 +547,7 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
       confirmInactive: true,
     });
     if (status === "inactive") {
+      reportSetup("DEVICE_INACTIVE");
       console.warn("Tokenplan: сервер больше не принимает ключ устройства. Локальное удаление продолжится. Отзыв на сервере не подтверждён. Проверьте список подключённых устройств.");
     }
     // A later failure (e.g. a locked executable) must not require a second
