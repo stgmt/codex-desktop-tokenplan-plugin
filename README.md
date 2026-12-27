@@ -1,33 +1,77 @@
-# Tokenplan for Codex Desktop
+# Tokenplan для Codex Desktop на Windows
 
-## Windows: единый установщик (кандидат, не релиз)
+Плагин добавляет модели вашей подписки Tokenplan в общий список моделей Codex
+и показывает расход рядом с ним. Вход в ChatGPT и модель по умолчанию не меняются.
+Чтобы выбрать другого поставщика, начните новый чат.
 
-Сборка `1.4.0-rc.1` проходит проверку. Публичный маркетплейс не заменяет
-установщик: добавление плагина в Codex само по себе не подключает подписку.
-Не устанавливайте отдельно оригинальный Codex Usage HUD.
+## Установка на Windows x64
 
-1. Установите Codex Desktop для текущего пользователя Windows. Сохраните работу
-   и закройте Codex перед установкой или обновлением.
-2. Запустите `Tokenplan-Codex-1.4.0-rc.1-x64.exe` от своего пользователя.
-   В комплект входят Node.js, локальный источник плагина, подключение моделей
-   и панель расхода подписки. Отдельная установка Node.js не нужна.
-3. Подтвердите вход в браузере на `https://tokenplan.aipomogator.ru/device`.
-   Не передавайте код или ключ в чат. При обновлении используется действующее
-   подключение. Если установка не завершилась, не считайте наличие приложения
-   в списке Windows подтверждением входа.
-4. Откройте новый чат в Codex. Проверьте список моделей и строку расхода рядом
-   с выбором модели. «Нужен вход» и «Нет данных» не означают нулевой расход.
+1. Установите Codex Desktop для своего пользователя Windows и один раз откройте его.
+   Сохраните работу и полностью выйдите из Codex, в том числе из области уведомлений.
+2. Скачайте установщик `Tokenplan-Codex-<версия>-x64.exe` из
+   [последнего стабильного выпуска](https://github.com/stgmt/codex-desktop-tokenplan-plugin/releases/latest).
+   Если стабильного выпуска нет, сборки с пометкой **Pre-release** предназначены только для проверки.
+   Архив исходников и добавление плагина через маркетплейс не заменяют установщик.
+3. Сверьте SHA-256 с опубликованным для этого файла. Например, в PowerShell в папке загрузки:
 
-**Код 21 при установке или обновлении** означает, что клиент не получил ни одной
-модели, которую можно добавить в Codex. Подтверждение в браузере само по себе
-не гарантирует доступ к моделям. Сообщите поддержке Tokenplan номер ошибки и
-время попытки, без ключей и кода входа. Когда доступ восстановится, повторите
-установку.
+   ```powershell
+   Get-FileHash .\Tokenplan-Codex-1.4.0-x64.exe -Algorithm SHA256
+   ```
 
-Для удаления закройте Codex и выберите **Параметры → Приложения → Установленные
-приложения → Tokenplan для Codex Desktop → Удалить**. Для отзыва устройства
-нужно подключение к серверу. Если сервер недоступен, повторите удаление позже.
-Не удаляйте папку приложения вручную: она нужна для отключения плагина.
+   Установщик не подписан сертификатом издателя. При несовпадении суммы или блокировке
+   защитой Windows не запускайте файл и не отключайте защиту. Обратитесь в поддержку.
+4. Запустите установщик от своего пользователя. Node.js и панель расхода входят в комплект.
+   Подтвердите **только свой** запрос в браузере на `https://tokenplan.aipomogator.ru/device`.
+   Не передавайте код входа и ключ другим людям, в том числе в поддержку.
+5. Когда мастер подтвердит подключение, выберите модель Tokenplan в **новом** чате
+   и отправьте короткий запрос. Проверьте ответ и расход подписки. «Нужен вход» и
+   «Нет данных» на панели не означают, что расход равен нулю.
+
+Панель запускает Codex с локальным подключением для отладки. Не открывайте этот порт
+для других компьютеров. После перезагрузки используйте **Пуск → Codex с Tokenplan**.
+Если вы уже открыли Codex без панели, сохраните работу, полностью закройте его и
+запустите через этот пункт. Отдельно устанавливать Codex Usage HUD не нужно.
+
+## Обновление и удаление
+
+- **Обновить:** полностью выйдите из Codex и запустите новый установщик для того же
+  пользователя и профиля. Удалять прежнюю версию не нужно. Действующее подключение
+  используется повторно. Плагин не устанавливает обновления автоматически.
+- **Вход или обновление прервались:** закройте Codex и повторно запустите тот же установщик.
+  Если мастер сообщает о незавершённом восстановлении, не удаляйте папку приложения
+  или резервные копии. Если ошибка повторяется, сообщите поддержке текст ошибки и время.
+- **Код 21:** Tokenplan не вернул ни одной доступной модели. Подтверждение входа в браузере
+  ещё не означает, что подключение готово. Повторите установку после восстановления доступа.
+- **Удалить:** закройте Codex, подключитесь к интернету и выберите **Параметры → Приложения →
+  Установленные приложения → Tokenplan для Codex Desktop → Удалить**. Если отзыв устройства
+  не подтверждён, повторите удаление позже. Не стирайте файлы вручную.
+
+Если в списке есть только модели ChatGPT, проверьте доступ к Tokenplan и откройте
+список снова через минуту. Плагин добавляет модели, только когда получил каталог
+подписки и полный список Codex. Если Codex вернул лишь часть списка, плагин не
+может исключить совпадение имён и оставляет выбор моделей без изменений.
+
+## Сессия Codex
+
+При генерации Codex сам выставляет User-Agent и `thread-id`. Плагин не закрепляет заголовки за профилем. Субагент имеет собственный `thread-id`, а `session-id` может совпадать с родительским. Шлюз передаёт в OpenCode Go значение `thread-id` под именем `x-opencode-session`. При возобновлении чата сохраняется прежний UUID.
+
+Маршрут Tokenplan Responses не поддерживает встроенный поиск Codex. Команда `codex -p tokenplan` использует `web_search = "disabled"` только в файле `tokenplan.config.toml`. Глобальную настройку поиска установщик оставляет прежней.
+
+В Desktop плагин запускает `app-server` через входящий в поставку shim. Он отключает встроенный поиск для `thread/start`, `thread/resume` и `thread/fork` только в потоке Tokenplan. Для этого используется явный провайдер или модель, добавленная плагином в список Codex. При совпадении идентификаторов остаётся родная модель Codex. Если при продолжении или ответвлении передан только идентификатор чата, shim запрашивает у Codex метаданные через `thread/read`, без сообщений. Если принадлежность определить не удалось, запрос завершается ошибкой, а не отправляется другому провайдеру.
+
+Для своего клиента app-server указывайте `modelProvider: "tokenplan"` при создании, продолжении и ответвлении. Запускайте app-server через shim. Если вы запускаете исходный бинарник напрямую, передавайте `config: {web_search: "disabled"}` для этих потоков самостоятельно. Без этой настройки шлюз отклоняет неподдерживаемый инструмент с HTTP 400 `unsupported_web_search`. Никогда не записывайте постоянные `thread-id` и User-Agent в таблицу провайдера.
+
+## Удаление после отзыва на другом устройстве
+
+Обычное удаление вызывает DELETE устройства. При ответе Tokenplan 401 плагин проверяет тем же ключом GET `/api/client/usage` на том же сервере. Только два согласованных ответа об отказе ключу позволяют завершить локальную очистку. В этом случае плагин сообщает, что не может подтвердить новый отзыв на сервере. Пустой ответ, HTML, другой формат ошибки, действующий ключ, таймаут, перенаправление, 403 или 5xx сохраняют возможность повторить удаление. Откат неудачной установки по-прежнему требует успешного отзыва. Ключи, введённые вручную, не отзываются.
+
+## Проверки для разработчиков
+
+Для локальной проверки укажите путь к настоящему исполняемому файлу Codex в `TOKENPLAN_REAL_CODEX_EXE`. После `npm ci` выполните `npm run test:sessions` с Go 1.26.4 и Node 22.18 или новее. На Windows тест использует поставляемый shim, на Linux собирает его. В изолированном профиле проверяются объединённый список моделей, авторизация плагина, дочерний поток, перезапуск, ответвление, новый чат и отсутствие встроенного поиска. Локальный HTTP-сервер имитирует ответы: действующий ключ не нужен. Это не проверка пользовательского интерфейса и не запрос к платному поставщику.
+
+Отдельный ручной сценарий `scripts/e2e-stand.mjs` вызывает платного поставщика через API локального одноразового стенда. Он проверяет учёт одного HTTP-запроса. Для сквозной приёмки нужны независимые пользователи и процессы Codex.
+
+Вне CI укажите адрес стенда на loopback в `TOKENPLAN_STAND_URL`, сессию его владельца в `TOKENPLAN_OWNER_SESSION`, назначенный внешний прокси в `TOKENPLAN_PROXY_URL`, идентификатор квоты в `TOKENPLAN_GO_SCOPE`, подтверждённую цену в `TOKENPLAN_GO_PRICE_USD` и ключ в `OPENCODE_GO_API_KEY`. Передавайте секреты через защищённое окружение. Скрипт проверяет результат импорта и пробу прокси до чтения ключа. После привязки через `proxy_ids` он перечитывает объект, назначение и окна. При ошибке остановите запуск, не переключайте маршрут. Удалите одноразовый стенд после проверки.
 
 ## How it works
 
@@ -91,8 +135,8 @@ On Windows, setup also copies the merged-picker shim (`shim/codex.exe`
 from this bundle) to `~/.codex/tokenplan/shim/` and sets the user
 environment variable `CODEX_CLI_PATH` to the versioned executable. If
 `CODEX_CLI_PATH` already points somewhere else, setup stops without replacing
-it. `--no-shim` skips this step (the provider still works per
-chat via the `tokenplan` profile). Uninstall removes the variable again
+it. `--no-shim` skips this step. The standalone CLI profile remains usable.
+Direct app-server clients must disable web search for Tokenplan threads. Uninstall removes the variable again
 when it still points at our shim.
 
 Start Codex CLI with the profile: `codex -p tokenplan`.
@@ -105,7 +149,7 @@ or the `tokenplan-codex` bin):
 | Command | What it does |
 | --- | --- |
 | `install` / `setup` | Device login (or `--paste`), validate key, store credential, write catalog + `tokenplan` profile + provider table (native default untouched), install merged-picker shim on Windows (`--no-shim` opts out) |
-| `refresh` | Rewrite `~/.codex/tokenplan/models.json` from `GET /v1/models` (fail-closed: an empty/failed fetch never overwrites a good catalog) and check for a newer release tag (stderr notice only) |
+| `refresh` | Rewrite `~/.codex/tokenplan/models.json` from `GET /v1/models` (an empty/failed fetch never overwrites a good catalog) and check for a newer stable Windows installer on GitHub (stderr notice only) |
 | `uninstall` | Restore the pre-install `tokenplan.config.toml` from `.bak` when one exists (otherwise remove the profile), roll back unchanged Tokenplan settings in Desktop's `config.toml` without restoring the whole file, remove the shim and its `CODEX_CLI_PATH`, remove our usage prompt, and remove credentials and catalog |
 | `usage [--json]` | Print subscription usage. Weekly usage is shown honestly as a percent of the **monthly** limit with its weekly cap (50%) |
 | `doctor` | PASS/WARN/FAIL checks: credential file, key validation, profile |
@@ -137,10 +181,6 @@ Files written under `$CODEX_HOME`:
 
 ## Repository layout
 
-This directory will become the standalone public repository
-`stgmt/codex-desktop-tokenplan-plugin`; it is already laid out as that
-repository's root:
-
 - `src/` — installer sources (`cli.ts` entry, gateway client, profile
   writer, catalog mapper, credential store, usage prompt)
 - `shim/` — merged-picker shim sources (`main.go`) and the built Windows
@@ -154,8 +194,9 @@ repository's root:
   (fork of `fengbuming/codex-usage-hud` v1.7.1, MIT): trimmed pill-only
   Russian Tokenplan usage HUD (renderer injection via CDP). See
   `hud/TOKENPLAN-FORK.md` for the strip list, pill requirements and upstream
-  maintenance process. Installer integration is in progress (T-CDTP-16 in
-  Tokenplan specs, DEC-CODEX-HUD-FORK).
+  maintenance process.
+- `scripts/tokenplan.iss` and `scripts/windows-setup.mjs` — Windows installer,
+  registration, update recovery and removal
 - `.agents/plugins/marketplace.json` — the Tokenplan marketplace entry
 - `test/` — `node --test` suites (profile writer, catalog mapper,
   credential modes, end-to-end install against a fake gateway)
@@ -187,6 +228,11 @@ npm test
 ```
 
 `npm run build -- --cli-only` rebuilds JavaScript only. It is not a Windows
-delivery check. The installer and picker integration tests use a dedicated
-Windows VM and an isolated `CODEX_HOME`. They use a loopback gateway and do
-not establish access to a real subscription or prove the pill is visible.
+delivery check. Windows CI uses a real Codex CLI, a local test server and an
+isolated `CODEX_HOME` to register the published RC package, roll back a failed
+update, update in place and uninstall. It also checks that the installer refuses
+to proceed without Codex Desktop. A separate CI-only installer exercises the
+Windows registry, Start menu and uninstaller using a known CLI directory in
+place of Desktop discovery. Neither test proves that the Windows wizard,
+sign-in or usage panel works in Desktop. Run the separate Windows 11 tests
+with the unmodified installer and verify the subscription and visible panel.

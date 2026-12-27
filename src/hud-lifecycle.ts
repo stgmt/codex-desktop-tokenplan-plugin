@@ -1,3 +1,15 @@
+export function hudEnvironment(inherited: NodeJS.ProcessEnv, home: string, picker: string | null): NodeJS.ProcessEnv {
+  // Windows broadcasts the new user environment but cannot update the
+  // running installer's copy. Its children would still launch the old shim.
+  const env = { ...inherited };
+  for (const key of Object.keys(env)) {
+    if (/^(CODEX_CLI_PATH|CODEX_HOME|TOKENPLAN_HUD_LAUNCH)$/i.test(key)) delete env[key];
+  }
+  env.CODEX_HOME = home;
+  if (picker) env.CODEX_CLI_PATH = picker;
+  return env;
+}
+
 export interface HudProcess {
   running(): Promise<boolean>;
   stop(): Promise<void>;

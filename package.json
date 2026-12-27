@@ -1,6 +1,6 @@
 {
   "name": "codex-desktop-tokenplan-plugin",
-  "version": "1.4.0-rc.1",
+  "version": "1.4.0",
   "description": "Tokenplan provider for Codex Desktop: subscription login, catalog, separate usage",
   "license": "MIT",
   "type": "module",
@@ -12,6 +12,7 @@
   },
   "scripts": {
     "build": "esbuild src/cli.ts --bundle --platform=node --format=esm --target=node20 --outfile=dist/cli.js && node scripts/copy-plugin-dist.mjs",
+    "test:sessions": "node scripts/session-smoke.mjs",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test \"test/**/*.test.ts\""
   },

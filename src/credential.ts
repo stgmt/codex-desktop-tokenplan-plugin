@@ -8,6 +8,7 @@ export interface Credential {
   token_id: string | null;
   device_label: string | null;
   gateway_base: string;
+  pending_profile_backup?: string;
 }
 
 export interface Paths {
@@ -45,6 +46,7 @@ export async function readCredential(path: string): Promise<Credential | null> {
       token_id: normalizeTokenId(parsed.token_id),
       device_label: typeof parsed.device_label === "string" ? parsed.device_label : null,
       gateway_base: typeof parsed.gateway_base === "string" ? parsed.gateway_base : "",
+      ...(typeof parsed.pending_profile_backup === "string" && { pending_profile_backup: parsed.pending_profile_backup }),
     };
   } catch {
     return null;

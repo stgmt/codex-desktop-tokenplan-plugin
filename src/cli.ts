@@ -7,8 +7,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { nodeCommand } from "./runtime.ts";
-import { activateHud } from "./hud-lifecycle.ts";
+import { activateHud, hudEnvironment } from "./hud-lifecycle.ts";
+import { isHudRunning } from "./hud-process.ts";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { codexHomeOf, effectiveApiBase, effectiveGatewayBase, pathsFor, readCredential, writeCredential, INSTALL_HINT } from "./credential.ts";
@@ -16,6 +16,7 @@ import { installUsagePrompt, removeUsagePrompt, usagePromptPath } from "./usage-
 import { runDoctor } from "./doctor.ts";
 import {
   deviceStart,
+  DeviceKeyDenied,
   fetchModels,
   fetchUsage,
   formatUsage,
@@ -24,9 +25,10 @@ import {
   openBrowser,
   pollDeviceToken,
   revokeDevice,
+  usageRejectsKey,
   type GatewayConfig,
 } from "./gateway.ts";
-import { applyDesktopProvider, applyProfile, isManaged, parseProfile, PROVIDER, renderConfig, renderProfile, restoreDesktopConfig } from "./profile.ts";
+import { applyDesktopProvider, applyProfile, checkDesktopProvider, desktopProviderToRestore, isManaged, parseProfile, PROVIDER, renderConfig, renderProfile, restoreDesktopConfig } from "./profile.ts";
 import { table } from "./table.ts";
 import { VERSION } from "./version.ts";
 import { EmptyCatalogError } from "./models.ts";
@@ -175,11 +177,7 @@ function hudProcess(exe: string, home: string) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
       throw error;
     }
-    if (!/^[1-9]\d{0,9}$/.test(pid)) throw new Error("Не удалось определить владельца панели.");
-    const path = windowsCommand(`$p=Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { if (!$p.Path) {throw 'unknown owner'}; $p.Path }`);
-    if (!path) return false;
-    if (path.toLowerCase() !== exe.toLowerCase()) throw new Error("Запущена другая панель. Tokenplan не будет её останавливать.");
-    return true;
+    return isHudRunning(pid, exe, windowsCommand);
   }
   async function stop() {
     if (!await running()) return;
@@ -194,8 +192,9 @@ function hudProcess(exe: string, home: string) {
     let started = false;
     let child: ReturnType<typeof spawn> | undefined;
     try {
+      const current = hudEnvironment(process.env, home, pickerPath());
       child = spawn(exe, ["--daemon"], {detached:true, stdio:"ignore", windowsHide:true,
-        env: {...env, TOKENPLAN_HUD_LAUNCH:ticket}});
+        env: {...current, TOKENPLAN_HUD_LAUNCH:ticket}});
       let failed: Error | undefined;
       child.once("error", error => { failed = error; });
       child.unref();
@@ -286,22 +285,36 @@ async function verifiedBackup(p: ReturnType<typeof pathsFor>) {
   return data;
 }
 
+// The wizard localizes fixed codes. Never send paths, server replies or keys
+// as part of this protocol, including on Windows with a non-Cyrillic code page.
+type SetupNotice = "PROFILE_MISSING" | "PROFILE_CHANGED" | "CREDENTIAL_INVALID" | "GATEWAY_UNAVAILABLE"
+  | "PICKER_FAILED" | "HUD_FAILED" | "DEVICE_INACTIVE" | "CONNECT_FAILED" | "DISCONNECT_FAILED";
+function reportSetup(code: SetupNotice) {
+  if (process.env.TOKENPLAN_SETUP_REPORT === "1") console.error(`TOKENPLAN_SETUP=${code}`);
+}
+
 async function install(options: Options, config: GatewayConfig): Promise<void> {
   const p = pathsFor(options.codexHome);
   const savedLogin = await readCredential(p.credential);
   const desktopBak = join(options.codexHome, "config.toml.bak-tokenplan");
-  const managed = existsSync(p.profile) && isManaged(await readFile(p.profile, "utf8"));
+  const existingText = existsSync(p.profile) ? await readFile(p.profile, "utf8") : null;
+  const managed = existingText !== null && isManaged(existingText);
   const savedBackup = managed ? await verifiedBackup(p) : null;
-  if (!managed && (existsSync(p.profileBak) || existsSync(desktopBak))) {
+  // A crash after creating the first backup but before replacing the profile
+  // leaves two identical files. Only resume with our recorded original.
+  const resumeBackup = !managed && existsSync(p.profileBak) && existingText !== null &&
+    savedLogin?.pending_profile_backup === backupStamp(existingText);
+  if (!managed && ((existsSync(p.profileBak) && !resumeBackup) || existsSync(desktopBak))) {
     throw new Error("Уже существует резервная копия настроек Codex. Сохраните её отдельно перед установкой.");
   }
   if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1" && (!savedLogin || !managed)) {
+    reportSetup(!managed ? "PROFILE_MISSING" : "CREDENTIAL_INVALID");
     throw new Error("Установленный профиль Tokenplan повреждён или заменён. Обновление остановлено.");
   }
   if (savedLogin && savedLogin.gateway_base !== config.gatewayBase) {
     throw new Error("Gateway changed. Disconnect the previous Tokenplan profile before changing servers.");
   }
-  const loginResult: LoginResult = savedLogin && !options.paste
+  let loginResult: LoginResult = savedLogin && !options.paste
     ? {apiKey: savedLogin.api_key, tokenId: savedLogin.token_id, deviceLabel: savedLogin.device_label, justIssued: false}
     : await login(options, config);
 
@@ -320,23 +333,60 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
   let shimNote = "";
   let promptNote = "";
   let hudNote = "";
+  let step: SetupNotice = "GATEWAY_UNAVAILABLE";
   try {
-    models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
+    try {
+      models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
+    } catch (error) {
+      // Only a resumed first connection may need a new browser approval.
+      // A regular update must never silently register another device.
+      if (!(error instanceof DeviceKeyDenied) || process.env.TOKENPLAN_RESUME_LOGIN !== "1" ||
+          process.env.TOKENPLAN_REQUIRE_PROFILE === "1" || !savedLogin?.token_id || options.paste ||
+          !(await usageRejectsKey(effectiveApiBase(savedLogin, config.apiBase), savedLogin.api_key))) throw error;
+      loginResult = await login(options, config);
+      models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
+    }
     if (options.paste && savedLogin?.token_id) {
       throw new Error("Disconnect the linked Tokenplan device before replacing it with a pasted key.");
     }
+    step = "PROFILE_CHANGED";
     const desktopPath = join(options.codexHome, "config.toml");
     const desktopText = existsSync(desktopPath) ? await readFile(desktopPath, "utf8") : null;
     const desktopExisting = desktopText?.trim() ? parseProfile(desktopText) : {};
-    const existingText = existsSync(p.profile) ? await readFile(p.profile, "utf8") : null;
+    if ((existsSync(p.profile) ? await readFile(p.profile, "utf8") : null) !== existingText) {
+      throw new Error("Профиль Codex изменился во время подключения. Повторите установку.");
+    }
     const existing = existingText?.trim() ? parseProfile(existingText) : {};
-    await replace(p.credential, () => writeCredential(p.credential, {
-      version: 1,
+    const profileOptions = {
+      baseUrl: config.gatewayBase,
+      catalogPath: p.catalog,
+      catalogUrl: `${config.gatewayBase.replace(/\/+$/, "")}/codex/models`,
+      cliPath: SELF_CLI,
+    };
+    const profile = applyProfile(existing, profileOptions);
+    const stamp = backupStamp(managed ? savedBackup : existingText);
+    const profileText = `${renderProfile(profile)}\n${stamp}\n`;
+    // The profile and Desktop config are separate atomic writes. Only the exact
+    // staged profile and its previously verified provider may resume mid-pair.
+    const provider = table(desktopExisting.model_providers)[PROVIDER];
+    const fingerprint = createHash("sha256").update(JSON.stringify(provider ?? null)).digest("hex");
+    const pending = `${profileText}# tokenplan-pending-desktop: ${fingerprint}`;
+    const initial = desktopText !== null && (!managed || existingText === `${pending} initial\n`);
+    const changing = provider !== undefined && !isDeepStrictEqual(provider, table(profile.model_providers)[PROVIDER]);
+    const staged = initial ? `${pending} initial\n` : changing ? `${pending} update\n` : profileText;
+    const resuming = staged !== profileText && existingText === staged;
+    if (managed && !resuming) checkDesktopProvider(desktopExisting, existing, config.gatewayBase, "install");
+    const credential = {
+      version: 1 as const,
       api_key: loginResult.apiKey,
       token_id: loginResult.tokenId,
       device_label: loginResult.deviceLabel,
       gateway_base: config.gatewayBase,
-    }));
+    };
+    const needsBackup = existingText !== null && !managed;
+    step = "CONNECT_FAILED";
+    await replace(p.credential, () => writeCredential(p.credential, needsBackup
+      ? { ...credential, pending_profile_backup: stamp } : credential));
 
     const catalogText = `${JSON.stringify(models.catalog, null, 2)}\n`;
     await replace(p.catalog, () => writeAtomic(p.catalog, catalogText));
@@ -344,33 +394,36 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
 
     // Бэкап хранит именно до-плагинный оригинал: профиль, который мы сами ведём
     // (маркер), в бэкап не копируем, иначе reinstall затёр бы оригинал своим же.
-    if (existingText !== null && !isManaged(existingText) && !existsSync(p.profileBak)) {
+    if (needsBackup && !resumeBackup) {
       await replace(p.profileBak, () => writeFile(p.profileBak, existingText, {flag: "wx", mode: 0o600}));
     }
-    const catalogUrl = `${config.gatewayBase.replace(/\/+$/, "")}/codex/models`;
-    const profileOptions = {
-      baseUrl: config.gatewayBase,
-      catalogPath: p.catalog,
-      catalogUrl,
-      cliPath: SELF_CLI,
-    };
-    const profile = applyProfile(existing, profileOptions);
-    const stamp = backupStamp(managed ? savedBackup : existingText);
-    await replace(p.profile, () => writeAtomic(p.profile, `${renderProfile(profile)}\n${stamp}\n`));
+    if (resumeBackup && (!(await lstat(p.profileBak)).isFile() || !(await readFile(p.profileBak)).equals(Buffer.from(existingText)))) {
+      throw new Error("Копия профиля изменилась во время подключения. Проверьте её перед повтором.");
+    }
+    await replace(p.profile, () => writeAtomic(p.profile, staged));
+    if (needsBackup) await writeCredential(p.credential, credential);
 
     // Codex Desktop reads <CODEX_HOME>/config.toml, not the CLI profile: add
     // only the provider table there (the native default stays), with a
     // one-time backup of the owner's original file.
-    if (desktopText !== null && !existsSync(desktopBak)) {
-      await replace(desktopBak, () => writeFile(desktopBak, desktopText, {flag: "wx", mode: 0o600}));
+    // A missing file before the first install has no snapshot. A later
+    // reinstall must never turn our own provider into the user's original.
+    if (initial) {
+      if (resuming && existsSync(desktopBak)) {
+        if (await readFile(desktopBak, "utf8") !== desktopText) throw Error("Копия настроек Codex не совпадает с исходной. Проверьте её перед повтором.");
+      } else {
+        await replace(desktopBak, () => writeFile(desktopBak, desktopText, {flag: "wx", mode: 0o600}));
+      }
     }
     await replace(desktopPath, () => writeAtomic(desktopPath, renderConfig(applyDesktopProvider(desktopExisting, profileOptions))));
+    if (staged !== profileText) await writeAtomic(p.profile, profileText);
 
     if (process.platform !== "win32") {
       shimNote = "merged-picker shim is Windows-only; the provider still works per chat";
     } else if (options.noShim || process.env.TOKENPLAN_NO_SHIM === "1") {
       shimNote = "merged-picker shim skipped (--no-shim)";
     } else {
+      step = "PICKER_FAILED";
       const shimDir = join(p.tokenplanDir, "shim");
       const current = pickerPath();
       if (current !== null && !isOurShimPath(current, shimDir)) {
@@ -393,6 +446,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     if (process.platform !== "win32") {
       hudNote = "HUD pill is Windows-only; the provider still works per chat";
     } else {
+      step = "HUD_FAILED";
       const hudDest = join(p.tokenplanDir, "hud", "codex-hud.exe");
       const binary = await readFile(SELF_HUD);
       if (binary.subarray(0, 2).toString() !== "MZ") throw new Error("Invalid bundled Tokenplan HUD");
@@ -422,6 +476,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     }
 
   } catch (error) {
+    reportSetup(error instanceof DeviceKeyDenied ? "CREDENTIAL_INVALID" : step);
     for (const restore of undo.reverse()) {
       try { await restore(); } catch (failure) {
         console.error(`Tokenplan rollback incomplete: ${(failure as Error).message}`);
@@ -466,6 +521,7 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
   const p = pathsFor(options.codexHome);
   if (!existsSync(p.profile) || !isManaged(await readFile(p.profile, "utf8"))) {
     if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1") {
+      reportSetup("PROFILE_MISSING");
       throw new Error("Профиль Tokenplan не найден или заменён. Восстановите его перед удалением.");
     }
     console.log("No managed Tokenplan profile; existing user files were left unchanged.");
@@ -475,6 +531,7 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
   const desktopBak = join(options.codexHome, "config.toml.bak-tokenplan");
   const credential = await readCredential(p.credential);
   if (!credential && process.env.TOKENPLAN_REQUIRE_PROFILE === "1") {
+    reportSetup("CREDENTIAL_INVALID");
     throw new Error("Данные подключения Tokenplan недоступны. Удаление остановлено до проверки устройства.");
   }
   // Read before revoking: an inaccessible backup must not strand the user.
@@ -486,7 +543,13 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
     }
     // A read-only credential cannot record revocation on Windows.
     await (await open(p.credential, "r+")).close();
-    await revokeDevice(effectiveApiBase(credential, config.apiBase), credential.api_key, credential.token_id);
+    const status = await revokeDevice(effectiveApiBase(credential, config.apiBase), credential.api_key, credential.token_id, {
+      confirmInactive: true,
+    });
+    if (status === "inactive") {
+      reportSetup("DEVICE_INACTIVE");
+      console.warn("Tokenplan: сервер больше не принимает ключ устройства. Локальное удаление продолжится. Отзыв на сервере не подтверждён. Проверьте список подключённых устройств.");
+    }
     // A later failure (e.g. a locked executable) must not require a second
     // authenticated DELETE with the key that the server just revoked.
     await writeCredential(p.credential, {...credential, token_id: null});
@@ -498,25 +561,11 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
     // recovery data intact so the user can correct the file and retry.
     const current = text.trim() ? parseProfile(text) : {};
     const original = backup?.trim() ? parseProfile(backup) : {};
-    // Codex can invoke uninstall from a different installed bundle than the
-    // one used during setup. Our marked profile records the original path.
-    let installedCli = SELF_CLI;
-    if (existsSync(p.profile)) {
-      const profile = await readFile(p.profile, "utf8");
-      if (isManaged(profile)) {
-        const parsed = parseProfile(profile);
-        const auth = table(table(table(parsed.model_providers)[PROVIDER]).auth);
-        if (Array.isArray(auth.args) && auth.args.length === 2
-          && typeof auth.args[0] === "string" && auth.args[1] === "auth" && auth.command === nodeCommand(auth.args[0])) {
-          installedCli = auth.args[0];
-        }
-      }
-    }
+    const profile = parseProfile(await readFile(p.profile, "utf8"));
     const restored = restoreDesktopConfig(current, original, {
+      profile,
       baseUrl: credential?.gateway_base ?? "",
       catalogPath: p.catalog,
-      catalogUrl: credential?.gateway_base ? `${credential.gateway_base.replace(/\/+$/, "")}/codex/models` : "",
-      cliPath: installedCli,
     });
     await disconnectDevice();
     if (!isDeepStrictEqual(current, restored)) {
@@ -526,14 +575,14 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
     // Keep the original snapshot for manual recovery if a managed provider
     // was edited in place or could not be identified.
     if (backup !== null && isDeepStrictEqual(
-      table(restored.model_providers)[PROVIDER], table(original.model_providers)[PROVIDER],
+      table(restored.model_providers)[PROVIDER], desktopProviderToRestore(original, profile),
     )) {
       await rm(desktopBak, { force: true });
     }
   } else {
     await disconnectDevice();
   }
-  if (process.platform === "win32") {
+  if (process.platform === "win32" && process.env.TOKENPLAN_NO_SHIM !== "1") {
     const shimDir = join(p.tokenplanDir, "shim");
     const current = pickerPath();
     const ours = isOurShimPath(current, shimDir);
@@ -593,7 +642,14 @@ async function usage(options: Options, config: GatewayConfig): Promise<void> {
   const p = pathsFor(options.codexHome);
   const credential = await readCredential(p.credential);
   if (!credential) throw new Error(`no stored credential at ${p.credential}; ${INSTALL_HINT}`);
-  const result = await fetchUsage(effectiveApiBase(credential, config.apiBase), credential.api_key);
+  // Error bodies and JSON parser errors can contain private gateway data.
+  const result = await fetchUsage(effectiveApiBase(credential, config.apiBase), credential.api_key).catch(() => null);
+  const active = await readCredential(p.credential);
+  if (!active || active.api_key !== credential.api_key || active.token_id !== credential.token_id ||
+      active.gateway_base !== credential.gateway_base) {
+    throw new Error("Подключение Tokenplan изменилось. Повторите запрос расхода.");
+  }
+  if (!result) throw new Error("Не удалось получить расход Tokenplan. Проверьте подключение и вход.");
   if (options.json) console.log(JSON.stringify(result.raw, null, 2));
   else console.log(formatUsage(result));
 }
