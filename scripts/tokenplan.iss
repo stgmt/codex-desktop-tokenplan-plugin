@@ -64,6 +64,8 @@ begin
     Result := 'В Codex Desktop уже подключён другой источник плагина Tokenplan. Проверьте источники плагинов.'
   else if Line = 'TOKENPLAN_SETUP=RETRY_SAME' then
     Result := 'Установка прервалась. Полностью закройте Codex Desktop и запустите тот же установщик Tokenplan.'
+  else if Line = 'TOKENPLAN_SETUP=FINISH_UNINSTALL' then
+    Result := 'Сначала завершите удаление Tokenplan через список установленных приложений Windows. Затем запустите установку заново.'
   else if Line = 'TOKENPLAN_SETUP=ROLLBACK_FAILED' then
     Result := 'Не удалось восстановить предыдущую версию Tokenplan. Сохраните резервную копию, закройте Codex Desktop и повторите установку.'
   else if Line = 'TOKENPLAN_SETUP=CONNECT_FAILED' then
@@ -240,7 +242,7 @@ begin
       if CatalogUnavailable then
         FinishText := 'Tokenplan не вернул доступных моделей. Обратитесь в поддержку Tokenplan и укажите код 21. Повторите установку, когда модели станут доступны.'
       else
-        FinishText := 'Файлы установлены, но подключение не завершено. Проверьте Codex Desktop и вход, затем повторите установку.';
+        FinishText := 'Файлы установлены, но подключение не завершено. Проверьте вход, полностью закройте Codex Desktop и запустите тот же установщик Tokenplan.';
     end;
   end;
   if Connected then begin

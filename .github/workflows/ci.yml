@@ -118,7 +118,7 @@ jobs:
         shell: pwsh
         run: |
           $license = Join-Path $env:RUNNER_TEMP 'node-LICENSE.txt'
-          Invoke-WebRequest 'https://raw.githubusercontent.com/nodejs/node/v24.17.0/LICENSE' -OutFile $license
+          Invoke-WebRequest 'https://raw.githubusercontent.com/nodejs/node/v24.17.0/LICENSE' -OutFile $license -MaximumRetryCount 3 -RetryIntervalSec 5
           $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
           ./scripts/build-windows.ps1 -NodeLicense $license -NodeBinary (Get-Command node.exe).Source -Compiler $compiler -OutputDir $env:RUNNER_TEMP
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version

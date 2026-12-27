@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -265,7 +265,9 @@ test("pending phase only permits upgrade recovery, not install or uninstall side
   const beforeMarker = readFileSync(ctx.marker);
   const beforeCli = readFileSync(ctx.cliFile);
   for (const command of ["install", "uninstall"] as const) {
-    assert.throws(() => runSetup([command], options(ctx, ctx.root)), /Обновление Tokenplan не завершено/);
+    assert.equal(main([command], options(ctx, ctx.root)), 1);
+    assert.match(ctx.calls.errors.at(-1)!, /Обновление Tokenplan не завершено/);
+    assert.match(ctx.calls.errors.at(-1)!, /^TOKENPLAN_SETUP=RETRY_SAME$/m);
     assert.ok(readFileSync(ctx.marker).equals(beforeMarker));
     assert.ok(readFileSync(ctx.cliFile).equals(beforeCli));
     assert.deepEqual(ctx.calls.configure, []);
@@ -381,7 +383,9 @@ test("an interrupted uninstall cannot be converted into an active upgrade", t =>
     const text = JSON.stringify({ ...record, phase });
     writeFileSync(ctx.marker, text);
     for (const command of ["install", "upgrade"]) {
-      assert.throws(() => runSetup([command, ctx.root], options(ctx, command === "upgrade" ? ctx.stage : ctx.root)), /завершите удаление/i);
+      assert.equal(main([command, ctx.root], options(ctx, command === "upgrade" ? ctx.stage : ctx.root)), 1);
+      assert.match(ctx.calls.errors.at(-1)!, /завершите удаление/i);
+      assert.match(ctx.calls.errors.at(-1)!, /^TOKENPLAN_SETUP=FINISH_UNINSTALL$/m);
       assert.equal(readFileSync(ctx.marker, "utf8"), text);
       assert.deepEqual(ctx.calls.registrations, []);
       assert.deepEqual(ctx.calls.configure, []);
@@ -440,7 +444,10 @@ test("a failed journal commit after configuration must not downgrade files under
   assert.equal(readFileSync(ctx.cliFile, "utf8"), readFileSync(profile, "utf8"));
   assert.deepEqual(ctx.calls.registrations, ["1.1.0"]);
   assert.doesNotMatch(ctx.calls.errors[0]!, /предыдущая версия Tokenplan восстановлена/i);
-  assert.throws(() => runSetup(["uninstall"], options(ctx, ctx.root)), /Обновление Tokenplan не завершено/);
+  assert.match(ctx.calls.errors[0]!, /^TOKENPLAN_SETUP=RETRY_SAME$/m);
+  assert.equal(main(["uninstall"], options(ctx, ctx.root)), 1);
+  assert.match(ctx.calls.errors[1]!, /Обновление Tokenplan не завершено/);
+  assert.match(ctx.calls.errors[1]!, /^TOKENPLAN_SETUP=RETRY_SAME$/m);
   ctx.io.configure = () => 0;
   writeFileSync(ctx.cliFile, "unrelated edit");
   assert.throws(() => runSetup(["upgrade", ctx.root], options(ctx, ctx.stage)), /изменён/i);
@@ -471,6 +478,25 @@ function firstInstall(t: TestContext) {
   return { ctx, commands };
 }
 
+// РИСК: имитируем недоступность журнала в момент записи результата подключения.
+test("first login journal failure directs the user to the same installer", t => {
+  const { ctx } = firstInstall(t);
+  const held = join(ctx.base, "held.json");
+  ctx.io.configure = () => {
+    renameSync(ctx.marker, held);
+    mkdirSync(ctx.marker);
+    return 0;
+  };
+  assert.equal(main(["install", ctx.stage], options(ctx, ctx.root)), 1);
+  assert.equal(JSON.parse(readFileSync(held, "utf8")).phase, "connecting");
+  assert.match(ctx.calls.errors[0]!, /^TOKENPLAN_SETUP=RETRY_SAME$/m);
+  rmdirSync(ctx.marker);
+  renameSync(held, ctx.marker);
+  assert.equal(main(["upgrade", ctx.root], options(ctx, ctx.stage)), 1);
+  assert.equal(JSON.parse(readFileSync(held, "utf8")).phase, "connecting");
+  assert.match(ctx.calls.errors[1]!, /^TOKENPLAN_SETUP=RETRY_SAME$/m);
+});
+
 // РИСК: воспроизводим состояние файлов после прерывания CLI. Сам CLI
 // с прерыванием после замены профиля проверяется в integration.test.ts.
 test("first install retains the journal if the CLI exits after writing the credential or profile", t => {
@@ -492,7 +518,9 @@ test("first install retains the journal if the CLI exits after writing the crede
     assert.equal(readMarker(ctx).phase, "connecting");
     assert.match(ctx.calls.errors[0]!, /тот же установщик/);
     assert.match(ctx.calls.errors[0]!, /^TOKENPLAN_SETUP=RETRY_SAME$/m);
-    assert.throws(() => runSetup(["uninstall"], options(ctx, ctx.root)), /перед удалением/);
+    assert.equal(main(["uninstall"], options(ctx, ctx.root)), 1);
+    assert.match(ctx.calls.errors[1]!, /перед удалением/);
+    assert.match(ctx.calls.errors[1]!, /^TOKENPLAN_SETUP=RETRY_SAME$/m);
     assert.ok(!commands.some(args => args.includes("remove")));
     assert.equal(readFileSync(key, "utf8"), "fixture");
     assert.equal(readFileSync(profile, "utf8"), step === "credential" ? "original" : "prepared");
@@ -582,6 +610,8 @@ test("Inno uses ASCII setup codes and local UTF-8 messages for non-Cyrillic Wind
   for (const code of ["TOKENPLAN_SETUP=CONNECT_FAILED", "TOKENPLAN_SETUP=DEVICE_INACTIVE", "TOKENPLAN_STATE=RESTORED"]) {
     assert.ok(messages.has(code), `missing localized message for ${code}`);
   }
+  assert.match(messages.get("TOKENPLAN_SETUP=RETRY_SAME")!, /тот же установщик/);
+  assert.match(messages.get("TOKENPLAN_SETUP=FINISH_UNINSTALL")!, /сначала завершите удаление/i);
   for (const [code, message] of messages) {
     assert.match(message, /[А-Яа-яЁё]{4}/u, code);
     assert.doesNotMatch(message, /\?\?|\uFFFD/u, code);

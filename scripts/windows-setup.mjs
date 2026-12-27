@@ -134,10 +134,10 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
   if (state.home !== home) throw new SetupFailure('Tokenplan настроен для другого профиля Codex. Настройки не изменены.', 'OTHER_PROFILE');
   if (!PHASES.includes(state.phase) || !Array.isArray(state.files)) throw Error('Повреждена запись установки Tokenplan.');
   if (['rollback', 'applying'].includes(state.phase) && !upgrade) {
-    throw Error('Обновление Tokenplan не завершено. Закройте Codex Desktop полностью и повторно запустите тот же установщик.');
+    throw new SetupFailure('Обновление Tokenplan не завершено. Закройте Codex Desktop полностью и повторно запустите тот же установщик.', 'RETRY_SAME');
   }
   if (action !== 'uninstall' && !['connecting', 'active', 'rollback', 'applying'].includes(state.phase)) {
-    throw Error('Сначала завершите удаление Tokenplan через список установленных приложений Windows. Затем запустите установку заново.');
+    throw new SetupFailure('Сначала завершите удаление Tokenplan через список установленных приложений Windows. Затем запустите установку заново.', 'FINISH_UNINSTALL');
   }
   if (action === 'uninstall' && !hasRecord) return 0;
   const connected = state.phase !== 'connecting';
@@ -370,8 +370,8 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
     const profile = join(home, 'tokenplan.config.toml'), backup = `${profile}.bak`;
     const key = join(home, 'tokenplan', 'credential.json');
     if (state.phase === 'connecting') {
-      // No successful login yet: there is no device or profile for us to remove.
-      if (existsSync(key)) throw Error('Подключение было прервано. Завершите его тем же установщиком перед удалением.');
+      // An interrupted install can have a device before the journal is active.
+      if (existsSync(key)) throw new SetupFailure('Подключение было прервано. Завершите его тем же установщиком перед удалением.', 'RETRY_SAME');
       save('plugin');
     }
     if (state.phase === 'active') {
@@ -432,10 +432,12 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
       if (!market) run('marketplace', 'add', root);
       register(pluginVersion(stage));
       configure('install');
-      const copies = state.rollback?.changes;
-      save('active', [...expected.values()]);
-      if (backup) discardCopies(backup, copies);
     } catch (error) { throw Error(`${safeMessage(error)} ${retrySame}`); }
+    const copies = state.rollback?.changes;
+    try { save('active', [...expected.values()]); } catch {
+      throw new SetupFailure(retrySame, 'RETRY_SAME');
+    }
+    if (backup) discardCopies(backup, copies);
     return 0;
   }
 
@@ -528,7 +530,7 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
     // The CLI has committed the new profile. Rolling back the package alone
     // would leave it pointing at a different version of the picker.
     try { save('active', [...owned.values()]); } catch {
-      throw Error('Не удалось записать результат обновления. Закройте Codex Desktop и повторно запустите тот же установщик Tokenplan.');
+      throw new SetupFailure('Не удалось записать результат обновления. Закройте Codex Desktop и повторно запустите тот же установщик Tokenplan.', 'RETRY_SAME');
     }
     discardCopies(backup, changes);
   } else if (action === 'uninstall') {
@@ -571,7 +573,7 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
     }
     if (!connected) {
       try { save('active'); } catch {
-        throw Error('Не удалось записать результат подключения. Закройте Codex Desktop и повторно запустите тот же установщик Tokenplan.');
+        throw new SetupFailure('Не удалось записать результат подключения. Закройте Codex Desktop и повторно запустите тот же установщик Tokenplan.', 'RETRY_SAME');
       }
     }
   }

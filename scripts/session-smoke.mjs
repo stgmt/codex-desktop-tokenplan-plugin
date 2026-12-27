@@ -41,7 +41,7 @@ const server = createServer(async (req, res) => {
   const { tools } = JSON.parse(raw);
   const h = req.headers;
   const n = calls.push({ search: tools.some(t => ["web_search", "web_search_preview"].includes(t.type)), thread: h["thread-id"], session: h["session-id"],
-    parent: h["x-codex-parent-thread-id"], ua: h["user-agent"], expectedUA });
+    parent: h["x-codex-parent-thread-id"], ua: h["user-agent"], uaCount: req.headersDistinct["user-agent"]?.length, expectedUA });
   // Let the child start before completing the parent's follow-up.
   if (n === 2 && !h["x-codex-parent-thread-id"]) await delay(1500);
   const id = "resp_" + n;
@@ -81,7 +81,9 @@ async function chat(previous, fork = false) {
     }
   }
   try {
-    send("initialize", { clientInfo: { name: "tokenplan_protocol_check", version: "1.0" },
+    // РИСК: воспроизводим имя клиента из журнала Desktop 26.1218.6710.0
+    // только в тесте на loopback. Сам User-Agent формирует настоящий Codex.
+    send("initialize", { clientInfo: { name: "Codex Desktop", version: "26.1218.6710.0" },
       capabilities: { experimentalApi: true } }, 1);
     expectedUA = (await wait((m) => m.id === 1)).result.userAgent;
     send("initialized", {});
@@ -151,7 +153,9 @@ try {
   const fresh = await chat();
   assert.ok(fresh !== parent && fresh !== child.thread && calls.at(-1).thread === fresh);
   assert.ok(calls.every((r) => r.ua && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(r.thread)));
-  assert.ok(calls.every(r => r.ua === r.expectedUA), "Codex initialize and HTTP user agents differ");
+  assert.ok(calls.every(r => r.uaCount === 1 && r.ua === r.expectedUA && r.ua.startsWith("Codex Desktop/")),
+    "Expected one unmodified Desktop User-Agent per HTTP request");
+  console.log("Verified a single Desktop User-Agent per request:", calls[0].ua.split(" (")[0]);
   const count = calls.length;
   const cliProfile = applyProfile({}, {
     baseUrl, catalogUrl: baseUrl + "/codex/models", cliPath: join(root, "dist/cli.js"),
