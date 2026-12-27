@@ -2,9 +2,10 @@
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
@@ -64,6 +65,116 @@ def capture(page, variant, state):
                         clip={"x": 20, "y": 350, "width": 800, "height": 240})
 
 
+# РИСК: сервер возвращает расход двух тестовых подписок и задерживает ответ.
+# Проверяем клиентский кэш, а не списания на сервере или переключение Windows.
+@pytest.fixture
+def usage_pair(tmp_path, monkeypatch):
+    a, b = tmp_path / "first", tmp_path / "second"
+    monkeypatch.setenv("CODEX_HOME", str(a))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setattr(tokenplan_usage, "_cache", {})
+    state = SimpleNamespace(first=a, second=b, now=0, calls=[], delay_first=False,
+                            waiting=Event(), release=Event(), failure=None)
+    monkeypatch.setattr(tokenplan_usage, "time", SimpleNamespace(monotonic=lambda: state.now))
+
+    class Gateway(BaseHTTPRequestHandler):
+        def do_GET(self):
+            user = {"Bearer test-only-a": "A", "Bearer test-only-b": "B"}.get(self.headers.get("Authorization"))
+            if self.path != "/api/client/usage" or not user:
+                self.send_error(403)
+                return
+            state.calls.append(user)
+            if state.failure == "disconnect":
+                self.close_connection = True
+                return
+            if state.failure == "revoked":
+                self.send_error(401)
+                return
+            if state.delay_first and len(state.calls) == 1:
+                state.waiting.set()
+                if not state.release.wait(timeout=6):
+                    self.send_error(504)
+                    return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "account": {"plan": f"Usage-{user}"},
+                "weekly": {"used_percent": 11 if user == "A" else 22},
+                "monthly": {"used_percent": 33 if user == "A" else 44},
+            }).encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as server:
+        for home, user in [(a, "a"), (b, "b")]:
+            (home / "tokenplan").mkdir(parents=True)
+            (home / "tokenplan/credential.json").write_text(json.dumps({
+                "gateway_base": f"http://127.0.0.1:{server.server_port}/v1", "api_key": f"test-only-{user}",
+            }), encoding="utf-8")
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        try:
+            yield state
+        finally:
+            state.release.set()
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("failure", ["revoked", "disconnect"])
+def test_snapshot_uses_current_home_and_clears_usage_after_failure(usage_pair, monkeypatch, failure):
+    pair = usage_pair
+    snapshot = tokenplan_usage.tokenplan_snapshot
+    assert snapshot()["weekly"]["usedPercent"] == 11
+    monkeypatch.setenv("CODEX_HOME", str(pair.second))
+    assert snapshot()["monthly"]["usedPercent"] == 44
+    assert "test-only-" not in json.dumps(snapshot())
+    pair.now += tokenplan_usage._CACHE_TTL_SECONDS + 1
+    pair.failure = failure
+    unavailable = snapshot()
+    assert not unavailable["available"]
+    assert not {"weekly", "monthly", "plan"}.intersection(unavailable)
+    assert pair.calls == ["A", "B", "B"]
+    pair.failure = None
+    monkeypatch.setenv("CODEX_HOME", str(pair.first))
+    assert snapshot()["plan"] == "Usage-A"
+    (pair.first / "tokenplan/credential.json").unlink()
+    assert not snapshot()["available"]
+
+
+@pytest.mark.parametrize("switch", ["key", "home", "revoked", "disconnect"])
+def test_late_snapshot_cannot_restore_previous_usage(usage_pair, monkeypatch, switch):
+    pair = usage_pair
+    pair.delay_first = True
+    snapshot = tokenplan_usage.tokenplan_snapshot
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(snapshot)
+        try:
+            assert pair.waiting.wait(timeout=4)
+            if switch == "key":
+                key = "tokenplan/credential.json"
+                (pair.first / key).write_bytes((pair.second / key).read_bytes())
+            elif switch == "home":
+                monkeypatch.setenv("CODEX_HOME", str(pair.second))
+            else:
+                pair.failure = switch
+            newer = snapshot()
+            if pair.failure:
+                assert not newer["available"]
+                if switch == "revoked":
+                    assert "401" in newer["error"]
+            else:
+                assert newer["plan"] == "Usage-B"
+        finally:
+            pair.release.set()
+        late = pending.result(timeout=4)
+    current = snapshot()
+    assert "Usage-A" not in json.dumps({"late": late, "current": current})
+    if pair.failure:
+        assert not current["available"] and current["error"] == newer["error"]
+    else:
+        assert current["weekly"]["usedPercent"] == 22
+
+
 @pytest.mark.parametrize("variant", ["light", "dark"])
 def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, monkeypatch, variant):
     theme = CodexThemeSnapshot.from_probe_result({
@@ -85,15 +196,17 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
     class Gateway(BaseHTTPRequestHandler):
         def do_GET(self):
             requests.append((self.path, self.headers.get("Authorization") == f"Bearer {key}"))
-            if len(requests) > 2:
+            if len(requests) > 5:
                 self.send_error(401)
                 return
-            week, month = (20, 40) if len(requests) == 1 else (21.3, 41.3)
+            tiny = 100 / 15_000_000
+            week, month = [(20, 40), (21.3, 41.3), (0, 0), (tiny, tiny), (0, 0)][len(requests) - 1]
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps({
-                "account": {"plan": "Pro", "period_end": "2027-01-15T00:00:00Z"},
+                "account": {"plan": "Pro", "period_end": "2027-01-15T00:00:00Z",
+                            "has_active_subscription": len(requests) < 5},
                 "weekly": {"used_percent": week, "limit_percent": 50, "resets_at": "2027-01-08T00:00:00Z"},
                 "monthly": {"used_percent": month, "limit_percent": 100, "resets_at": "2027-01-15T00:00:00Z"},
             }).encode())
@@ -144,9 +257,29 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
             expect(card).to_be_visible()
             expect(card).to_contain_text("Неделя: 21.3%")
             expect(card).to_contain_text("Месяц: 41.3%")
+            for expected in ["0", "<0.1"]:
+                now += tokenplan_usage._CACHE_TTL_SECONDS + 1
+                refresh()
+                expect(card).to_contain_text(f"Неделя: {expected}%")
+                expect(card).to_contain_text(f"Месяц: {expected}%")
+                collapse.click(timeout=5000)
+                expect(button).to_have_accessible_name(f"Tokenplan · нед. {expected}% · мес. {expected}%")
+                button.click(timeout=5000)
+                expect(card).to_be_visible()
+            capture(page, variant, "first-charge")
             now += tokenplan_usage._CACHE_TTL_SECONDS + 1
             refresh()
-            assert requests == [("/api/client/usage", True)] * 3
+            expect(card).to_contain_text("Нет активной подписки")
+            for old in ("%", "15.01", "08.01", "Pro"):
+                expect(card).not_to_contain_text(old)
+            capture(page, variant, "no-subscription")
+            collapse.click(timeout=5000)
+            expect(button).to_have_accessible_name("Tokenplan · нет подписки")
+            button.click(timeout=5000)
+            expect(card).to_be_visible()
+            now += tokenplan_usage._CACHE_TTL_SECONDS + 1
+            refresh()
+            assert requests == [("/api/client/usage", True)] * 6
             expect(card.locator('[data-field="tokenplanError"]')).to_be_visible()
             expect(card).to_contain_text("ключ отклонён (401)")
             expect(card).not_to_contain_text("Pro")

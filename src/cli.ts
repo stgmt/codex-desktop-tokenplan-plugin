@@ -642,7 +642,14 @@ async function usage(options: Options, config: GatewayConfig): Promise<void> {
   const p = pathsFor(options.codexHome);
   const credential = await readCredential(p.credential);
   if (!credential) throw new Error(`no stored credential at ${p.credential}; ${INSTALL_HINT}`);
-  const result = await fetchUsage(effectiveApiBase(credential, config.apiBase), credential.api_key);
+  // Error bodies and JSON parser errors can contain private gateway data.
+  const result = await fetchUsage(effectiveApiBase(credential, config.apiBase), credential.api_key).catch(() => null);
+  const active = await readCredential(p.credential);
+  if (!active || active.api_key !== credential.api_key || active.token_id !== credential.token_id ||
+      active.gateway_base !== credential.gateway_base) {
+    throw new Error("Подключение Tokenplan изменилось. Повторите запрос расхода.");
+  }
+  if (!result) throw new Error("Не удалось получить расход Tokenplan. Проверьте подключение и вход.");
   if (options.json) console.log(JSON.stringify(result.raw, null, 2));
   else console.log(formatUsage(result));
 }

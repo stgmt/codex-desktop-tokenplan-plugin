@@ -565,6 +565,7 @@ async function fetchUsage(apiBase, apiKey) {
   const raw = JSON.parse(text);
   const account = raw.account !== null && typeof raw.account === "object" ? raw.account : {};
   return {
+    ...typeof account.has_active_subscription === "boolean" ? { hasActiveSubscription: account.has_active_subscription } : {},
     ...typeof account.plan === "string" ? { plan: account.plan } : {},
     ...typeof account.period_end === "string" ? { periodEnd: account.period_end } : {},
     weekly: windowOf(raw.weekly),
@@ -574,9 +575,11 @@ async function fetchUsage(apiBase, apiKey) {
 }
 function formatPercent(value) {
   if (value === void 0) return "?";
+  if (value > 0 && value < 0.1) return "<0.1";
   return Number.isInteger(value) ? String(value) : String(Math.round(value * 10) / 10);
 }
 function formatUsage(usage2) {
+  if (usage2.hasActiveSubscription === false) return "\u041D\u0435\u0442 \u0430\u043A\u0442\u0438\u0432\u043D\u043E\u0439 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438";
   const lines = [];
   const planParts = ["\u041F\u043B\u0430\u043D: " + (usage2.plan ?? "?")];
   if (usage2.periodEnd) planParts.push(`(\u0434\u043E ${usage2.periodEnd})`);
@@ -2317,7 +2320,12 @@ async function usage(options, config) {
   const p = pathsFor(options.codexHome);
   const credential = await readCredential(p.credential);
   if (!credential) throw new Error(`no stored credential at ${p.credential}; ${INSTALL_HINT}`);
-  const result = await fetchUsage(effectiveApiBase(credential, config.apiBase), credential.api_key);
+  const result = await fetchUsage(effectiveApiBase(credential, config.apiBase), credential.api_key).catch(() => null);
+  const active = await readCredential(p.credential);
+  if (!active || active.api_key !== credential.api_key || active.token_id !== credential.token_id || active.gateway_base !== credential.gateway_base) {
+    throw new Error("\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 Tokenplan \u0438\u0437\u043C\u0435\u043D\u0438\u043B\u043E\u0441\u044C. \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u0435 \u0437\u0430\u043F\u0440\u043E\u0441 \u0440\u0430\u0441\u0445\u043E\u0434\u0430.");
+  }
+  if (!result) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u043E\u043B\u0443\u0447\u0438\u0442\u044C \u0440\u0430\u0441\u0445\u043E\u0434 Tokenplan. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 \u0438 \u0432\u0445\u043E\u0434.");
   if (options.json) console.log(JSON.stringify(result.raw, null, 2));
   else console.log(formatUsage(result));
 }

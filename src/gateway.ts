@@ -267,6 +267,7 @@ export interface UsageWindow {
 }
 
 export interface Usage {
+  hasActiveSubscription?: boolean;
   plan?: string;
   periodEnd?: string;
   weekly: UsageWindow;
@@ -292,6 +293,7 @@ export async function fetchUsage(apiBase: string, apiKey: string): Promise<Usage
   const raw = JSON.parse(text) as Record<string, unknown>;
   const account = raw.account !== null && typeof raw.account === "object" ? (raw.account as Record<string, unknown>) : {};
   return {
+    ...(typeof account.has_active_subscription === "boolean" ? { hasActiveSubscription: account.has_active_subscription } : {}),
     ...(typeof account.plan === "string" ? { plan: account.plan } : {}),
     ...(typeof account.period_end === "string" ? { periodEnd: account.period_end } : {}),
     weekly: windowOf(raw.weekly),
@@ -302,10 +304,12 @@ export async function fetchUsage(apiBase: string, apiKey: string): Promise<Usage
 
 export function formatPercent(value: number | undefined): string {
   if (value === undefined) return "?";
+  if (value > 0 && value < 0.1) return "<0.1";
   return Number.isInteger(value) ? String(value) : String(Math.round(value * 10) / 10);
 }
 
 export function formatUsage(usage: Usage): string {
+  if (usage.hasActiveSubscription === false) return "Нет активной подписки";
   const lines: string[] = [];
   const planParts: string[] = ["План: " + (usage.plan ?? "?")];
   if (usage.periodEnd) planParts.push(`(до ${usage.periodEnd})`);

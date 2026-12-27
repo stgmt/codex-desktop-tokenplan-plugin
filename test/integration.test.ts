@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
-import { after, before, test } from "node:test";
+import { after, before, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { parseProfile } from "../src/profile.ts";
@@ -167,6 +167,102 @@ function runCliEnv(codexHome: string, args: string[], overrides: Record<string, 
     child.stderr.on("data", (chunk: string) => (stderr += chunk));
     child.on("error", reject);
     child.on("close", (code) => resolve({ code: code ?? -1, stdout, stderr }));
+  });
+}
+
+// РИСК: независимые процессы поставляемого CLI читают настоящие временные профили.
+// Локальный шлюз моделирует ответы двух подписок, он не проводит списания.
+const usageChanges = ["key", "server", "token", "logout", "revoked", "error", "disconnect"] as const;
+const inactiveUsage = {
+  account: { has_active_subscription: false, plan: "Expired", period_end: "2025-01-15T00:00:00Z" },
+  weekly: { used_percent: 0, limit_percent: 50, resets_at: "2025-01-08T00:00:00Z" },
+  monthly: { used_percent: 0, limit_percent: 100, resets_at: "2025-01-15T00:00:00Z" },
+};
+async function usagePair(t: TestContext, change?: typeof usageChanges[number] | "inactive") {
+  const root = mkdtempSync(join(tmpdir(), "tp-usage-pair-"));
+  const homes = [join(root, "first"), join(root, "second")];
+  const keys = ["test-only-usage-first", "test-only-usage-second"];
+  const credential = (home: string) => join(home, "tokenplan/credential.json");
+  const first = credential(homes[0]!);
+  const switchUser = () => cpSync(credential(homes[1]!), first);
+  let firstRequests = 0;
+  const gateway = createServer((request, response) => {
+    const user = keys.findIndex(key => request.headers.authorization === `Bearer ${key}`);
+    if (user < 0 || request.method !== "GET" || request.url !== "/api/client/usage") {
+      response.writeHead(401).end("{}");
+      return;
+    }
+    if (user === 0) {
+      firstRequests++;
+      const current = JSON.parse(readFileSync(first, "utf8"));
+      if (change === "key") switchUser();
+      if (change === "server") writeFileSync(first, JSON.stringify({ ...current, gateway_base: gateway_base + "/other" }));
+      if (change === "token") writeFileSync(first, JSON.stringify({ ...current, token_id: null }));
+      if (change === "logout") rmSync(first);
+      if (change === "disconnect") { response.destroy(); return; }
+      if (change === "revoked" || change === "error") {
+        response.writeHead(change === "revoked" ? 401 : 503).end(JSON.stringify({ error: "Usage-A test-only-usage-first" }));
+        return;
+      }
+    }
+    response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(change === "inactive" ? inactiveUsage : {
+      account: { has_active_subscription: true, plan: user === 0 ? "Usage-A" : "Usage-B" },
+      weekly: { used_percent: user === 0 ? 11 : 100 / 15_000_000 },
+      monthly: { used_percent: user === 0 ? 33 : 44 },
+    }));
+  });
+  t.after(() => {
+    gateway.close();
+    gateway.closeAllConnections();
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+  });
+  await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve));
+  const gateway_base = `http://127.0.0.1:${(gateway.address() as AddressInfo).port}/v1`;
+  for (const [user, home] of homes.entries()) {
+    mkdirSync(join(home, "tokenplan"), { recursive: true });
+    writeFileSync(credential(home), JSON.stringify({ version: 1, api_key: keys[user], token_id: "1", gateway_base }));
+  }
+  return { first: homes[0]!, second: homes[1]!, switchUser, firstRequests: () => firstRequests };
+}
+
+test("usage hides expired plan and zero windows for an inactive subscription but preserves JSON", async t => {
+  const pair = await usagePair(t, "inactive");
+  const text = await runCli(pair.first, "usage");
+  assert.equal(text.code, 0);
+  assert.equal(text.stdout.trim(), "Нет активной подписки");
+  assert.equal(text.stderr, "");
+  const raw = await runCli(pair.first, "usage", "--json");
+  assert.equal(raw.code, 0);
+  assert.deepEqual(JSON.parse(raw.stdout), inactiveUsage);
+});
+
+test("usage keeps concurrent CODEX_HOME profiles separate and follows a replacement key", async t => {
+  const pair = await usagePair(t);
+  const [a, b] = await Promise.all([runCli(pair.first, "usage"), runCli(pair.second, "usage", "--json")]);
+  assert.equal(a.code, 0);
+  assert.equal(b.code, 0);
+  assert.match(a.stdout, /Usage-A[\s\S]*11%[\s\S]*33%/);
+  assert.doesNotMatch(a.stdout, /Usage-B/);
+  assert.equal(JSON.parse(b.stdout).account.plan, "Usage-B");
+  assert.equal(JSON.parse(b.stdout).weekly.used_percent, 100 / 15_000_000);
+  assert.equal(JSON.parse(b.stdout).monthly.used_percent, 44);
+  assert.doesNotMatch(a.stdout + b.stdout + a.stderr + b.stderr, /test-only-usage-/);
+  pair.switchUser();
+  const changed = await runCli(pair.first, "usage");
+  assert.equal(changed.code, 0);
+  assert.match(changed.stdout, /Usage-B[\s\S]*<0\.1%[\s\S]*44%/);
+});
+
+for (const change of usageChanges) {
+  test(`usage suppresses stale data after ${change} during a request`, async t => {
+    for (const mode of [[], ["--json"]]) {
+      const pair = await usagePair(t, change);
+      const result = await runCli(pair.first, "usage", ...mode);
+      assert.equal(pair.firstRequests(), 1);
+      assert.doesNotMatch(result.stdout + result.stderr, /Usage-A|test-only-usage-/);
+      assert.equal(result.code, 1);
+      assert.equal(result.stdout, "");
+    }
   });
 }
 

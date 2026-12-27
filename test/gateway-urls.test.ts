@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 
-import { deviceStart, fetchUsage, newerTagNotice, pollDeviceToken, revokeDevice } from "../src/gateway.ts";
+import { deviceStart, fetchUsage, formatUsage, newerTagNotice, pollDeviceToken, revokeDevice } from "../src/gateway.ts";
 
 interface Recorded {
   url: string;
@@ -130,6 +130,17 @@ test("an HTTP success without a confirmed device revocation never authorizes cle
     await assert.rejects(revokeDevice("https://gw.example", "key-1", "7", {confirmInactive:true}), /revoke failed/);
     assert.deepEqual(calls.map(c => c.method), ["DELETE"]);
   }
+});
+
+test("usage distinguishes tiny nonzero charges from zero without changing raw percentages", async () => {
+  const tiny = 100 / 15_000_000;
+  const raw = { weekly: { used_percent: tiny }, monthly: { used_percent: 0.0999 } };
+  stubFetch([() => jsonResponse(200, raw)]);
+  const usage = await fetchUsage("https://gw.example", "key-1");
+  assert.match(formatUsage(usage), /Неделя: <0\.1%[^\n]*\nМесяц: <0\.1%/);
+  assert.deepEqual(usage.raw, raw);
+  const boundaries = { weekly: { usedPercent: 0 }, monthly: { usedPercent: 0.1 }, raw: {} };
+  assert.match(formatUsage(boundaries), /Неделя: 0%[^\n]*\nМесяц: 0\.1%/);
 });
 
 test("usage reads the universal /api/client path and labels its failure", async () => {
