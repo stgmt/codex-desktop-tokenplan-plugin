@@ -13,6 +13,18 @@ import (
 	"testing"
 )
 
+// РИСК: локальный сервер возвращает тестовые модели без уровней рассуждения.
+// Реальный app-server с разными наборами уровней проверяет session-smoke.mjs.
+func plainCatalog(slugs ...string) string {
+	models := make([]map[string]any, 0, len(slugs))
+	for _, slug := range slugs {
+		models = append(models, map[string]any{"slug": slug, "display_name": slug, "description": "Test",
+			"input_modalities": []string{"text"}, "supported_reasoning_levels": []any{}, "default_reasoning_level": nil})
+	}
+	data, _ := json.Marshal(map[string]any{"models": models})
+	return string(data)
+}
+
 func catalogGateway(t *testing.T, body string) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -75,7 +87,7 @@ func TestCatalogHasNoLocalFileFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(home, "tokenplan", "models.json"),
-		[]byte(`{"models":[{"slug":"stale-local"}]}`), 0600); err != nil {
+		[]byte(plainCatalog("stale-local")), 0600); err != nil {
 		t.Fatal(err)
 	}
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -105,7 +117,7 @@ func TestCatalogRefreshFailureEmptyAndRevocationClearOldModels(t *testing.T) {
 			var hits atomic.Int32
 			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if hits.Add(1) == 1 {
-					_, _ = w.Write([]byte(`{"models":[{"slug":"old-model"}]}`))
+					_, _ = w.Write([]byte(plainCatalog("old-model")))
 					return
 				}
 				w.WriteHeader(tc.status)
@@ -131,7 +143,7 @@ func TestCatalogRefreshFailureEmptyAndRevocationClearOldModels(t *testing.T) {
 
 func TestRevokedModelDisappearsFromMergedPickerAndRouting(t *testing.T) {
 	var catalogBody atomic.Value
-	catalogBody.Store(`{"models":[{"slug":"shared"}]}`)
+	catalogBody.Store(plainCatalog("shared"))
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(catalogBody.Load().(string)))
 	}))
@@ -171,7 +183,7 @@ func TestRevokedModelDisappearsFromMergedPickerAndRouting(t *testing.T) {
 }
 
 func TestMatchingNativeSlugStaysNativeAndOnlyAddedModelRoutesOpenAI(t *testing.T) {
-	catalogGateway(t, `{"models":[{"slug":"shared"},{"slug":"tp-only"}]}`)
+	catalogGateway(t, plainCatalog("shared", "tp-only"))
 	catalog := &catalogSource{}
 	pending := map[string]bool{}
 	var mu sync.Mutex
@@ -253,7 +265,7 @@ func TestMatchingNativeSlugStaysNativeAndOnlyAddedModelRoutesOpenAI(t *testing.T
 }
 
 func TestOpenAIWithoutPickerConfirmationStaysUntouched(t *testing.T) {
-	catalogGateway(t, `{"models":[{"slug":"gateway-model"}]}`)
+	catalogGateway(t, plainCatalog("gateway-model"))
 	catalog := &catalogSource{}
 	if got := catalog.get(); len(got) != 1 || got[0].Slug != "gateway-model" {
 		t.Fatalf("missing gateway model: %v", got)
@@ -280,7 +292,7 @@ func TestModelListErrorAndMalformedResponseClearPickerConfirmation(t *testing.T)
 		`{"jsonrpc":"2.0","id":1,"result":{"data":[]}}`,
 		`{"jsonrpc":"2.0","id":1,"result":"not-an-object"}`,
 	} {
-		catalogGateway(t, `{"models":[{"slug":"shared"}]}`)
+		catalogGateway(t, plainCatalog("shared"))
 		catalog := &catalogSource{}
 		pending := map[string]bool{}
 		var mu sync.Mutex

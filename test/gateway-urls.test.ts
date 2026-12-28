@@ -156,14 +156,14 @@ test("usage distinguishes tiny nonzero charges from zero without changing raw pe
   const raw = { weekly: { used_percent: tiny }, monthly: { used_percent: 0.0999 } };
   stubFetch([() => jsonResponse(200, raw)]);
   const usage = await fetchUsage("https://gw.example", "key-1");
-  assert.match(formatUsage(usage), /За последние 7 дней потрачено <0,1% месячного бюджета\nЗа месяц потрачено <0,1% · осталось >99,9%/);
+  assert.match(formatUsage(usage), /За последние 7 дней потрачено <1% месячного бюджета\nЗа месяц потрачено <1% · осталось >99%/);
   assert.deepEqual(usage.raw, raw);
   const boundaries = { weekly: { usedPercent: 0 }, monthly: { usedPercent: 0.1 }, raw: {} };
-  assert.match(formatUsage(boundaries), /За последние 7 дней потрачено 0% месячного бюджета\nЗа месяц потрачено 0,1% · осталось 99,9%/);
+  assert.match(formatUsage(boundaries), /За последние 7 дней потрачено 0% месячного бюджета\nЗа месяц потрачено <1% · осталось >99%/);
   boundaries.monthly.usedPercent = 99.9;
-  assert.match(formatUsage(boundaries), /За месяц потрачено 99,9% · осталось 0,1%/);
+  assert.match(formatUsage(boundaries), /За месяц потрачено >99% · осталось <1%/);
   boundaries.monthly.usedPercent = 99.99;
-  assert.match(formatUsage(boundaries), /За месяц потрачено >99,9% · осталось <0,1%/);
+  assert.match(formatUsage(boundaries), /За месяц потрачено >99% · осталось <1%/);
 });
 
 test("usage accepts rolling and old weekly windows, hides artificial resets and clamps the remaining budget", async () => {
@@ -174,7 +174,7 @@ test("usage accepts rolling and old weekly windows, hides artificial resets and 
     const usage = await fetchUsage("https://gw.example", "key-1");
     const text = formatUsage(usage);
     assert.match(text, /За последние 7 дней потрачено 67% месячного бюджета/);
-    assert.match(text, /За месяц потрачено 75,6% · осталось 24,4%/);
+    assert.match(text, /За месяц потрачено 76% · осталось 24%/);
     assert.match(text, /2030-01-20/);
     assert.doesNotMatch(text, /сброс|потолок|50%|2030-01-0/);
     assert.deepEqual(usage.raw, raw);
@@ -184,8 +184,8 @@ test("usage accepts rolling and old weekly windows, hides artificial resets and 
 
 test("usage reports only confirmed wallet units and links to the balance for an unknown funding source", async () => {
   for (const account of [
-    { billing_source: "wallet", wallet_units: 12.45, expected: "12,45" }, { billing_source: "wallet", wallet_units: 0, expected: "0" },
-    { billing_source: "wallet", wallet_units: 0.000002, expected: "0,000002" }, { billing_source: "wallet", wallet_units: -1 },
+    { billing_source: "wallet", wallet_units: 12.45, expected: "12" }, { billing_source: "wallet", wallet_units: 0, expected: "0" },
+    { billing_source: "wallet", wallet_units: 0.000002, expected: "<1" }, { billing_source: "wallet", wallet_units: -1 },
     {}, { wallet_units: 2 }, { billing_source: "wallet" }, { billing_source: "wallet", wallet_units: "42" },
   ]) {
     const { expected, ...details } = account;

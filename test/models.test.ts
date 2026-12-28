@@ -1,41 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import {
-  DEFAULT_EFFORTS,
-  FALLBACK_CONTEXT,
-  FALLBACK_OUTPUT,
-  modelLimits,
-  toCodexCatalog,
-  toCodexModel,
-} from "../src/models.ts";
+import { toCodexCatalog, toCodexModel } from "../src/models.ts";
 
-test("a gateway model becomes a Codex model", () => {
-  const catalog = toCodexCatalog({
-    data: [
-      {
-        id: "tp-model-1",
-        name: "Tokenplan One",
-        context_length: 200_000,
-        capabilities: { reasoning: { supported: true, efforts: ["high", "low"] } },
-      },
-    ],
-  });
-  assert.equal(catalog.models.length, 1);
-  const model = catalog.models[0]!;
-  assert.equal(model.slug, "tp-model-1");
-  assert.equal(model.display_name, "Tokenplan · One");
-  assert.equal(model.description, "Модель Tokenplan для нового чата");
-  assert.equal(model.context_window, 200_000);
-  assert.deepEqual(
-    model.supported_reasoning_levels.map((level) => level.effort),
-    ["low", "high"],
-  );
-  assert.equal(model.default_reasoning_level, "low");
-  assert.equal(model.shell_type, "unified_exec");
-  assert.equal(model.visibility, "list");
-  assert.equal(model.supported_in_api, true);
-  assert.ok(model.base_instructions.length > 0);
+test("the diagnostic snapshot uses gateway metadata, including a non-first default", () => {
+  const model = toCodexCatalog({data:[{id:"unrelated",name:"Provider model",limit:{context:32000,output:2000},
+    description:"Provider description",modalities:{input:["text","image"]},
+    capabilities:{reasoning:{supported:true,effort:["medium","high"],default_effort:"high"}}}]}).models[0]!;
+  assert.equal(model.default_reasoning_level,"high");
+  assert.deepEqual(model.supported_reasoning_levels.map(x=>x.effort),["medium","high"]);
+  assert.equal(model.context_window,32000);
+  assert.equal(model.max_output_tokens,2000);
+  assert.deepEqual(model.input_modalities,["text","image"]);
+  assert.equal(model.description,"Provider description");
 });
 
 test("the model label identifies Tokenplan once without changing the model ID", () => {
@@ -48,36 +25,24 @@ test("the model label identifies Tokenplan once without changing the model ID", 
   assert.equal(toCodexModel({ id: "deepseek-flash" }, 1)!.display_name, "Tokenplan · deepseek-flash");
 });
 
-test("reasoning defaults on with the owner effort list, and supported=false is respected", () => {
-  const plain = toCodexModel({ id: "plain" }, 1)!;
-  assert.deepEqual(
-    plain.supported_reasoning_levels.map((level) => level.effort),
-    [...DEFAULT_EFFORTS],
-  );
-  assert.equal(plain.default_reasoning_level, "medium");
-
-  const noReasoning = toCodexModel(
-    { id: "noreason", capabilities: { reasoning: { supported: false } } },
-    1,
-  )!;
-  assert.deepEqual(noReasoning.supported_reasoning_levels, []);
-  assert.equal(noReasoning.default_reasoning_level, null);
-
-  const explicit = toCodexModel({ id: "exp", reasoning_effort: ["max", "low"] }, 1)!;
-  assert.deepEqual(
-    explicit.supported_reasoning_levels.map((level) => level.effort),
-    ["low", "max"],
-  );
+test("a missing or disabled capability does not invent levels, tokens or modalities", () => {
+  for (const raw of [{id:"bare"},{id:"disabled",capabilities:{reasoning:{supported:false,effort:[],default_effort:null}}}]) {
+    const m=toCodexModel(raw,1)!;
+    assert.deepEqual(m.supported_reasoning_levels,[]);
+    assert.equal(m.default_reasoning_level,null);
+    assert.equal(m.max_output_tokens,undefined);
+    assert.equal(m.context_window,undefined);
+    assert.deepEqual(m.input_modalities,[]);
+  }
 });
 
-test("context and output fall back to the owner DTO values", () => {
-  assert.equal(FALLBACK_CONTEXT, 1_048_576);
-  assert.equal(FALLBACK_OUTPUT, 384_000);
-  const bare = toCodexModel({ id: "bare" }, 1)!;
-  assert.equal(bare.context_window, FALLBACK_CONTEXT);
-  assert.deepEqual(modelLimits({}), { context: FALLBACK_CONTEXT, output: FALLBACK_OUTPUT });
-  assert.deepEqual(modelLimits({ limit: { context: 999, output: 111 } }), { context: 999, output: 111 });
-  assert.deepEqual(modelLimits({ max_output_tokens: 42 }), { context: FALLBACK_CONTEXT, output: 42 });
+test("inconsistent model facts fail before replacing a valid snapshot", () => {
+  for (const reasoning of [
+    {supported:true,effort:[]}, {supported:false,effort:["low"]}, {supported:true,effort:["high"],default_effort:"max"},
+    {supported:true,effort:["low","low"]}, {supported:true,effort:["unknown"]},
+  ]) assert.throws(()=>toCodexModel({id:"test",capabilities:{reasoning}},1));
+  assert.throws(()=>toCodexCatalog({data:[{id:"a"},{id:"a"}]}));
+  assert.throws(()=>toCodexModel({id:"test",limit:{context:10,output:20}},1));
 });
 
 test("bare array and {models} payloads map, entries without an id are dropped", () => {

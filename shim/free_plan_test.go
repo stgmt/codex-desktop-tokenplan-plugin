@@ -12,7 +12,7 @@ import (
 // The shim must not assume the paid native catalog and must keep the native
 // entries while adding Tokenplan models.
 func TestModelListKeepsFreeNativeModelsAndAddsTokenplan(t *testing.T) {
-	catalogGateway(t, `{"models":[{"slug":"deepseek-flash","display_name":"DeepSeek V4.1 Flash","description":"October 17 update","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"},{"effort":"max"}],"input_modalities":["text","image"]}]}`)
+	catalogGateway(t, `{"models":[{"slug":"deepseek-flash","display_name":"DeepSeek V4.1 Flash","description":"October 17 update","default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"},{"effort":"max"}],"input_modalities":["text","image"]}]}`)
 	catalog := &catalogSource{}
 	line := []byte(`{"jsonrpc":"2.0","id":"model/list:free","result":{"data":[{"id":"gpt-6-luna","model":"gpt-6-luna","displayName":"GPT-6-Luna"},{"id":"gpt-5.6-luna","model":"gpt-5.6-luna","displayName":"GPT-5.6-Luna"}]}}`)
 	pending := map[string]bool{
@@ -59,7 +59,7 @@ func TestPickerBrandsOnlyTheDisplayName(t *testing.T) {
 }
 
 func TestThreadStartRoutesTokenplanModelOnFreeNativeAccount(t *testing.T) {
-	catalogGateway(t, `{"models":[{"slug":"deepseek-flash"}]}`)
+	catalogGateway(t, plainCatalog("deepseek-flash"))
 	catalog := &catalogSource{}
 	pending := map[string]bool{}
 	var mu sync.Mutex
@@ -86,7 +86,7 @@ func TestThreadStartRoutesTokenplanModelOnFreeNativeAccount(t *testing.T) {
 
 func TestPickerPreservesNativeMetadataAndAvoidsDuplicateEntries(t *testing.T) {
 	// РИСК: локальный каталог имитирует повтор модели, а не работающую подписку.
-	catalogGateway(t, `{"models":[{"slug":"tp"},{"slug":"tp"}]}`)
+	catalogGateway(t, plainCatalog("tp", "tp"))
 	catalog := &catalogSource{}
 	pending := map[string]bool{"1": true}
 	line := []byte(`{"id":1,"result":{"data":[{"model":"native","isDefault":true}],"nextCursor":null,"extension":42}}`)
@@ -144,7 +144,7 @@ func TestPickerDoesNotCopyNativeModelSettingsToTokenplan(t *testing.T) {
 
 func TestPickerDoesNotRouteAcrossIncompleteNativePages(t *testing.T) {
 	// РИСК: страницы и локальный ответ повторяют форму JSON-RPC, не запускают Desktop.
-	catalogGateway(t, `{"models":[{"slug":"second-native"},{"slug":"tp"}]}`)
+	catalogGateway(t, plainCatalog("second-native", "tp"))
 	for _, page := range []struct {
 		name, params, result string
 	}{

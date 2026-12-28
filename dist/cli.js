@@ -204,79 +204,26 @@ var EFFORT_DESCRIPTIONS = {
   max: "\u041C\u0430\u043A\u0441\u0438\u043C\u0430\u043B\u044C\u043D\u0430\u044F \u0433\u043B\u0443\u0431\u0438\u043D\u0430 \u0430\u043D\u0430\u043B\u0438\u0437\u0430",
   ultra: "\u041C\u0430\u043A\u0441\u0438\u043C\u0430\u043B\u044C\u043D\u0430\u044F \u0433\u043B\u0443\u0431\u0438\u043D\u0430 \u0430\u043D\u0430\u043B\u0438\u0437\u0430 \u0441 \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438\u043C \u0434\u0435\u043B\u0435\u0433\u0438\u0440\u043E\u0432\u0430\u043D\u0438\u0435\u043C"
 };
-var DEFAULT_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"];
-var FALLBACK_CONTEXT = 1048576;
-var FALLBACK_OUTPUT = 384e3;
-var BASE_INSTRUCTIONS = "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Be precise, safe, and helpful. Receive user prompts and context from the harness, communicate with the user by streaming thinking and responses, and emit function calls to run terminal commands and apply patches. Follow the repository instructions in AGENTS.md files where present, prefer reading code before changing it, and keep changes scoped to the task. Validate your work when the project provides tests or a build.";
-var asNumber = (value) => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : void 0;
 var asString = (value) => typeof value === "string" && value.trim() !== "" ? value.trim() : void 0;
-function modelLimits(raw) {
-  const limit = table(raw.limit);
-  const limits = table(raw.limits);
-  const context = asNumber(raw.context_window) ?? asNumber(raw.context_length) ?? asNumber(raw.max_context_length) ?? asNumber(raw.max_model_len) ?? asNumber(raw.contextWindow) ?? asNumber(raw.max_context_tokens) ?? asNumber(limit.context) ?? asNumber(limits.context) ?? FALLBACK_CONTEXT;
-  const output = asNumber(raw.max_output_tokens) ?? asNumber(raw.max_completion_tokens) ?? asNumber(raw.output_limit) ?? asNumber(raw.max_tokens) ?? asNumber(limit.output) ?? asNumber(limits.output) ?? FALLBACK_OUTPUT;
-  return { context, output };
+function verifiedLimit(value) {
+  if (value === void 0) return void 0;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) throw new Error("Invalid model limit");
+  return value;
 }
-function reasoningSupported(raw) {
-  const caps = table(raw.capabilities);
-  const capsReasoning = caps.reasoning;
-  if (capsReasoning === false) return false;
-  if (typeof capsReasoning === "object" && capsReasoning !== null) {
-    if (capsReasoning.supported === false) return false;
-    if (capsReasoning.supported === true) return true;
+function readReasoning(raw) {
+  const block = table(raw.capabilities).reasoning;
+  const policy = table(block);
+  const items = policy.effort ?? [];
+  if (!Array.isArray(items) || new Set(items).size !== items.length || items.some((x) => !EFFORTS.includes(x)) || block !== void 0 && policy.supported !== items.length > 0) {
+    throw new Error("Invalid model reasoning policy");
   }
-  const reasoning = raw.reasoning;
-  if (reasoning === false) return false;
-  if (typeof reasoning === "object" && reasoning !== null && reasoning.supported === false) return false;
-  if (raw.supports_reasoning === false) return false;
-  if (raw.supports_reasoning === true) return true;
-  return true;
-}
-function effortList(value) {
-  if (!Array.isArray(value)) return [];
-  const found = /* @__PURE__ */ new Set();
-  for (const item of value) {
-    const name = typeof item === "string" ? item : asString(table(item).effort);
-    if (name) found.add(name.toLowerCase());
-  }
-  return EFFORTS.filter((effort) => found.has(effort));
-}
-function explicitEfforts(raw) {
-  const capsReasoning = table(table(raw.capabilities).reasoning);
-  const reasoning = table(raw.reasoning);
-  const effortObj = table(raw.effort);
-  const candidates = [
-    capsReasoning.efforts,
-    capsReasoning.effort,
-    capsReasoning.supported_efforts,
-    capsReasoning.supported_levels,
-    capsReasoning.levels,
-    reasoning.efforts,
-    reasoning.supported_efforts,
-    reasoning.supported_levels,
-    reasoning.levels,
-    effortObj.supported_levels,
-    effortObj.efforts,
-    raw.reasoning_effort,
-    raw.supported_reasoning_levels,
-    raw.efforts
-  ];
-  for (const candidate of candidates) {
-    const levels = effortList(candidate);
-    if (levels.length > 0) return levels;
-  }
-  return [];
-}
-function reasoningLevels(raw) {
-  if (!reasoningSupported(raw)) return [];
-  const efforts = explicitEfforts(raw);
-  const chosen = efforts.length > 0 ? efforts : DEFAULT_EFFORTS;
-  return chosen.map((effort) => ({ effort, description: EFFORT_DESCRIPTIONS[effort] }));
-}
-function defaultReasoningLevel(levels) {
-  const efforts = levels.map((level) => level.effort);
-  if (efforts.includes("medium")) return "medium";
-  return efforts.find((effort) => effort !== "none") ?? null;
+  const efforts = items;
+  const choice = policy.default_effort;
+  if (choice != null && !efforts.includes(choice)) throw new Error("Invalid default effort");
+  return {
+    default_reasoning_level: choice ?? null,
+    supported_reasoning_levels: efforts.map((effort) => ({ effort, description: EFFORT_DESCRIPTIONS[effort] }))
+  };
 }
 function inputModalities(raw) {
   const fromArray = (value) => {
@@ -296,34 +243,26 @@ function inputModalities(raw) {
   if (direct.length > 0) return direct;
   const modalities = fromArray(table(raw.modalities).input);
   if (modalities.length > 0) return modalities;
-  return ["text"];
+  return [];
 }
 function toCodexModel(raw, priority) {
   const slug = asString(raw.id) ?? asString(raw.slug);
   if (!slug) return null;
   const displayName = asString(raw.display_name) ?? asString(raw.name) ?? slug;
   const label = displayName.replace(/^Tokenplan(?:\s*·\s*|\s+)/i, "") || slug;
-  const levels = reasoningLevels(raw);
+  const limit = table(raw.limit);
+  const context = verifiedLimit(limit.context);
+  const output = verifiedLimit(limit.output);
+  if (context && output && output > context) throw new Error("Model output exceeds context");
   return {
     slug,
     display_name: `Tokenplan \xB7 ${label}`,
     description: asString(raw.description) ?? "\u041C\u043E\u0434\u0435\u043B\u044C Tokenplan \u0434\u043B\u044F \u043D\u043E\u0432\u043E\u0433\u043E \u0447\u0430\u0442\u0430",
-    default_reasoning_level: defaultReasoningLevel(levels),
-    supported_reasoning_levels: levels,
-    shell_type: "unified_exec",
-    visibility: "list",
-    supported_in_api: true,
+    ...readReasoning(raw),
     priority,
-    support_verbosity: false,
-    default_verbosity: null,
-    default_reasoning_summary: "none",
-    apply_patch_tool_type: "freeform",
-    web_search_tool_type: "text",
-    truncation_policy: { mode: "tokens", limit: 1e4 },
-    experimental_supported_tools: [],
-    context_window: modelLimits(raw).context,
-    input_modalities: inputModalities(raw),
-    base_instructions: BASE_INSTRUCTIONS
+    ...context ? { context_window: context } : {},
+    ...output ? { max_output_tokens: output } : {},
+    input_modalities: inputModalities(raw)
   };
 }
 function modelEntries(payload) {
@@ -345,13 +284,16 @@ function toCodexCatalog(payload) {
   const models = [];
   for (const raw of modelList(payload)) {
     const model = toCodexModel(raw, models.length + 1);
-    if (model) models.push(model);
+    if (model) {
+      if (models.some((other) => other.slug === model.slug)) throw new Error("Duplicate model ID");
+      models.push(model);
+    }
   }
   return { models };
 }
 
 // src/version.ts
-var VERSION = "1.4.0";
+var VERSION = "1.5.0";
 
 // src/gateway.ts
 var DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
@@ -600,19 +542,18 @@ async function fetchUsage(apiBase, apiKey) {
     raw
   };
 }
-function decimal(value, digits) {
-  return String(Number(value.toFixed(digits))).replace(".", ",");
+function whole(value) {
+  return value > 0 && value < 1 ? "<1" : String(Math.floor(value));
 }
 function formatPercent(value) {
   if (value === void 0 || !Number.isFinite(value) || value < 0) return "?";
-  if (value > 0 && value < 0.1) return "<0,1";
-  if (value > 99.9 && value < 100) return ">99,9";
-  return decimal(value, 1);
+  if (value > 99 && value < 100) return ">99";
+  return whole(value);
 }
 function formatUsage(usage2) {
   if (usage2.hasActiveSubscription === false) {
     if (usage2.walletUnits === void 0) return `\u041D\u0435\u0442 \u0430\u043A\u0442\u0438\u0432\u043D\u043E\u0439 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438. \u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u0431\u0430\u043B\u0430\u043D\u0441 \u2014 ${DEFAULT_API_BASE}/wallet`;
-    const balance = usage2.walletUnits > 0 && usage2.walletUnits < 1e-6 ? "<0,000001" : decimal(usage2.walletUnits, 6);
+    const balance = whole(usage2.walletUnits);
     return `\u041A\u043E\u0448\u0435\u043B\u0451\u043A Tokenplan \xB7 \u043E\u0441\u0442\u0430\u043B\u043E\u0441\u044C ${balance} \u0435\u0434.`;
   }
   const plan = usage2.plan ? `\u041F\u043B\u0430\u043D \xAB${usage2.plan}\xBB` : "Tokenplan";
@@ -623,8 +564,9 @@ function formatUsage(usage2) {
     lines.push(`\u0417\u0430 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0435 7 \u0434\u043D\u0435\u0439 \u043F\u043E\u0442\u0440\u0430\u0447\u0435\u043D\u043E ${formatPercent(week)}% \u043C\u0435\u0441\u044F\u0447\u043D\u043E\u0433\u043E \u0431\u044E\u0434\u0436\u0435\u0442\u0430`);
   }
   if (month !== void 0 && Number.isFinite(month) && month >= 0) {
-    const remaining = Math.max(0, 1e3 - month * 10) / 10;
-    lines.push(`\u0417\u0430 \u043C\u0435\u0441\u044F\u0446 \u043F\u043E\u0442\u0440\u0430\u0447\u0435\u043D\u043E ${formatPercent(month)}% \xB7 \u043E\u0441\u0442\u0430\u043B\u043E\u0441\u044C ${formatPercent(remaining)}%`);
+    const remaining = Math.max(0, 100 - month);
+    const spent = month >= 1 && month <= 99 ? Math.ceil(month) : month;
+    lines.push(`\u0417\u0430 \u043C\u0435\u0441\u044F\u0446 \u043F\u043E\u0442\u0440\u0430\u0447\u0435\u043D\u043E ${formatPercent(spent)}% \xB7 \u043E\u0441\u0442\u0430\u043B\u043E\u0441\u044C ${formatPercent(remaining)}%`);
   } else {
     lines.push(`\u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u0431\u0430\u043B\u0430\u043D\u0441 \u2014 ${DEFAULT_API_BASE}/wallet`);
   }
