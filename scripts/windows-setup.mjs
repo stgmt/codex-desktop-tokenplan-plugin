@@ -329,11 +329,13 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
   };
   const rawConfigure = io.configure ?? ((name, info) => spawnSync(info.runtime, [info.cli, name], {
     stdio: 'inherit', windowsHide: true, env: { ...env, TOKENPLAN_SETUP_REPORT: '1', TOKENPLAN_REQUIRE_PROFILE: connected ? '1' : '0',
+      TOKENPLAN_SETUP_INTERACTIVE: info.interactive ? '1' : '0',
       TOKENPLAN_RESUME_LOGIN: hasRecord && state.phase === 'connecting' && name === 'install' ? '1' : '0' },
   }).status);
   function configure(name) {
     let status;
-    try { status = rawConfigure(name, { runtime: join(root, 'runtime', 'node.exe'), cli, root, connected }); }
+    const interactive = name === 'install' && argv[2] === 'interactive';
+    try { status = rawConfigure(name, { runtime: join(root, 'runtime', 'node.exe'), cli, root, connected, interactive }); }
     catch { status = null; }
     if (name === 'install' && status === 21) throw new CatalogUnavailable('Нет доступных моделей Tokenplan.');
     if (status !== 0) throw Error(`Tokenplan: ${name === 'install' ? 'подключение' : 'удаление'} не завершено. ${retry}`);
@@ -347,7 +349,9 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
     if (!result || result.pluginId !== SELECTOR || result.version !== expected || typeof result.installedPath !== 'string') {
       throw Error('Версия в Codex отличается от установщика.');
     }
-    for (const file of ['dist/cli.js', 'dist/hud/codex-hud.exe', 'shim/codex.exe']) {
+    // A cached copy with the right version can still contain stale UI metadata.
+    const icons = readdirSync(plugin, { recursive: true }).filter(path => /\.(svg|png|ico|webp)$/i.test(path));
+    for (const file of ['.codex-plugin/plugin.json', ...icons, 'dist/cli.js', 'dist/hud/codex-hud.exe', 'shim/codex.exe']) {
       let actual;
       try { actual = readFileSync(join(result.installedPath, file)); }
       catch { throw Error(`Codex: не совпадает ${file}`); }
@@ -432,7 +436,10 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
       if (!market) run('marketplace', 'add', root);
       register(pluginVersion(stage));
       configure('install');
-    } catch (error) { throw Error(`${safeMessage(error)} ${retrySame}`); }
+    } catch (error) {
+      if (error instanceof CatalogUnavailable || error instanceof SetupFailure) throw error;
+      throw Error(`${safeMessage(error)} ${retrySame}`);
+    }
     const copies = state.rollback?.changes;
     try { save('active', [...expected.values()]); } catch {
       throw new SetupFailure(retrySame, 'RETRY_SAME');

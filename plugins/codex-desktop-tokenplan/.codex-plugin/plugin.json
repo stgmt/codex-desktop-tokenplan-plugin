@@ -1,10 +1,17 @@
 {
   "name": "codex-desktop-tokenplan",
   "version": "1.4.0",
-  "description": "Tokenplan provider for Codex Desktop: subscription login, catalog, separate usage",
+  "description": "Подключает модели Tokenplan к Codex Desktop на Windows и показывает остаток бюджета.",
+  "homepage": "https://tokenplan.aipomogator.ru/",
   "interface": {
     "displayName": "Tokenplan",
-    "shortDescription": "Tokenplan models in Codex Desktop",
+    "shortDescription": "Модели и баланс",
+    "longDescription": "Запустите установщик Tokenplan для Windows и подтвердите вход в браузере. Откройте новый чат и выберите в списке модель с пометкой «Tokenplan ·». Остаток бюджета виден рядом с выбором модели. Если нужен повторный вход, закройте Codex, запустите установщик Tokenplan и подтвердите вход в браузере.",
+    "developerName": "Tokenplan",
+    "websiteURL": "https://tokenplan.aipomogator.ru/",
+    "brandColor": "#FF7650",
+    "composerIcon": "./assets/tokenplan.svg",
+    "logo": "./assets/tokenplan.svg",
     "category": "Productivity"
   }
 }

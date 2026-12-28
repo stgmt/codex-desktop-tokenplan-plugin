@@ -40,6 +40,22 @@ func TestModelListKeepsFreeNativeModelsAndAddsTokenplan(t *testing.T) {
 	if len(resp.Result.Data) != 3 || !names["gpt-6-luna"] || !names["gpt-5.6-luna"] || !names["deepseek-flash"] {
 		t.Fatalf("want free native models plus deepseek-flash, got %v", names)
 	}
+	if string(resp.Result.Data[0]["displayName"]) != "\"GPT-6-Luna\"" ||
+		string(resp.Result.Data[2]["displayName"]) != "\"Tokenplan · DeepSeek V4.1 Flash\"" {
+		t.Fatal("only the added model should get a Tokenplan label")
+	}
+}
+
+func TestPickerBrandsOnlyTheDisplayName(t *testing.T) {
+	for _, name := range []string{"DeepSeek", "Tokenplan · DeepSeek", "tokenplan · DeepSeek", " Tokenplan DeepSeek "} {
+		entry := (tpModel{Slug: "deepseek-flash", DisplayName: name}).pickerEntry()
+		if entry["displayName"] != "Tokenplan · DeepSeek" || entry["model"] != "deepseek-flash" || entry["id"] != "deepseek-flash" {
+			t.Fatalf("unexpected identity for %q: %v", name, entry)
+		}
+	}
+	if (tpModel{Slug: "deepseek-flash"}).pickerEntry()["displayName"] != "Tokenplan · deepseek-flash" {
+		t.Fatal("missing label must use the model ID")
+	}
 }
 
 func TestThreadStartRoutesTokenplanModelOnFreeNativeAccount(t *testing.T) {

@@ -92,6 +92,8 @@ async function chat(previous, fork = false) {
       const { data } = (await wait((m) => m.id === 4)).result;
       assert.equal(data.filter(m => m.model === model && m.isDefault === false).length, 1, "Tokenplan model missing from picker");
       const offered = data.find(m => m.model === model);
+      assert.equal(offered.displayName, "Tokenplan · " + model);
+      assert.equal(offered.id, model);
       assert.equal(offered.defaultReasoningEffort, "low");
       assert.deepEqual(offered.supportedReasoningEfforts, [{ reasoningEffort: "low", description: "Fast" }]);
       assert.deepEqual(offered.inputModalities, ["text"]);

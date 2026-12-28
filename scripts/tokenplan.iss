@@ -20,7 +20,8 @@ DisableWelcomePage=no
 [Languages]
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 [Messages]
-WelcomeLabel2=Сохраните работу и полностью закройте Codex Desktop перед установкой или обновлением. Tokenplan не завершает ваши сеансы принудительно.%n%nДля подключения подписки подтвердите вход в браузере. Панель расхода использует локальное подключение к Codex Desktop в режиме отладки.
+WelcomeLabel2=Сохраните работу и полностью закройте Codex Desktop.%n%nПри первом подключении сверьте код и подтвердите вход в браузере. Если вы уже подключены, мастер сохранит действующий вход.%n%nПанель расхода использует локальное подключение к Codex Desktop в режиме отладки.
+ConfirmUninstall=Закройте Codex Desktop и подключитесь к интернету. Мастер отключит это устройство от Tokenplan и удалит плагин и панель расхода. Подписка и другие устройства сохранятся.%n%nПродолжить удаление?
 [Files]
 Source: "{#NodeBinary}"; DestDir: "{app}\runtime"; DestName: "node.exe"; Flags: ignoreversion; Check: InitialCopy
 Source: "{#NodeLicense}"; DestDir: "{app}\runtime"; DestName: "LICENSE.txt"; Flags: ignoreversion; Check: InitialCopy
@@ -53,7 +54,17 @@ begin
   else if Line = 'TOKENPLAN_SETUP=OTHER_PROFILE' then
     Result := 'Tokenplan настроен для другого профиля Codex. Повторите операцию с тем профилем, который использовали при установке.'
   else if Line = 'TOKENPLAN_SETUP=CREDENTIAL_INVALID' then
-    Result := 'Не удалось подтвердить ключ устройства. Проверьте подключённые устройства в личном кабинете Tokenplan.'
+    Result := 'Не удалось подтвердить доступ устройства. Проверьте подключённые устройства в личном кабинете Tokenplan. Если подключение потеряно, обратитесь в поддержку Tokenplan.'
+  else if Line = 'TOKENPLAN_SETUP=BROWSER_FAILED' then
+    Result := 'Не удалось открыть страницу входа. Выберите браузер по умолчанию в параметрах Windows и повторите установку.'
+  else if Line = 'TOKENPLAN_SETUP=LOGIN_EXPIRED' then
+    Result := 'Срок действия кода истёк. Запустите установщик заново, чтобы получить новый код.'
+  else if Line = 'TOKENPLAN_SETUP=LOGIN_DENIED' then
+    Result := 'Вход отменён. Чтобы подключить Tokenplan, повторно запустите установщик и подтвердите вход в браузере.'
+  else if Line = 'TOKENPLAN_SETUP=DEVICE_LIMIT' then
+    Result := 'Достигнут лимит устройств. Отключите ненужное устройство в личном кабинете Tokenplan и повторите установку.'
+  else if Line = 'TOKENPLAN_SETUP=LOGIN_UNAVAILABLE' then
+    Result := 'Не удалось подключиться к Tokenplan. Проверьте интернет и запустите установщик заново.'
   else if Line = 'TOKENPLAN_SETUP=GATEWAY_UNAVAILABLE' then
     Result := 'Не удалось связаться с Tokenplan. Проверьте подключение к интернету и повторите попытку.'
   else if Line = 'TOKENPLAN_SETUP=CODEX_RUNNING' then
@@ -71,7 +82,7 @@ begin
   else if Line = 'TOKENPLAN_SETUP=CONNECT_FAILED' then
     Result := 'Не удалось подключить Tokenplan. Проверьте вход в личный кабинет, закройте Codex Desktop и повторите установку.'
   else if Line = 'TOKENPLAN_SETUP=DISCONNECT_FAILED' then
-    Result := 'Не удалось отключить Tokenplan. Полностью закройте Codex Desktop и повторите удаление.'
+    Result := 'Не удалось подтвердить отключение устройства от Tokenplan. Проверьте интернет, закройте Codex Desktop и повторите удаление через установленные приложения Windows.'
   else if Line = 'TOKENPLAN_SETUP=HUD_FAILED' then
     Result := 'Не удалось запустить панель расхода Tokenplan. Закройте Codex Desktop и другие запущенные панели расхода, затем повторите установку.'
   else if Line = 'TOKENPLAN_SETUP=PICKER_FAILED' then
@@ -156,11 +167,9 @@ begin
   Result := ExpandConstant('{app}\runtime\node.exe');
 end;
 
-function Configure(Action: String): Boolean;
-var Code: Integer;
+function LoginMode(): String;
 begin
-  Result := Exec(NodePath(), '"' + ExpandConstant('{app}\windows-setup.mjs') + '" ' + Action, ExpandConstant('{app}'), SW_SHOW, ewWaitUntilTerminated, Code) and (Code = 0);
-  CatalogUnavailable := Code = 21;
+  if WizardSilent then Result := '' else Result := ' interactive';
 end;
 
 function GetCustomSetupExitCode(): Integer;
@@ -216,16 +225,16 @@ var
 begin
   if Step <> ssPostInstall then Exit;
   if Upgrading then begin
-    WizardForm.StatusLabel.Caption := 'Проверяем обновление Tokenplan…';
+    WizardForm.StatusLabel.Caption := 'Обновляем Tokenplan. Если потребуется вход, подтвердите его в браузере.';
     Reason := RunSetupCaptured(Stage + '\runtime\node.exe',
-      '"' + Stage + '\windows-setup.mjs" upgrade "' + ExpandConstant('{app}') + '"', Stage, Code);
+      '"' + Stage + '\windows-setup.mjs" upgrade "' + ExpandConstant('{app}') + '"' + LoginMode(), Stage, Code);
     Connected := Code = 0;
     CatalogUnavailable := Code = 21;
     if not Connected then begin
       RegistryRestored := RegWriteStringValue(HKCU, UninstallKey, 'DisplayVersion', PriorVersion);
       FinishHeading := 'Обновление Tokenplan не завершено';
       if CatalogUnavailable then
-        FinishText := 'Tokenplan не вернул доступных моделей. Предыдущая версия Tokenplan восстановлена. Повторите обновление, когда модели станут доступны, или обратитесь в поддержку Tokenplan и укажите код 21.'
+        FinishText := 'Нет доступных моделей Tokenplan. Повторите установку, когда модели станут доступны, или обратитесь в поддержку и укажите код 21.'
       else if Reason <> '' then
         FinishText := Reason
       else
@@ -234,22 +243,27 @@ begin
         FinishText := Trim(FinishText + ' Не удалось вернуть прежний номер версии в списке приложений Windows.');
     end;
   end else begin
-    WizardForm.StatusLabel.Caption := 'Подтвердите подключение Tokenplan в браузере.';
-    Connected := Configure('install "' + Stage + '"');
+    WizardForm.StatusLabel.Caption := 'Сверьте код в окне входа и подтвердите подключение в браузере.';
+    Reason := RunSetupCaptured(NodePath(),
+      '"' + ExpandConstant('{app}\windows-setup.mjs') + '" install "' + Stage + '"' + LoginMode(), ExpandConstant('{app}'), Code);
+    Connected := Code = 0;
+    CatalogUnavailable := Code = 21;
     if not Connected then begin
       Log('Tokenplan connection failed');
       FinishHeading := 'Tokenplan не подключён';
       if CatalogUnavailable then
         FinishText := 'Tokenplan не вернул доступных моделей. Обратитесь в поддержку Tokenplan и укажите код 21. Повторите установку, когда модели станут доступны.'
+      else if Reason <> '' then
+        FinishText := Reason
       else
         FinishText := 'Файлы установлены, но подключение не завершено. Проверьте вход, полностью закройте Codex Desktop и запустите тот же установщик Tokenplan.';
     end;
   end;
   if Connected then begin
     FinishHeading := 'Tokenplan подключён';
-    FinishText := 'В новом чате выберите модель Tokenplan. Проверьте ответ и расход подписки рядом со списком моделей.' + #13#10 + #13#10;
+    FinishText := 'Откройте новый чат и выберите модель с меткой Tokenplan. Рядом с ней виден остаток или ссылка на баланс.' + #13#10 + #13#10;
     if StartMenuEntry(False) then
-      FinishText := FinishText + 'После перезагрузки открывайте «Codex с Tokenplan» в меню «Пуск».'
+      FinishText := FinishText + 'Запускайте «Codex с Tokenplan» из меню «Пуск».'
     else
       FinishText := FinishText + 'Не удалось создать ярлык в меню «Пуск». Для повторного запуска панели обратитесь в поддержку.';
   end;
@@ -260,6 +274,7 @@ begin
   if (CurPageID = wpFinished) and (FinishHeading <> '') then begin
     WizardForm.FinishedHeadingLabel.Caption := FinishHeading;
     WizardForm.FinishedLabel.Caption := FinishText;
+    WizardForm.FinishedLabel.Height := WizardForm.FinishedPage.ClientHeight - WizardForm.FinishedLabel.Top - ScaleY(12);
   end;
 end;
 
@@ -272,7 +287,7 @@ begin
   Reason := RunSetupCaptured(NodePath(), '"' + ExpandConstant('{app}\windows-setup.mjs') + '" uninstall', ExpandConstant('{app}'), Code);
   if Code <> 0 then begin
     if Reason = '' then
-      Reason := 'Не удалось отключить Tokenplan. Закройте Codex Desktop полностью и повторите удаление.';
+      Reason := 'Закройте Codex Desktop, проверьте интернет и повторите удаление через установленные приложения Windows.';
     SuppressibleMsgBox('Удаление Tokenplan не завершено.' + #13#10 + Reason + #13#10 + 'Файлы и данные Tokenplan сохранены для повтора.', mbError, MB_OK, IDOK);
     Abort;
   end;

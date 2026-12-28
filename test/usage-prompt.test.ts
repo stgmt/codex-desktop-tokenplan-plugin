@@ -20,12 +20,14 @@ test("usage prompt installs, updates and removes its own command", async () => {
   const path = usagePromptPath(home);
   const content = await readFile(path, "utf8");
   assert.equal(content, expected);
-  assert.match(content, /^---\ndescription: /);
+  assert.match(content, /^---\ndescription: .*Tokenplan.*терминал/);
+  assert.match(content, /только эту команду/);
+  assert.doesNotMatch(content, /Show Tokenplan|потолок|сброс/);
   assert.match(content, /node "\/pkg\/dist\/cli\.js" usage/);
   assert.doesNotMatch(content, /tokenplan_usage|MCP|mcp/);
   assert.ok(content.includes(USAGE_PROMPT_MARKER));
 
-  await writeFile(path, expected.replace("week/month", "custom"));
+  await writeFile(path, expected.replace("терминал", "custom"));
   assert.equal(await installUsagePrompt(home, cli), "updated");
   assert.equal(await readFile(path, "utf8"), expected);
   assert.equal(await removeUsagePrompt(home), "removed");

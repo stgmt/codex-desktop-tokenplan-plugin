@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 
-import { deviceStart, fetchUsage, formatUsage, newerTagNotice, pollDeviceToken, revokeDevice } from "../src/gateway.ts";
+import { DeviceKeyDenied, deviceStart, fetchUsage, formatUsage, newerTagNotice, pollDeviceToken, revokeDevice } from "../src/gateway.ts";
 
 interface Recorded {
   url: string;
@@ -107,6 +107,25 @@ test("device token poll posts the code to the universal /api/client route", asyn
   assert.deepEqual(JSON.parse(calls[0]!.body ?? "{}"), { device_code: "dc-1" });
 });
 
+// РИСК: используем форматы ошибок локального контроллера, без входа в аккаунт.
+test("device login returns localized actions without forwarding the gateway body", async () => {
+  const start = { deviceCode: "dc-1", userCode: "U1", verificationUrl: "https://gw.example/device?user_code=U1", expiresIn: 10, interval: 1 };
+  for (const [status, error, code, advice] of [
+    [403, "access_denied", "LOGIN_DENIED", /подтвердите вход в браузере/],
+    [400, "expired_token", "LOGIN_EXPIRED", /получить новый код/],
+    [429, "device_limit", "DEVICE_LIMIT", /Отключите ненужное устройство/],
+    [500, "private-response", "LOGIN_UNAVAILABLE", /Проверьте интернет/],
+  ] as const) {
+    stubFetch([() => jsonResponse(status, { error, message: "private-response" })]);
+    await assert.rejects(pollDeviceToken("https://gw.example", start), (failure: Error & { code?: string }) => {
+      assert.equal(failure.code, code);
+      assert.match(failure.message, advice);
+      assert.doesNotMatch(failure.message, /private-response|dc-1|user_code/);
+      return true;
+    });
+  }
+});
+
 test("device revoke deletes the universal /api/client devices path with the bearer key", async () => {
   stubFetch([(call) => (call.url.endsWith("/api/client/devices/7") ? jsonResponse(200, { revoked: true }) : undefined)]);
   assert.equal(await revokeDevice("https://gw.example", "key-1", "7"), "revoked");
@@ -137,10 +156,52 @@ test("usage distinguishes tiny nonzero charges from zero without changing raw pe
   const raw = { weekly: { used_percent: tiny }, monthly: { used_percent: 0.0999 } };
   stubFetch([() => jsonResponse(200, raw)]);
   const usage = await fetchUsage("https://gw.example", "key-1");
-  assert.match(formatUsage(usage), /Неделя: <0\.1%[^\n]*\nМесяц: <0\.1%/);
+  assert.match(formatUsage(usage), /За последние 7 дней потрачено <0,1% месячного бюджета\nЗа месяц потрачено <0,1% · осталось >99,9%/);
   assert.deepEqual(usage.raw, raw);
   const boundaries = { weekly: { usedPercent: 0 }, monthly: { usedPercent: 0.1 }, raw: {} };
-  assert.match(formatUsage(boundaries), /Неделя: 0%[^\n]*\nМесяц: 0\.1%/);
+  assert.match(formatUsage(boundaries), /За последние 7 дней потрачено 0% месячного бюджета\nЗа месяц потрачено 0,1% · осталось 99,9%/);
+  boundaries.monthly.usedPercent = 99.9;
+  assert.match(formatUsage(boundaries), /За месяц потрачено 99,9% · осталось 0,1%/);
+  boundaries.monthly.usedPercent = 99.99;
+  assert.match(formatUsage(boundaries), /За месяц потрачено >99,9% · осталось <0,1%/);
+});
+
+test("usage accepts rolling and old weekly windows, hides artificial resets and clamps the remaining budget", async () => {
+  for (const weekly of [{ used_percent: 67, window_days: 7 }, { used_percent: 67, limit_percent: 50, resets_at: "2030-01-08" }]) {
+    const raw = { account: { plan: "Про", has_active_subscription: true, period_end: "2030-01-20T00:00:00Z" },
+      weekly, monthly: { used_percent: 75.6, resets_at: "2030-01-09" } };
+    stubFetch([() => jsonResponse(200, raw)]);
+    const usage = await fetchUsage("https://gw.example", "key-1");
+    const text = formatUsage(usage);
+    assert.match(text, /За последние 7 дней потрачено 67% месячного бюджета/);
+    assert.match(text, /За месяц потрачено 75,6% · осталось 24,4%/);
+    assert.match(text, /2030-01-20/);
+    assert.doesNotMatch(text, /сброс|потолок|50%|2030-01-0/);
+    assert.deepEqual(usage.raw, raw);
+  }
+  assert.match(formatUsage({ weekly: {}, monthly: { usedPercent: 101 }, raw: {} }), /осталось 0%/);
+});
+
+test("usage reports only confirmed wallet units and links to the balance for an unknown funding source", async () => {
+  for (const account of [
+    { billing_source: "wallet", wallet_units: 12.45, expected: "12,45" }, { billing_source: "wallet", wallet_units: 0, expected: "0" },
+    { billing_source: "wallet", wallet_units: 0.000002, expected: "0,000002" }, { billing_source: "wallet", wallet_units: -1 },
+    {}, { wallet_units: 2 }, { billing_source: "wallet" }, { billing_source: "wallet", wallet_units: "42" },
+  ]) {
+    const { expected, ...details } = account;
+    const raw = { account: { ...details, has_active_subscription: false, period_end: "2030-01-20" },
+      weekly: { used_percent: 20 }, monthly: { used_percent: 50 } };
+    stubFetch([() => jsonResponse(200, raw)]);
+    const usage = await fetchUsage("https://gw.example", "key-1");
+    const text = formatUsage(usage);
+    if (expected !== undefined) {
+      assert.equal(text, "Кошелёк Tokenplan · осталось " + expected + " ед.");
+    } else {
+      assert.match(text, /Проверить баланс.*https:\/\/tokenplan\.aipomogator\.ru\/wallet/);
+    }
+    assert.doesNotMatch(text, /2030|%/);
+    assert.deepEqual(usage.raw, raw);
+  }
 });
 
 test("usage reads the universal /api/client path and labels its failure", async () => {
@@ -154,6 +215,7 @@ test("usage reads the universal /api/client path and labels its failure", async 
   const usage = await fetchUsage("https://gw.example", "key-1");
   assert.equal(usage.plan, "Pro");
   assert.equal(calls[0]!.url, "https://gw.example/api/client/usage");
+  assert.equal(calls[0]!.headers["x-tokenplan-usage-view"], "remaining");
 
   stubFetch([(call) => (call.url.endsWith("/api/client/usage") ? jsonResponse(500, { error: "server_error" }) : undefined)]);
   await assert.rejects(fetchUsage("https://gw.example", "key-1"), /GET \/api\/client\/usage failed/);
@@ -167,6 +229,26 @@ test("no gateway call targets a legacy /api/omp path", async () => {
 });
 
 const tokenDenied = { error: { type: "new_api_error", message: "Invalid token", code: "" } };
+
+test("usage recommends login only for a confirmed gateway denial", async () => {
+  stubFetch([() => jsonResponse(401, tokenDenied)]);
+  await assert.rejects(fetchUsage("https://gw.example", "device-secret"), DeviceKeyDenied);
+  for (const response of [
+    new Response("<html>device-secret</html>", { status: 401 }),
+    new Response(JSON.stringify(tokenDenied), { status: 401, headers: { "content-type": "text/plain" } }),
+    new Response("{", { status: 401, headers: { "content-type": "application/json" } }),
+    jsonResponse(401, {}),
+    jsonResponse(401, { error: "device-secret" }),
+    jsonResponse(401, { error: { ...tokenDenied.error, code: "other" } }),
+    jsonResponse(401, { error: { ...tokenDenied.error, message: " " } }),
+    jsonResponse(403, tokenDenied),
+  ]) {
+    stubFetch([() => response]);
+    await assert.rejects(fetchUsage("https://gw.example", "device-secret"), (err: unknown) =>
+      err instanceof Error && !(err instanceof DeviceKeyDenied) &&
+      err.message === `GET /api/client/usage failed (${response.status})`);
+  }
+});
 
 test("only uninstall can confirm an inactive credential on the same origin", async () => {
   stubFetch([() => jsonResponse(401, tokenDenied)]);

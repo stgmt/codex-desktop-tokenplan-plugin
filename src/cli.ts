@@ -16,6 +16,7 @@ import { installUsagePrompt, removeUsagePrompt, usagePromptPath } from "./usage-
 import { runDoctor } from "./doctor.ts";
 import {
   deviceStart,
+  DeviceLoginError,
   DeviceKeyDenied,
   fetchModels,
   fetchUsage,
@@ -81,7 +82,7 @@ const USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|au
                    on Windows also installs the merged-picker shim via CODEX_CLI_PATH
   refresh          rewrite the catalog from GET /v1/models and check for a newer release
   uninstall        roll back Tokenplan settings and remove the credential and catalog
-  usage            print Tokenplan subscription usage (--json for the raw payload)
+  usage            расход и остаток Tokenplan (--json для исходного ответа)
   doctor           check credential, key and profile
   auth             print the stored api_key to stdout (the Codex provider auth command)
 
@@ -248,17 +249,60 @@ interface LoginResult {
   justIssued: boolean;
 }
 
-async function login(options: Options, config: GatewayConfig): Promise<LoginResult> {
+// The verification link belongs only to the current user. Keep it out of
+// installer output, command-line arguments and PowerShell script text.
+function showDeviceLogin(url: string, reconnect: boolean, expiresIn: number): void {
+  if (!process.env.SystemRoot) throw new DeviceLoginError("BROWSER_FAILED");
+  const shell = join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName System.Windows.Forms
+    $login = [Console]::In.ReadToEnd() | ConvertFrom-Json
+    $link = [Uri]$login.url
+    $code = $link.Query.Substring('?user_code='.Length)
+    $question = if ($login.reconnect) { 'Старый ключ устройства больше не действует. Подключить Tokenplan заново?' } else { 'Открыть Tokenplan в браузере для подключения этого устройства?' }
+    $message = $question + [Environment]::NewLine + [Environment]::NewLine + 'Ваш код входа — ' + $code + [Environment]::NewLine + 'Проверьте код и аккаунт на сайте ' + $link.Host + '. Никому не передавайте этот код.'
+    $choice = [System.Windows.Forms.MessageBox]::Show($message, 'Вход в Tokenplan', 'YesNo', 'Question', 'Button2')
+    if ($choice -ne 'Yes') { exit 2 }
+    $start = New-Object System.Diagnostics.ProcessStartInfo
+    $start.FileName = $link.AbsoluteUri
+    $start.UseShellExecute = $true
+    [void][System.Diagnostics.Process]::Start($start)
+  `;
+  const result = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-STA", "-Command", script], {
+    input: JSON.stringify({ url, reconnect }), stdio: ["pipe", "ignore", "ignore"], windowsHide: true,
+    timeout: Math.min(600, expiresIn) * 1000,
+  });
+  if (result.status === 2) throw new DeviceLoginError("LOGIN_DENIED");
+  if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") throw new DeviceLoginError("LOGIN_EXPIRED");
+  if (result.error || result.status !== 0) throw new DeviceLoginError("BROWSER_FAILED");
+}
+
+async function login(options: Options, config: GatewayConfig, reconnect = false): Promise<LoginResult> {
   if (options.paste) {
     const apiKey = await readPastedKey();
     return { apiKey, tokenId: null, deviceLabel: "pasted key", justIssued: false };
   }
-  const start = await deviceStart(config.apiBase);
-  console.log(`Open this URL in your browser and approve the device login (code ${start.userCode}):`);
-  console.log(start.verificationUrl);
-  if (!options.noBrowser && process.env.TOKENPLAN_NO_BROWSER !== "1") openBrowser(start.verificationUrl);
-  const token = await pollDeviceToken(config.apiBase, start);
-  return { apiKey: token.apiKey, tokenId: token.tokenId, deviceLabel: token.deviceLabel, justIssued: true };
+  try {
+    const start = await deviceStart(config.apiBase);
+    const browser = !options.noBrowser && process.env.TOKENPLAN_NO_BROWSER !== "1";
+    if (browser && process.env.TOKENPLAN_SETUP_INTERACTIVE === "1") {
+      const before = Date.now();
+      showDeviceLogin(start.verificationUrl, reconnect, start.expiresIn);
+      start.expiresIn -= (Date.now() - before) / 1000;
+    } else {
+      if (process.stdout.isTTY && process.env.TOKENPLAN_SETUP_REPORT !== "1") {
+        console.log(`Подтвердите вход в браузере. Никому не передавайте код ${start.userCode}.`);
+        console.log(start.verificationUrl);
+      }
+      if (browser) openBrowser(start.verificationUrl);
+    }
+    const token = await pollDeviceToken(config.apiBase, start);
+    return { apiKey: token.apiKey, tokenId: token.tokenId, deviceLabel: token.deviceLabel, justIssued: true };
+  } catch (error) {
+    // Transport and parser errors can contain private browser URLs or response data.
+    throw error instanceof DeviceLoginError ? error : new DeviceLoginError("LOGIN_UNAVAILABLE");
+  }
 }
 
 function backupStamp(data: Buffer | string | null): string {
@@ -289,7 +333,7 @@ async function verifiedBackup(p: ReturnType<typeof pathsFor>) {
 // as part of this protocol, including on Windows with a non-Cyrillic code page.
 type SetupNotice = "PROFILE_MISSING" | "PROFILE_CHANGED" | "CREDENTIAL_INVALID" | "GATEWAY_UNAVAILABLE"
   | "PICKER_FAILED" | "HUD_FAILED" | "DEVICE_INACTIVE" | "CONNECT_FAILED" | "DISCONNECT_FAILED";
-function reportSetup(code: SetupNotice) {
+function reportSetup(code: SetupNotice | DeviceLoginError["code"]) {
   if (process.env.TOKENPLAN_SETUP_REPORT === "1") console.error(`TOKENPLAN_SETUP=${code}`);
 }
 
@@ -338,12 +382,15 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     try {
       models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
     } catch (error) {
-      // Only a resumed first connection may need a new browser approval.
-      // A regular update must never silently register another device.
-      if (!(error instanceof DeviceKeyDenied) || process.env.TOKENPLAN_RESUME_LOGIN !== "1" ||
-          process.env.TOKENPLAN_REQUIRE_PROFILE === "1" || !savedLogin?.token_id || options.paste ||
+      // Reusing a valid key never starts a device flow. A previously active
+      // device requires both explicit denials and an interactive confirmation.
+      const active = process.env.TOKENPLAN_REQUIRE_PROFILE === "1";
+      const canReconnect = active ? process.env.TOKENPLAN_SETUP_REPORT === "1" &&
+        process.env.TOKENPLAN_SETUP_INTERACTIVE === "1" && !options.noBrowser && process.env.TOKENPLAN_NO_BROWSER !== "1"
+        : process.env.TOKENPLAN_RESUME_LOGIN === "1";
+      if (!(error instanceof DeviceKeyDenied) || !canReconnect || !savedLogin?.token_id || options.paste ||
           !(await usageRejectsKey(effectiveApiBase(savedLogin, config.apiBase), savedLogin.api_key))) throw error;
-      loginResult = await login(options, config);
+      loginResult = await login(options, config, true);
       models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
     }
     if (options.paste && savedLogin?.token_id) {
@@ -476,7 +523,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     }
 
   } catch (error) {
-    reportSetup(error instanceof DeviceKeyDenied ? "CREDENTIAL_INVALID" : step);
+    if (!(error instanceof DeviceLoginError)) reportSetup(error instanceof DeviceKeyDenied ? "CREDENTIAL_INVALID" : step);
     for (const restore of undo.reverse()) {
       try { await restore(); } catch (failure) {
         console.error(`Tokenplan rollback incomplete: ${(failure as Error).message}`);
@@ -545,6 +592,9 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
     await (await open(p.credential, "r+")).close();
     const status = await revokeDevice(effectiveApiBase(credential, config.apiBase), credential.api_key, credential.token_id, {
       confirmInactive: true,
+    }).catch(error => {
+      reportSetup("DISCONNECT_FAILED");
+      throw error;
     });
     if (status === "inactive") {
       reportSetup("DEVICE_INACTIVE");
@@ -641,15 +691,21 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
 async function usage(options: Options, config: GatewayConfig): Promise<void> {
   const p = pathsFor(options.codexHome);
   const credential = await readCredential(p.credential);
-  if (!credential) throw new Error(`no stored credential at ${p.credential}; ${INSTALL_HINT}`);
+  const reconnect = "Закройте Codex, запустите установщик Tokenplan и подтвердите вход в браузере.";
+  if (!credential) throw new Error("Нет входа в Tokenplan. Для восстановления подключения обратитесь в поддержку Tokenplan.");
   // Error bodies and JSON parser errors can contain private gateway data.
-  const result = await fetchUsage(effectiveApiBase(credential, config.apiBase), credential.api_key).catch(() => null);
+  const result = await fetchUsage(effectiveApiBase(credential, config.apiBase), credential.api_key)
+    .catch((error: unknown) => error instanceof DeviceKeyDenied ? error : null);
   const active = await readCredential(p.credential);
   if (!active || active.api_key !== credential.api_key || active.token_id !== credential.token_id ||
       active.gateway_base !== credential.gateway_base) {
     throw new Error("Подключение Tokenplan изменилось. Повторите запрос расхода.");
   }
-  if (!result) throw new Error("Не удалось получить расход Tokenplan. Проверьте подключение и вход.");
+  if (result instanceof DeviceKeyDenied) {
+    if (!credential.token_id) throw new Error("Ключ Tokenplan отклонён. Проверьте ключ в личном кабинете Tokenplan.");
+    throw new Error(`Ключ Tokenplan отклонён. ${reconnect}`);
+  }
+  if (!result) throw new Error("Не удалось получить расход Tokenplan. Проверьте подключение к интернету и повторите запрос.");
   if (options.json) console.log(JSON.stringify(result.raw, null, 2));
   else console.log(formatUsage(result));
 }
@@ -691,7 +747,8 @@ export async function main(argv: string[]): Promise<number> {
   } catch (error) {
     // A failed refresh from the hook keeps the last catalog and must not disturb the session.
     if (command === "refresh" && options.hook) return 0;
-    console.error(`tokenplan-codex: ${(error as Error).message}`);
+    if (error instanceof DeviceLoginError) reportSetup(error.code);
+    if (process.env.TOKENPLAN_SETUP_REPORT !== "1") console.error(`tokenplan-codex: ${(error as Error).message}`);
     if (error instanceof EmptyCatalogError && (command === 'install' || command === 'setup')) return 21;
     return 1;
   }

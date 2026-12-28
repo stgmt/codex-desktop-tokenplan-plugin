@@ -127,8 +127,21 @@ func (m tpModel) pickerEntry() map[string]any {
 	if m.DefaultEffort == "" {
 		m.DefaultEffort = "none"
 	}
+	name := strings.TrimSpace(m.DisplayName)
+	if len(name) > len("Tokenplan") && strings.EqualFold(name[:len("Tokenplan")], "Tokenplan") {
+		tail := name[len("Tokenplan"):]
+		if strings.HasPrefix(tail, "·") || strings.TrimSpace(tail) != tail {
+			name = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(tail), "·"))
+		}
+	}
+	if name == "" {
+		name = m.Slug
+	}
+	if m.Description == "" || m.Description == m.DisplayName+" on Tokenplan" {
+		m.Description = "Модель Tokenplan для нового чата"
+	}
 	return map[string]any{
-		"model": m.Slug, "id": m.Slug, "displayName": m.DisplayName, "description": m.Description,
+		"model": m.Slug, "id": m.Slug, "displayName": "Tokenplan · " + name, "description": m.Description,
 		"inputModalities": append([]string{}, m.Modalities...), "hidden": false, "isDefault": false,
 		"supportedReasoningEfforts": levels, "defaultReasoningEffort": m.DefaultEffort,
 		"upgrade": nil, "upgradeInfo": nil, "availabilityNux": nil, "modelSpecialty": nil,
