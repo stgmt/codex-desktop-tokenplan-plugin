@@ -156,17 +156,17 @@ test("usage distinguishes tiny nonzero charges from zero without changing raw pe
   const raw = { weekly: { used_percent: tiny }, monthly: { used_percent: 0.0999 } };
   stubFetch([() => jsonResponse(200, raw)]);
   const usage = await fetchUsage("https://gw.example", "key-1");
-  assert.match(formatUsage(usage), /За последние 7 дней потрачено <1% месячного бюджета\nЗа месяц потрачено <1% · осталось >99%/);
+  assert.match(formatUsage(usage), /За последние 7 дней потрачено <1% месячного бюджета\nЗа месяц потрачено <1%/);
   assert.deepEqual(usage.raw, raw);
   const boundaries = { weekly: { usedPercent: 0 }, monthly: { usedPercent: 0.1 }, raw: {} };
-  assert.match(formatUsage(boundaries), /За последние 7 дней потрачено 0% месячного бюджета\nЗа месяц потрачено <1% · осталось >99%/);
+  assert.match(formatUsage(boundaries), /За последние 7 дней потрачено 0% месячного бюджета\nЗа месяц потрачено <1%/);
   boundaries.monthly.usedPercent = 99.9;
-  assert.match(formatUsage(boundaries), /За месяц потрачено >99% · осталось <1%/);
+  assert.match(formatUsage(boundaries), /За месяц потрачено 99%/);
   boundaries.monthly.usedPercent = 99.99;
-  assert.match(formatUsage(boundaries), /За месяц потрачено >99% · осталось <1%/);
+  assert.match(formatUsage(boundaries), /За месяц потрачено 99%/);
 });
 
-test("usage accepts rolling and old weekly windows, hides artificial resets and clamps the remaining budget", async () => {
+test("usage accepts rolling and old weekly windows, hides artificial resets and floors consumption", async () => {
   for (const weekly of [{ used_percent: 67, window_days: 7 }, { used_percent: 67, limit_percent: 50, resets_at: "2030-01-08" }]) {
     const raw = { account: { plan: "Про", has_active_subscription: true, period_end: "2030-01-20T00:00:00Z" },
       weekly, monthly: { used_percent: 75.6, resets_at: "2030-01-09" } };
@@ -174,34 +174,21 @@ test("usage accepts rolling and old weekly windows, hides artificial resets and 
     const usage = await fetchUsage("https://gw.example", "key-1");
     const text = formatUsage(usage);
     assert.match(text, /За последние 7 дней потрачено 67% месячного бюджета/);
-    assert.match(text, /За месяц потрачено 76% · осталось 24%/);
+    assert.match(text, /За месяц потрачено 75%/);
     assert.match(text, /2030-01-20/);
     assert.doesNotMatch(text, /сброс|потолок|50%|2030-01-0/);
     assert.deepEqual(usage.raw, raw);
   }
-  assert.match(formatUsage({ weekly: {}, monthly: { usedPercent: 101 }, raw: {} }), /осталось 0%/);
+  assert.match(formatUsage({ weekly: {}, monthly: { usedPercent: 101 }, raw: {} }), /За месяц потрачено 100% !/);
 });
 
-test("usage reports only confirmed wallet units and links to the balance for an unknown funding source", async () => {
-  for (const account of [
-    { billing_source: "wallet", wallet_units: 12.45, expected: "12" }, { billing_source: "wallet", wallet_units: 0, expected: "0" },
-    { billing_source: "wallet", wallet_units: 0.000002, expected: "<1" }, { billing_source: "wallet", wallet_units: -1 },
-    {}, { wallet_units: 2 }, { billing_source: "wallet" }, { billing_source: "wallet", wallet_units: "42" },
-  ]) {
-    const { expected, ...details } = account;
-    const raw = { account: { ...details, has_active_subscription: false, period_end: "2030-01-20" },
-      weekly: { used_percent: 20 }, monthly: { used_percent: 50 } };
-    stubFetch([() => jsonResponse(200, raw)]);
-    const usage = await fetchUsage("https://gw.example", "key-1");
-    const text = formatUsage(usage);
-    if (expected !== undefined) {
-      assert.equal(text, "Кошелёк Tokenplan · осталось " + expected + " ед.");
-    } else {
-      assert.match(text, /Проверить баланс.*https:\/\/tokenplan\.aipomogator\.ru\/wallet/);
-    }
-    assert.doesNotMatch(text, /2030|%/);
-    assert.deepEqual(usage.raw, raw);
-  }
+test("inactive usage strips obsolete account fields and cached window values", async () => {
+  const raw = { account: { has_active_subscription: false, billing_source: "wallet", wallet_units: 12.45 },
+    weekly: { used_percent: 20 }, monthly: { used_percent: 50 } };
+  stubFetch([() => jsonResponse(200, raw)]);
+  const usage = await fetchUsage("https://gw.example", "key-1");
+  assert.equal(formatUsage(usage), "Нет подписки");
+  assert.deepEqual(usage.raw, { account: { has_active_subscription: false }, weekly: null, monthly: null });
 });
 
 test("usage reads the universal /api/client path and labels its failure", async () => {
@@ -215,7 +202,7 @@ test("usage reads the universal /api/client path and labels its failure", async 
   const usage = await fetchUsage("https://gw.example", "key-1");
   assert.equal(usage.plan, "Pro");
   assert.equal(calls[0]!.url, "https://gw.example/api/client/usage");
-  assert.equal(calls[0]!.headers["x-tokenplan-usage-view"], "remaining");
+  assert.equal(calls[0]!.headers["x-tokenplan-usage-view"], undefined);
 
   stubFetch([(call) => (call.url.endsWith("/api/client/usage") ? jsonResponse(500, { error: "server_error" }) : undefined)]);
   await assert.rejects(fetchUsage("https://gw.example", "key-1"), /GET \/api\/client\/usage failed/);

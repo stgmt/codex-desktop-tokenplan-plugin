@@ -283,7 +283,6 @@ export interface UsageWindow {
 
 export interface Usage {
   hasActiveSubscription?: boolean;
-  walletUnits?: number;
   plan?: string;
   periodEnd?: string;
   weekly: UsageWindow;
@@ -304,7 +303,6 @@ export async function fetchUsage(apiBase: string, apiKey: string): Promise<Usage
   const res = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/usage`, {
     headers: {
       authorization: `Bearer ${apiKey}`, accept: "application/json", "user-agent": USER_AGENT,
-      "X-Tokenplan-Usage-View": "remaining",
     },
   }, 15_000);
   if (res.status === 401 && tokenDenied(res.status, await deviceReply(res))) {
@@ -313,11 +311,14 @@ export async function fetchUsage(apiBase: string, apiKey: string): Promise<Usage
   if (!res.ok) throw new Error(`GET /api/client/usage failed (${res.status})`);
   const raw = JSON.parse(await res.text()) as Record<string, unknown>;
   const account = raw.account !== null && typeof raw.account === "object" ? (raw.account as Record<string, unknown>) : {};
+  if (account.has_active_subscription === false) {
+    return {
+      hasActiveSubscription: false, weekly: {}, monthly: {},
+      raw: { account: { has_active_subscription: false }, weekly: null, monthly: null },
+    };
+  }
   return {
-    ...(typeof account.has_active_subscription === "boolean" ? { hasActiveSubscription: account.has_active_subscription } : {}),
-    ...(account.has_active_subscription === false && account.billing_source === "wallet" &&
-        typeof account.wallet_units === "number" && Number.isFinite(account.wallet_units) && account.wallet_units >= 0
-      ? { walletUnits: account.wallet_units } : {}),
+    ...(account.has_active_subscription === true ? { hasActiveSubscription: true } : {}),
     ...(typeof account.plan === "string" ? { plan: account.plan } : {}),
     ...(typeof account.period_end === "string" ? { periodEnd: account.period_end } : {}),
     weekly: windowOf(raw.weekly),
@@ -326,36 +327,26 @@ export async function fetchUsage(apiBase: string, apiKey: string): Promise<Usage
   };
 }
 
-function whole(value: number): string {
+export function formatPercent(value: number | undefined): string {
+  if (value === undefined || !Number.isFinite(value) || value < 0) return "—";
   return value > 0 && value < 1 ? "<1" : String(Math.floor(value));
 }
 
-export function formatPercent(value: number | undefined): string {
-  if (value === undefined || !Number.isFinite(value) || value < 0) return "?";
-  if (value > 99 && value < 100) return ">99";
-  return whole(value);
-}
-
 export function formatUsage(usage: Usage): string {
-  if (usage.hasActiveSubscription === false) {
-    if (usage.walletUnits === undefined) return `Нет активной подписки. Проверить баланс — ${DEFAULT_API_BASE}/wallet`;
-    const balance = whole(usage.walletUnits);
-    return `Кошелёк Tokenplan · осталось ${balance} ед.`;
-  }
+  if (usage.hasActiveSubscription === false) return "Нет подписки";
   const plan = usage.plan ? `План «${usage.plan}»` : "Tokenplan";
   const lines = [usage.periodEnd ? `${plan} · до ${usage.periodEnd}` : plan];
   const week = usage.weekly.usedPercent;
   const month = usage.monthly.usedPercent;
   if (week !== undefined && Number.isFinite(week) && week >= 0) {
     lines.push(`За последние 7 дней потрачено ${formatPercent(week)}% месячного бюджета`);
+  } else {
+    lines.push("За последние 7 дней —");
   }
   if (month !== undefined && Number.isFinite(month) && month >= 0) {
-    const remaining = Math.max(0, 100 - month);
-    // Keep the displayed pair complementary without overstating what remains.
-    const spent = month >= 1 && month <= 99 ? Math.ceil(month) : month;
-    lines.push(`За месяц потрачено ${formatPercent(spent)}% · осталось ${formatPercent(remaining)}%`);
+    lines.push(`За месяц потрачено ${month >= 100 ? "100% !" : formatPercent(month) + "%"}`);
   } else {
-    lines.push(`Проверить баланс — ${DEFAULT_API_BASE}/wallet`);
+    lines.push("За месяц —");
   }
   return lines.join("\n");
 }

@@ -171,18 +171,13 @@ function runCliEnv(codexHome: string, args: string[], overrides: Record<string, 
 }
 
 // РИСК: независимые процессы поставляемого CLI читают настоящие временные профили.
-// Локальный шлюз моделирует ответы о подписке и кошельке, он не проводит списания.
+// Локальный шлюз моделирует ответы о подписке, он не проводит списания.
 const usageChanges = ["key", "server", "token", "logout", "revoked", "ambiguous-401", "error", "disconnect"] as const;
 const inactiveUsage = {
-  account: { has_active_subscription: false, plan: "Expired", period_end: "2025-01-15T00:00:00Z" },
-  weekly: { used_percent: 0, limit_percent: 50, resets_at: "2025-01-08T00:00:00Z" },
-  monthly: { used_percent: 0, limit_percent: 100, resets_at: "2025-01-15T00:00:00Z" },
+  account: { has_active_subscription: false },
+  weekly: { used_percent: 0 }, monthly: { used_percent: 0 },
 };
-const walletUsage = {
-  account: { has_active_subscription: false, billing_source: "wallet", wallet_units: 199.969028 },
-  weekly: { used_percent: 0, window_days: 7 }, monthly: { used_percent: 0 },
-};
-async function usagePair(t: TestContext, change?: typeof usageChanges[number] | "inactive" | "wallet") {
+async function usagePair(t: TestContext, change?: typeof usageChanges[number] | "inactive") {
   const root = mkdtempSync(join(tmpdir(), "tp-usage-pair-"));
   const homes = [join(root, "first"), join(root, "second")];
   const keys = ["test-only-usage-first", "test-only-usage-second"];
@@ -214,7 +209,7 @@ async function usagePair(t: TestContext, change?: typeof usageChanges[number] | 
         return;
       }
     }
-    const snapshot = change === "inactive" ? inactiveUsage : change === "wallet" ? walletUsage : {
+    const snapshot = change === "inactive" ? inactiveUsage : {
       account: { has_active_subscription: true, plan: user === 0 ? "Usage-A" : "Usage-B" },
       weekly: { used_percent: user === 0 ? 11 : 100 / 15_000_000 },
       monthly: { used_percent: user === 0 ? 33 : 44 },
@@ -235,27 +230,16 @@ async function usagePair(t: TestContext, change?: typeof usageChanges[number] | 
   return { first: homes[0]!, second: homes[1]!, switchUser, firstRequests: () => firstRequests };
 }
 
-test("usage hides expired plan and zero windows for an inactive subscription but preserves JSON", async t => {
+test("usage hides placeholder zero windows for an inactive subscription in text and JSON", async t => {
   const pair = await usagePair(t, "inactive");
   const text = await runCli(pair.first, "usage");
   assert.equal(text.code, 0);
-  assert.match(text.stdout, /Нет активной подписки.*Проверить баланс.*https:\/\/tokenplan\.aipomogator\.ru\/wallet/);
+  assert.equal(text.stdout.trim(), "Нет подписки");
   assert.doesNotMatch(text.stdout, /2025|Expired|%/);
   assert.equal(text.stderr, "");
   const raw = await runCli(pair.first, "usage", "--json");
   assert.equal(raw.code, 0);
-  assert.deepEqual(JSON.parse(raw.stdout), inactiveUsage);
-});
-
-test("usage displays a confirmed wallet balance and keeps full precision in JSON", async t => {
-  const pair = await usagePair(t, "wallet");
-  const text = await runCli(pair.first, "usage");
-  assert.equal(text.code, 0);
-  assert.equal(text.stdout.trim(), "Кошелёк Tokenplan · осталось 199 ед.");
-  assert.equal(text.stderr, "");
-  const raw = await runCli(pair.first, "usage", "--json");
-  assert.equal(raw.code, 0);
-  assert.deepEqual(JSON.parse(raw.stdout), walletUsage);
+  assert.deepEqual(JSON.parse(raw.stdout), { account: inactiveUsage.account, weekly: null, monthly: null });
 });
 
 test("usage keeps concurrent CODEX_HOME profiles separate and follows a replacement key", async t => {
@@ -895,7 +879,7 @@ test("install (device flow through a bare 429), usage, auth, usage prompt and un
     const usage = await runCli(home, "usage");
     assert.equal(usage.code, 0, usage.stderr);
     assert.match(usage.stdout, /За последние 7 дней потрачено 20% месячного бюджета/);
-    assert.match(usage.stdout, /За месяц потрачено 40% · осталось 60%/);
+    assert.match(usage.stdout, /За месяц потрачено 40%/);
     assert.doesNotMatch(usage.stdout, /потолок|сброс/);
     assert.ok(!usage.stdout.includes(API_KEY));
 

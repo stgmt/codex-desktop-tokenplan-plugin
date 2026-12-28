@@ -17,7 +17,7 @@
 3. Сверьте SHA-256 с опубликованным для этого файла. Например, в PowerShell в папке загрузки:
 
    ```powershell
-   Get-FileHash .\Tokenplan-Codex-1.5.0-x64.exe -Algorithm SHA256
+   Get-FileHash .\Tokenplan-Codex-1.5.1-x64.exe -Algorithm SHA256
    ```
 
    Установщик не подписан сертификатом издателя. При несовпадении суммы или блокировке
@@ -36,19 +36,19 @@
 
 ## Как проверить расход
 
-Индикатор Tokenplan рядом с выбором модели показывает остаток без отправки
-сообщения. Остаток округляется вниз до целых единиц. Положительные значения меньше единицы показаны как `<1`, исчерпанный остаток — `0`. Команда `usage --json` сохраняет полную точность. Индикатор не раскрывается. Подробности доступны в
-[личном кабинете](https://tokenplan.aipomogator.ru/dashboard).
+Перед выбором модели в Codex отображается расход подписки, например
+`week 12% · mo 38%`. За последние 7 дней потрачено 12% месячного бюджета,
+за текущий месяц подписки — 38%. Период в 7 дней скользящий. Оба процента
+рассчитываются от одного месячного бюджета.
 
-- **Подписка.** Остаток за месяц — доля месячного бюджета. Расход за последние
-  7 дней тоже рассчитан от месячного бюджета. Это скользящий период без
-  отдельной даты сброса.
-- **Кошелёк.** Когда Tokenplan подтверждает оплату из кошелька, виден остаток
-  в единицах. Если источник оплаты неизвестен, [проверьте баланс](https://tokenplan.aipomogator.ru/wallet).
-  Отсутствие подписки само по себе ничего не говорит об остатке в кошельке.
-- **Войти через установщик** или **Вход заново**. Закройте Codex, запустите установщик Tokenplan и подтвердите вход в браузере.
-- **Восстановить вход**. Если данные входа утеряны, обратитесь в поддержку Tokenplan. Не передавайте ключ или код входа.
-- **Нет связи** или **Нет данных**. Проверьте подключение к интернету. Пока нет ответа, расход неизвестен.
+Проценты округляются вниз. Положительный расход меньше процента выглядит как
+`<1%`. Когда месячный бюджет исчерпан, видна отметка `mo 100% !`.
+Индикатор не раскрывается. Для обновления не нужно отправлять сообщение.
+Команда `usage --json` сохраняет точные значения расхода.
+
+Без действующей подписки вы увидите «Нет подписки». Прочерки означают,
+что данные недоступны. Проверьте подключение и вход в [личный кабинет](https://tokenplan.aipomogator.ru/dashboard).
+Если нужен повторный вход, закройте Codex, запустите установщик Tokenplan и подтвердите вход в браузере.
 
 Чтобы получить подробную сводку без запроса к модели, после установки в стандартную
 папку выполните в PowerShell
@@ -197,7 +197,7 @@ or the `tokenplan-codex` bin):
 | `install` / `setup` | Device login (or `--paste`), validate key, store credential, write catalog + `tokenplan` profile + provider table (native default untouched), install merged-picker shim on Windows (`--no-shim` opts out) |
 | `refresh` | Rewrite `~/.codex/tokenplan/models.json` from `GET /v1/models` (an empty/failed fetch never overwrites a good catalog) and check for a newer stable Windows installer on GitHub (stderr notice only) |
 | `uninstall` | Restore the pre-install `tokenplan.config.toml` from `.bak` when one exists (otherwise remove the profile), roll back unchanged Tokenplan settings in Desktop's `config.toml` without restoring the whole file, remove the shim and its `CODEX_CLI_PATH`, remove our usage prompt, and remove credentials and catalog |
-| `usage [--json]` | Show the remaining monthly budget and usage over the last 7 days as a percentage of the monthly budget, or the confirmed wallet balance. Use `--json` for the gateway response. |
+| `usage [--json]` | Show the last 7 days and current billing month as percentages of the monthly budget. Use `--json` for full precision. |
 | `doctor` | PASS/WARN/FAIL checks: credential file, key validation, profile |
 | `auth` | Print the stored api_key to stdout — this is the Codex provider auth command; the key is printed nowhere else |
 
