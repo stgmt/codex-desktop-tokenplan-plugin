@@ -120,12 +120,30 @@ function retryAfterMs(res: Response, fallbackMs: number): number {
   return fallbackMs;
 }
 
-const HUMAN_ERRORS: Record<string, string> = {
-  expired_token: "the device code expired before it was approved; run install again",
-  access_denied: "the device login was denied in the browser; run install again to retry",
-  device_limit: "device limit reached: revoke another device in your Tokenplan account, then run install again",
-  server_error: "the gateway reported a server error; try install again in a moment",
+const LOGIN_ERRORS = {
+  LOGIN_EXPIRED: "Срок действия кода истёк. Запустите установщик заново, чтобы получить новый код.",
+  LOGIN_DENIED: "Вход отменён. Чтобы подключить Tokenplan, запустите установщик заново и подтвердите вход в браузере.",
+  DEVICE_LIMIT: "Достигнут лимит устройств. Отключите ненужное устройство в личном кабинете Tokenplan и повторите установку.",
+  BROWSER_FAILED: "Не удалось открыть страницу входа. Выберите браузер по умолчанию в параметрах Windows и повторите установку.",
+  LOGIN_UNAVAILABLE: "Не удалось подключиться к Tokenplan. Проверьте интернет и повторите установку.",
 };
+
+export class DeviceLoginError extends Error {
+  readonly code: keyof typeof LOGIN_ERRORS;
+  constructor(code: keyof typeof LOGIN_ERRORS) {
+    super(LOGIN_ERRORS[code]);
+    this.code = code;
+  }
+}
+
+function loginFailure(code: string): DeviceLoginError {
+  switch (code) {
+    case "expired_token": return new DeviceLoginError("LOGIN_EXPIRED");
+    case "access_denied": return new DeviceLoginError("LOGIN_DENIED");
+    case "device_limit": return new DeviceLoginError("DEVICE_LIMIT");
+    default: return new DeviceLoginError("LOGIN_UNAVAILABLE");
+  }
+}
 
 // Polls until approval, the deadline (expires_in), or a terminal error.
 // A bare 429 (rate limit, no JSON body) waits Retry-After and keeps polling.
@@ -134,7 +152,7 @@ export async function pollDeviceToken(apiBase: string, start: DeviceStart): Prom
   const deadline = Date.now() + start.expiresIn * 1000;
   for (;;) {
     if (Date.now() >= deadline) {
-      throw new Error("timed out waiting for browser approval (device code expired); run install again");
+      throw new DeviceLoginError("LOGIN_EXPIRED");
     }
     let res: Response;
     try {
@@ -159,8 +177,7 @@ export async function pollDeviceToken(apiBase: string, start: DeviceStart): Prom
       }
       if (code) {
         // Терминальный 429 с кодом (например device_limit): не ждём дедлайна впустую.
-        const human = HUMAN_ERRORS[code];
-        throw new Error(human ?? `device login failed: ${code} (429)`);
+        throw loginFailure(code);
       }
       const wait = retryAfterMs(res, intervalMs);
       if (Date.now() + wait > deadline) break;
@@ -189,11 +206,9 @@ export async function pollDeviceToken(apiBase: string, start: DeviceStart): Prom
       await sleep(intervalMs);
       continue;
     }
-    const human = code ? HUMAN_ERRORS[code] : undefined;
-    if (human) throw new Error(human);
-    throw new Error(`device login failed: ${code || errorMessage(res.status, text)} (${res.status})`);
+    throw loginFailure(code);
   }
-  throw new Error("timed out waiting for browser approval (device code expired); run install again");
+  throw new DeviceLoginError("LOGIN_EXPIRED");
 }
 
 export interface ModelsResult {
@@ -268,6 +283,7 @@ export interface UsageWindow {
 
 export interface Usage {
   hasActiveSubscription?: boolean;
+  walletUnits?: number;
   plan?: string;
   periodEnd?: string;
   weekly: UsageWindow;
@@ -286,14 +302,22 @@ function windowOf(value: unknown): UsageWindow {
 
 export async function fetchUsage(apiBase: string, apiKey: string): Promise<Usage> {
   const res = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/usage`, {
-    headers: { authorization: `Bearer ${apiKey}`, accept: "application/json", "user-agent": USER_AGENT },
+    headers: {
+      authorization: `Bearer ${apiKey}`, accept: "application/json", "user-agent": USER_AGENT,
+      "X-Tokenplan-Usage-View": "remaining",
+    },
   }, 15_000);
-  const text = await res.text();
-  if (!res.ok) throw new Error(`GET /api/client/usage failed: ${errorMessage(res.status, text)} (${res.status})`);
-  const raw = JSON.parse(text) as Record<string, unknown>;
+  if (res.status === 401 && tokenDenied(res.status, await deviceReply(res))) {
+    throw new DeviceKeyDenied("GET /api/client/usage failed (401)");
+  }
+  if (!res.ok) throw new Error(`GET /api/client/usage failed (${res.status})`);
+  const raw = JSON.parse(await res.text()) as Record<string, unknown>;
   const account = raw.account !== null && typeof raw.account === "object" ? (raw.account as Record<string, unknown>) : {};
   return {
     ...(typeof account.has_active_subscription === "boolean" ? { hasActiveSubscription: account.has_active_subscription } : {}),
+    ...(account.has_active_subscription === false && account.billing_source === "wallet" &&
+        typeof account.wallet_units === "number" && Number.isFinite(account.wallet_units) && account.wallet_units >= 0
+      ? { walletUnits: account.wallet_units } : {}),
     ...(typeof account.plan === "string" ? { plan: account.plan } : {}),
     ...(typeof account.period_end === "string" ? { periodEnd: account.period_end } : {}),
     weekly: windowOf(raw.weekly),
@@ -302,25 +326,37 @@ export async function fetchUsage(apiBase: string, apiKey: string): Promise<Usage
   };
 }
 
+function decimal(value: number, digits: number): string {
+  return String(Number(value.toFixed(digits))).replace(".", ",");
+}
+
 export function formatPercent(value: number | undefined): string {
-  if (value === undefined) return "?";
-  if (value > 0 && value < 0.1) return "<0.1";
-  return Number.isInteger(value) ? String(value) : String(Math.round(value * 10) / 10);
+  if (value === undefined || !Number.isFinite(value) || value < 0) return "?";
+  if (value > 0 && value < 0.1) return "<0,1";
+  if (value > 99.9 && value < 100) return ">99,9";
+  return decimal(value, 1);
 }
 
 export function formatUsage(usage: Usage): string {
-  if (usage.hasActiveSubscription === false) return "Нет активной подписки";
-  const lines: string[] = [];
-  const planParts: string[] = ["План: " + (usage.plan ?? "?")];
-  if (usage.periodEnd) planParts.push(`(до ${usage.periodEnd})`);
-  lines.push(planParts.join(" "));
-  const windowLine = (label: string, w: UsageWindow) => {
-    const cap = w.limitPercent !== undefined ? `, потолок ${formatPercent(w.limitPercent)}%` : "";
-    const reset = w.resetsAt ? ` сброс ${w.resetsAt}` : "";
-    return `${label}: ${formatPercent(w.usedPercent)}% (месячного лимита${cap})${reset}`;
-  };
-  lines.push(windowLine("Неделя", usage.weekly));
-  lines.push(windowLine("Месяц", usage.monthly));
+  if (usage.hasActiveSubscription === false) {
+    if (usage.walletUnits === undefined) return `Нет активной подписки. Проверить баланс — ${DEFAULT_API_BASE}/wallet`;
+    const balance = usage.walletUnits > 0 && usage.walletUnits < 0.000001 ? "<0,000001" : decimal(usage.walletUnits, 6);
+    return `Кошелёк Tokenplan · осталось ${balance} ед.`;
+  }
+  const plan = usage.plan ? `План «${usage.plan}»` : "Tokenplan";
+  const lines = [usage.periodEnd ? `${plan} · до ${usage.periodEnd}` : plan];
+  const week = usage.weekly.usedPercent;
+  const month = usage.monthly.usedPercent;
+  if (week !== undefined && Number.isFinite(week) && week >= 0) {
+    lines.push(`За последние 7 дней потрачено ${formatPercent(week)}% месячного бюджета`);
+  }
+  if (month !== undefined && Number.isFinite(month) && month >= 0) {
+    // Work in tenths so an exact 99.9% used leaves 0.1%, not "<0.1%".
+    const remaining = Math.max(0, 1000 - month * 10) / 10;
+    lines.push(`За месяц потрачено ${formatPercent(month)}% · осталось ${formatPercent(remaining)}%`);
+  } else {
+    lines.push(`Проверить баланс — ${DEFAULT_API_BASE}/wallet`);
+  }
   return lines.join("\n");
 }
 

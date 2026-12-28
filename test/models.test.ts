@@ -24,8 +24,8 @@ test("a gateway model becomes a Codex model", () => {
   assert.equal(catalog.models.length, 1);
   const model = catalog.models[0]!;
   assert.equal(model.slug, "tp-model-1");
-  assert.equal(model.display_name, "Tokenplan One");
-  assert.equal(model.description, "Tokenplan One on Tokenplan");
+  assert.equal(model.display_name, "Tokenplan · One");
+  assert.equal(model.description, "Модель Tokenplan для нового чата");
   assert.equal(model.context_window, 200_000);
   assert.deepEqual(
     model.supported_reasoning_levels.map((level) => level.effort),
@@ -36,6 +36,16 @@ test("a gateway model becomes a Codex model", () => {
   assert.equal(model.visibility, "list");
   assert.equal(model.supported_in_api, true);
   assert.ok(model.base_instructions.length > 0);
+});
+
+test("the model label identifies Tokenplan once without changing the model ID", () => {
+  for (const display_name of ["DeepSeek", "Tokenplan · DeepSeek", "tokenplan · DeepSeek", " Tokenplan DeepSeek "]) {
+    const model = toCodexModel({ id: "deepseek-flash", display_name, description: "Быстрая модель" }, 1)!;
+    assert.equal(model.slug, "deepseek-flash");
+    assert.equal(model.display_name, "Tokenplan · DeepSeek");
+    assert.equal(model.description, "Быстрая модель");
+  }
+  assert.equal(toCodexModel({ id: "deepseek-flash" }, 1)!.display_name, "Tokenplan · deepseek-flash");
 });
 
 test("reasoning defaults on with the owner effort list, and supported=false is respected", () => {

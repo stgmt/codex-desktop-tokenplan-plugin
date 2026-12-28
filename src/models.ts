@@ -6,14 +6,14 @@ export const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "ma
 export type Effort = (typeof EFFORTS)[number];
 
 const EFFORT_DESCRIPTIONS: Record<Effort, string> = {
-  none: "No reasoning",
-  minimal: "Fastest responses with the least reasoning",
-  low: "Fast responses with lighter reasoning",
-  medium: "Balances speed and reasoning depth for everyday tasks",
-  high: "Greater reasoning depth for complex problems",
-  xhigh: "Extra high reasoning depth for complex problems",
-  max: "Maximum reasoning depth for the hardest problems",
-  ultra: "Maximum reasoning with automatic task delegation",
+  none: "Без рассуждений",
+  minimal: "Минимум рассуждений для быстрого ответа",
+  low: "Быстрые ответы на простые вопросы",
+  medium: "Баланс скорости и глубины для повседневных задач",
+  high: "Глубокий анализ сложных задач",
+  xhigh: "Более подробный разбор сложных задач",
+  max: "Максимальная глубина анализа",
+  ultra: "Максимальная глубина анализа с автоматическим делегированием",
 };
 
 // Owner DTO defaults: reasoning on unless explicitly unsupported, these efforts.
@@ -190,11 +190,12 @@ export function toCodexModel(raw: Table, priority: number): CodexModel | null {
   const slug = asString(raw.id) ?? asString(raw.slug);
   if (!slug) return null;
   const displayName = asString(raw.display_name) ?? asString(raw.name) ?? slug;
+  const label = displayName.replace(/^Tokenplan(?:\s*·\s*|\s+)/i, "") || slug;
   const levels = reasoningLevels(raw);
   return {
     slug,
-    display_name: displayName,
-    description: asString(raw.description) ?? `${displayName} on Tokenplan`,
+    display_name: `Tokenplan · ${label}`,
+    description: asString(raw.description) ?? "Модель Tokenplan для нового чата",
     default_reasoning_level: defaultReasoningLevel(levels),
     supported_reasoning_levels: levels,
     shell_type: "unified_exec",

@@ -5,10 +5,13 @@
 //
 // Use only the external proxy assigned by the operator. See tokenplan-codex-e2e.
 import { standConfig, connectStandObject } from "./e2e-owner.mjs";
+import { deviceStart, pollDeviceToken } from "../src/gateway.ts";
+import { pathsFor, readCredential, writeCredential } from "../src/credential.ts";
 import { readFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawn } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 
 const ROOT = process.env.TOKENPLAN_REPO || resolve(import.meta.dirname, "../../tokenplan");
 let STAND;
@@ -108,42 +111,42 @@ async function main() {
       TOKENPLAN_NO_BROWSER: "1",
       TOKENPLAN_NO_HOOK_TRUST: "1",
       TOKENPLAN_NO_SHIM: "1",
+      TOKENPLAN_NO_HUD: "1",
       TOKENPLAN_NO_UPDATE_CHECK: "1",
     };
-    const installer = spawn(process.execPath, [join(PLUGIN_DIR, "dist", "cli.js"), "install"], { env, timeout: 90000, killSignal: "SIGKILL", stdio: ["ignore", "pipe", "ignore"] });
-    let output = "";
-    let approved = false;
-    let approvalError = null;
-    let approvalPromise = Promise.resolve();
-    const approveDevice = async (userCode) => {
-      const userLogin = await request("/api/user/login", { method: "POST", cookieJar: false, body: { username: USERNAME, password: PASSWORD } });
-      const userToken = userLogin.json?.data?.access_token;
-      if (!userToken) throw new Error(`test user login failed: ${userLogin.status}`);
-      const approve = await request("/api/client/device/approve", { method: "POST", token: userToken, cookieJar: false, body: { user_code: userCode, user_id: userId } });
-      if (approve.status !== 200 || approve.json?.approved !== true) throw new Error(`device approve failed: ${approve.status}`);
-      log("device approve: ok");
+    const cli = async (...args) => {
+      try {
+        const { stdout } = await promisify(execFile)(process.execPath, [join(PLUGIN_DIR, "dist", "cli.js"), ...args],
+          { env, timeout: 90000, killSignal: "SIGKILL", windowsHide: true });
+        return stdout;
+      } catch {
+        fail(`plugin ${args[0]} failed`); // Child output may contain private data.
+      }
     };
-    installer.stdout.setEncoding("utf8");
-    installer.stdout.on("data", (chunk) => {
-      output += chunk;
-      if (approved) return;
-      const match = output.match(/user_code=([A-Z0-9]+)/);
-      if (!match) return;
-      approved = true;
-      approvalPromise = approveDevice(match[1]).catch((error) => {
-        approvalError = error;
-        installer.kill();
-      });
+
+    // Keep both one-time codes in memory. The CLI must never print them to a pipe.
+    const userLogin = await request("/api/user/login", { method: "POST", cookieJar: false, body: { username: USERNAME, password: PASSWORD } });
+    const userToken = userLogin.json?.data?.access_token;
+    if (!userToken) fail(`test user login failed: ${userLogin.status}`);
+    const start = await deviceStart(STAND).catch(() => fail("device start failed"));
+    const approve = await request("/api/client/device/approve", {
+      method: "POST", token: userToken, cookieJar: false, body: { user_code: start.userCode, user_id: userId },
     });
-    const installerCode = await new Promise((resolve) => installer.on("close", resolve));
-    await approvalPromise;
-    if (approvalError) fail(approvalError.message ?? String(approvalError));
-    if (installerCode !== 0) fail(`plugin install failed with exit ${installerCode}`);
-    const credential = JSON.parse(readFileSync(join(home, "tokenplan", "credential.json"), "utf8"));
+    if (approve.status !== 200 || approve.json?.approved !== true) fail(`device approve failed: ${approve.status}`);
+    log("device approve: ok");
+    const token = await pollDeviceToken(STAND, { ...start, expiresIn: Math.min(start.expiresIn, 90) })
+      .catch(() => fail("device token exchange failed"));
+    if (!token.tokenId) fail("device token id missing");
+    issued = {
+      version: 1, api_key: token.apiKey, token_id: token.tokenId, device_label: token.deviceLabel, gateway_base: STAND + "/v1",
+    };
+    const file = pathsFor(home).credential;
+    await writeCredential(file, issued);
+    await cli("install");
+    const credential = await readCredential(file);
+    if (credential?.api_key !== issued.api_key || credential.token_id !== issued.token_id) fail("plugin changed the approved device");
     const apiKey = credential.api_key;
-    issued = credential;
-    if (!apiKey) fail("plugin did not store an api key");
-    log(`plugin install: ok (key length ${apiKey.length})`);
+    log("plugin install: ok");
 
     const usageBefore = await request("/api/client/usage", { token: apiKey, cookieJar: false });
     if (usageBefore.status !== 200) fail(`usage before request failed: ${usageBefore.status}`);
@@ -172,12 +175,10 @@ async function main() {
     }
     log(`usage grew: week ${beforeWeekly}% -> ${afterWeekly}%, month ${beforeMonthly}% -> ${afterMonthly}%`);
 
-    const usageCli = spawn(process.execPath, [join(PLUGIN_DIR, "dist", "cli.js"), "usage"], { env, timeout: 90000, killSignal: "SIGKILL", stdio: ["ignore", "pipe", "ignore"] });
-    let cliOut = "";
-    usageCli.stdout.setEncoding("utf8");
-    usageCli.stdout.on("data", (chunk) => (cliOut += chunk));
-    const cliCode = await new Promise((resolve) => usageCli.on("close", resolve));
-    if (cliCode !== 0 || !cliOut.includes(`План: ${PLAN_TITLE}`)) fail(`plugin usage command failed: exit ${cliCode}`);
+    const cliOut = await cli("usage", "--json");
+    let usage;
+    try { usage = JSON.parse(cliOut); } catch { fail("plugin usage returned invalid JSON"); }
+    if (usage?.account?.plan !== PLAN_TITLE) fail("plugin usage returned an unexpected plan");
     log("plugin usage command: ok");
 
 
@@ -189,7 +190,7 @@ async function main() {
         if (revoked.status !== 200 || revoked.json?.revoked !== true) fail("Device cleanup failed.");
       }
     } finally {
-      rmSync(home, {recursive:true, force:true});
+      rmSync(home, {recursive:true, force:true, maxRetries:20, retryDelay:250});
     }
   }
   log("HTTP smoke passed. Multi-user Codex acceptance is separate.");

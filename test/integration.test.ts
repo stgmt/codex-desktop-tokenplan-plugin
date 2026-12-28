@@ -171,14 +171,18 @@ function runCliEnv(codexHome: string, args: string[], overrides: Record<string, 
 }
 
 // РИСК: независимые процессы поставляемого CLI читают настоящие временные профили.
-// Локальный шлюз моделирует ответы двух подписок, он не проводит списания.
-const usageChanges = ["key", "server", "token", "logout", "revoked", "error", "disconnect"] as const;
+// Локальный шлюз моделирует ответы о подписке и кошельке, он не проводит списания.
+const usageChanges = ["key", "server", "token", "logout", "revoked", "ambiguous-401", "error", "disconnect"] as const;
 const inactiveUsage = {
   account: { has_active_subscription: false, plan: "Expired", period_end: "2025-01-15T00:00:00Z" },
   weekly: { used_percent: 0, limit_percent: 50, resets_at: "2025-01-08T00:00:00Z" },
   monthly: { used_percent: 0, limit_percent: 100, resets_at: "2025-01-15T00:00:00Z" },
 };
-async function usagePair(t: TestContext, change?: typeof usageChanges[number] | "inactive") {
+const walletUsage = {
+  account: { has_active_subscription: false, billing_source: "wallet", wallet_units: 199.969028 },
+  weekly: { used_percent: 0, window_days: 7 }, monthly: { used_percent: 0 },
+};
+async function usagePair(t: TestContext, change?: typeof usageChanges[number] | "inactive" | "wallet") {
   const root = mkdtempSync(join(tmpdir(), "tp-usage-pair-"));
   const homes = [join(root, "first"), join(root, "second")];
   const keys = ["test-only-usage-first", "test-only-usage-second"];
@@ -200,16 +204,22 @@ async function usagePair(t: TestContext, change?: typeof usageChanges[number] | 
       if (change === "token") writeFileSync(first, JSON.stringify({ ...current, token_id: null }));
       if (change === "logout") rmSync(first);
       if (change === "disconnect") { response.destroy(); return; }
-      if (change === "revoked" || change === "error") {
-        response.writeHead(change === "revoked" ? 401 : 503).end(JSON.stringify({ error: "Usage-A test-only-usage-first" }));
+      if (change === "revoked") {
+        response.writeHead(401, { "content-type": "application/json; charset=utf-8" })
+          .end(JSON.stringify({ error: { ...invalidKey.error, message: "Usage-A test-only-usage-first" } }));
+        return;
+      }
+      if (change === "ambiguous-401" || change === "error") {
+        response.writeHead(change === "ambiguous-401" ? 401 : 503).end(JSON.stringify({ error: "Usage-A test-only-usage-first" }));
         return;
       }
     }
-    response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(change === "inactive" ? inactiveUsage : {
+    const snapshot = change === "inactive" ? inactiveUsage : change === "wallet" ? walletUsage : {
       account: { has_active_subscription: true, plan: user === 0 ? "Usage-A" : "Usage-B" },
       weekly: { used_percent: user === 0 ? 11 : 100 / 15_000_000 },
       monthly: { used_percent: user === 0 ? 33 : 44 },
-    }));
+    };
+    response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(snapshot));
   });
   t.after(() => {
     gateway.close();
@@ -229,11 +239,23 @@ test("usage hides expired plan and zero windows for an inactive subscription but
   const pair = await usagePair(t, "inactive");
   const text = await runCli(pair.first, "usage");
   assert.equal(text.code, 0);
-  assert.equal(text.stdout.trim(), "Нет активной подписки");
+  assert.match(text.stdout, /Нет активной подписки.*Проверить баланс.*https:\/\/tokenplan\.aipomogator\.ru\/wallet/);
+  assert.doesNotMatch(text.stdout, /2025|Expired|%/);
   assert.equal(text.stderr, "");
   const raw = await runCli(pair.first, "usage", "--json");
   assert.equal(raw.code, 0);
   assert.deepEqual(JSON.parse(raw.stdout), inactiveUsage);
+});
+
+test("usage displays a confirmed wallet balance and keeps full precision in JSON", async t => {
+  const pair = await usagePair(t, "wallet");
+  const text = await runCli(pair.first, "usage");
+  assert.equal(text.code, 0);
+  assert.equal(text.stdout.trim(), "Кошелёк Tokenplan · осталось 199,969028 ед.");
+  assert.equal(text.stderr, "");
+  const raw = await runCli(pair.first, "usage", "--json");
+  assert.equal(raw.code, 0);
+  assert.deepEqual(JSON.parse(raw.stdout), walletUsage);
 });
 
 test("usage keeps concurrent CODEX_HOME profiles separate and follows a replacement key", async t => {
@@ -250,7 +272,7 @@ test("usage keeps concurrent CODEX_HOME profiles separate and follows a replacem
   pair.switchUser();
   const changed = await runCli(pair.first, "usage");
   assert.equal(changed.code, 0);
-  assert.match(changed.stdout, /Usage-B[\s\S]*<0\.1%[\s\S]*44%/);
+  assert.match(changed.stdout, /Usage-B[\s\S]*<0,1%[\s\S]*44%/);
 });
 
 for (const change of usageChanges) {
@@ -260,6 +282,11 @@ for (const change of usageChanges) {
       const result = await runCli(pair.first, "usage", ...mode);
       assert.equal(pair.firstRequests(), 1);
       assert.doesNotMatch(result.stdout + result.stderr, /Usage-A|test-only-usage-/);
+      if (change === "revoked") assert.match(result.stderr, /Закройте Codex, запустите установщик Tokenplan и подтвердите вход в браузере/);
+      if (change === "ambiguous-401") {
+        assert.match(result.stderr, /Не удалось получить расход Tokenplan/);
+        assert.doesNotMatch(result.stderr, /установщик|Ключ Tokenplan отклонён/);
+      }
       assert.equal(result.code, 1);
       assert.equal(result.stdout, "");
     }
@@ -800,7 +827,7 @@ test("Windows delivery: install, reinstall, refresh and remove the packaged Toke
         assert.match(result.stdout, /HUD pill installed/);
         assert.ok(readFileSync(installed).equals(bundled), "installed HUD differs from marketplace package");
       }
-      if (command === "usage") assert.match(result.stdout, /Неделя: 20%/);
+      if (command === "usage") assert.match(result.stdout, /За последние 7 дней потрачено 20%/);
     }
     assert.ok(!existsSync(installed));
     assert.ok(!existsSync(join(home, "tokenplan", "credential.json")));
@@ -867,7 +894,9 @@ test("install (device flow through a bare 429), usage, auth, usage prompt and un
 
     const usage = await runCli(home, "usage");
     assert.equal(usage.code, 0, usage.stderr);
-    assert.match(usage.stdout, /Неделя: 20% \(месячного лимита, потолок 50%\)/);
+    assert.match(usage.stdout, /За последние 7 дней потрачено 20% месячного бюджета/);
+    assert.match(usage.stdout, /За месяц потрачено 40% · осталось 60%/);
+    assert.doesNotMatch(usage.stdout, /потолок|сброс/);
     assert.ok(!usage.stdout.includes(API_KEY));
 
     const auth = await runCli(home, "auth");
@@ -976,7 +1005,7 @@ test("install times out when approval never comes", async () => {
     const started = Date.now();
     const res = await runCli(home, "install");
     assert.notEqual(res.code, 0);
-    assert.match(res.stderr, /timed out waiting for browser approval/);
+    assert.match(res.stderr, /Срок действия кода истёк/);
     assert.ok(Date.now() - started < 20_000, "deadline must bound the poll");
     assert.equal(existsSync(join(home, "tokenplan", "credential.json")), false);
   } finally {
@@ -1459,6 +1488,64 @@ for (const stage of ["backup", "profile"]) test(`interrupted first install after
   assert.equal(seenPaths.slice(start).filter(path => path.startsWith("DELETE ")).length, 1);
 });
 
+// РИСК: шлюз и выбор пользователя имитируются локально. Проверяем настоящий CLI,
+// сохранённые файлы и отсутствие открытия браузера или запросов к сервису.
+test("Windows login keeps a working session and requires explicit approval after two denials", async t => {
+  const home = mkdtempSync(join(tmpdir(), "tp-reconnect-"));
+  t.after(() => {
+    deniedDevice = "none";
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+  });
+  const interactive = {
+    NODE_OPTIONS: "--import=" + new URL("./fixtures/windows-login-prompt.mjs", import.meta.url).href,
+    TOKENPLAN_NO_BROWSER: "0", TOKENPLAN_SETUP_INTERACTIVE: "1", TOKENPLAN_SETUP_REPORT: "1",
+    TOKENPLAN_REQUIRE_PROFILE: "0", TEST_LOGIN_CHOICE: "2",
+  };
+  const install = async (extra: Record<string, string> = {}) => {
+    const result = await runCliEnv(home, ["install"], { ...interactive, ...extra });
+    assert.doesNotMatch(result.stdout + result.stderr, /USER1|dev-code-1|\/device\?|tp-test-key|old-test-key/);
+    return result;
+  };
+  const profile = join(home, "tokenplan.config.toml");
+  const credential = join(home, "tokenplan/credential.json");
+  writeFileSync(profile, 'model = "original"\n');
+  const first = await install();
+  assert.equal(first.code, 1);
+  assert.match(first.stderr, /TOKENPLAN_SETUP=LOGIN_DENIED/);
+  assert.equal(tokenPolls, 0);
+  assert.equal(existsSync(credential), false);
+  assert.equal((await install({ TEST_LOGIN_CHOICE: "0" })).code, 0);
+  interactive.TOKENPLAN_REQUIRE_PROFILE = "1";
+  const start = seenPaths.length;
+  const saved = readFileSync(credential, "utf8");
+  assert.equal((await install()).code, 0);
+  assert.equal(readFileSync(credential, "utf8"), saved);
+  deniedDevice = "catalog";
+  assert.match((await install()).stderr, /TOKENPLAN_SETUP=CREDENTIAL_INVALID/);
+  deniedDevice = "both";
+  assert.match((await install({ TOKENPLAN_SETUP_INTERACTIVE: "0" })).stderr, /TOKENPLAN_SETUP=CREDENTIAL_INVALID/);
+  assert.equal(seenPaths.slice(start).includes("POST /api/client/device/start"), false);
+  const originalProfile = readFileSync(profile, "utf8");
+  const old = JSON.stringify({ ...JSON.parse(saved), api_key: "old-test-key", token_id: "777" });
+  writeFileSync(credential, old);
+  for (const [choice, reason] of [["2", "LOGIN_DENIED"], ["1", "BROWSER_FAILED"]] as const) {
+    deniedDevice = "both";
+    const rejected = await install({ TEST_LOGIN_CHOICE: choice });
+    assert.equal(rejected.code, 1);
+    assert.match(rejected.stderr, new RegExp("TOKENPLAN_SETUP=" + reason));
+    assert.equal(readFileSync(credential, "utf8"), old);
+    assert.equal(readFileSync(profile, "utf8"), originalProfile);
+  }
+  assert.equal(seenPaths.slice(start).includes("POST /api/client/device/token"), false);
+  deniedDevice = "both";
+  const retried = await install({ TEST_LOGIN_CHOICE: "0" });
+  assert.equal(retried.code, 0, retried.stderr);
+  assert.equal(JSON.parse(readFileSync(credential, "utf8")).api_key, API_KEY);
+  assert.equal(seenPaths.slice(start).some(p => p.startsWith("DELETE ")), false);
+  assert.equal((await runCli(home, "uninstall")).code, 0);
+  assert.equal(readFileSync(profile, "utf8"), 'model = "original"\n');
+});
+
 test("resuming an interrupted Windows login requires two confirmed denials before replacing the key", async t => {
   const home = mkdtempSync(join(tmpdir(), "tp-revoked-interrupt-"));
   t.after(() => {
@@ -1619,7 +1706,7 @@ test("install surfaces device_limit immediately instead of polling to the deadli
     const started = Date.now();
     const res = await runCli(home, "install");
     assert.notEqual(res.code, 0);
-    assert.match(res.stderr, /device limit reached/);
+    assert.match(res.stderr, /Достигнут лимит устройств/);
     assert.ok(Date.now() - started < 20_000, "must fail fast, not wait out the code TTL");
     assert.equal(existsSync(join(home, "tokenplan", "credential.json")), false);
   } finally {

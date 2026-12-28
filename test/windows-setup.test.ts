@@ -50,7 +50,7 @@ type Io = {
   locateCodex: () => string;
   listProcesses: () => Array<{ name: string; path: string }>;
   runCodex: (args: string[]) => string;
-  configure: (action: string, info: { runtime: string; cli: string; root: string; connected: boolean }) => number | null;
+  configure: (action: string, info: { runtime: string; cli: string; root: string; connected: boolean; interactive: boolean }) => number | null;
   warn: (message: string) => void;
   error: (message: string) => void;
 };
@@ -402,7 +402,43 @@ test("upgrade configures the copied plugin using the installed runtime rather th
     return readFileSync(info.cli, "utf8") === "new-cli" ? 0 : 1;
   };
   assert.equal(runSetup(["upgrade", ctx.root], options(ctx, ctx.stage)), 0);
-  assert.deepEqual(observed, { root: ctx.root, cli: ctx.cliFile, runtime: join(ctx.root, "runtime", "node.exe"), connected: true });
+  assert.deepEqual(observed, { root: ctx.root, cli: ctx.cliFile, runtime: join(ctx.root, "runtime", "node.exe"), connected: true, interactive: false });
+});
+
+// РИСК: реальную копию в кэше Codex заменяет тестовый каталог, клики в мастере не выполняются.
+test("interactive upgrade checks the newly installed manifest and icon before touching the session", t => {
+  const icon = PLUGIN_REL + "/assets/icon.png";
+  const manifest = PLUGIN_REL + "/.codex-plugin/plugin.json";
+  for (const stale of [manifest, icon, null]) {
+    const ctx = fixture(t);
+    const cache = join(ctx.base, "cache");
+    const profile = join(ctx.home, "tokenplan.config.toml");
+    const session = join(ctx.home, "tokenplan/credential.json");
+    put(ctx.home, { "tokenplan.config.toml": "old-profile", "tokenplan/credential.json": "old-session" });
+    put(ctx.stage, { [icon]: "new-icon" });
+    put(cache, { ...ctx.newFiles, [icon]: "new-icon", ...(stale && { [stale]: "old-data" }) });
+    const run = ctx.io.runCodex;
+    ctx.io.runCodex = args => {
+      const output = run(args);
+      if (args[0] !== "add") return output;
+      const result = JSON.parse(output);
+      if (result.version === "1.1.0") result.installedPath = join(cache, native(PLUGIN_REL));
+      return JSON.stringify(result);
+    };
+    ctx.io.configure = (action, info) => {
+      ctx.calls.configure.push(action);
+      return info.connected && info.interactive ? 0 : 1;
+    };
+    assert.equal(main(["upgrade", ctx.root, "interactive"], options(ctx, ctx.stage)), stale ? 1 : 0);
+    assert.deepEqual(ctx.calls.configure, stale ? [] : ["install"]);
+    assert.deepEqual(ctx.calls.registrations, stale ? ["1.1.0", "1.0.0"] : ["1.1.0"]);
+    assert.equal(readMarker(ctx).phase, "active");
+    assert.equal(readFileSync(join(ctx.root, native(manifest)), "utf8"), (stale ? ctx.oldFiles : ctx.newFiles)[manifest]);
+    assert.equal(readFileSync(ctx.cliFile, "utf8"), stale ? "old-cli" : "new-cli");
+    assert.equal(existsSync(join(ctx.root, native(icon))), !stale);
+    assert.equal(readFileSync(profile, "utf8"), "old-profile");
+    assert.equal(readFileSync(session, "utf8"), "old-session");
+  }
 });
 
 // РИСК: дочерний процесс после записи одного профиля смоделирован кодом
@@ -571,6 +607,9 @@ test("interrupted setup before a browser reply can be retried or removed", t => 
   assert.equal(main(["install", ctx.stage], options(ctx, ctx.root)), 1);
   assert.ok(interrupted);
   writeFileSync(ctx.marker, interrupted);
+  ctx.io.configure = () => 21;
+  assert.equal(main(["upgrade", ctx.root], options(ctx, ctx.stage)), 21);
+  assert.equal(readMarker(ctx).phase, "connecting");
   ctx.io.configure = (action, { connected }) => {
     ctx.calls.configure.push(action);
     return connected ? 1 : 0;
@@ -607,7 +646,9 @@ test("Inno uses ASCII setup codes and local UTF-8 messages for non-Cyrillic Wind
   const source = new TextDecoder("utf-8", { fatal: true }).decode(file);
   const messages = new Map(Array.from(source.matchAll(/'(TOKENPLAN_(?:SETUP|STATE)=[A-Z_]+)' then\s+\w+ := '([^']+)'/g),
     ([, code, message]) => [code!, message!]));
-  for (const code of ["TOKENPLAN_SETUP=CONNECT_FAILED", "TOKENPLAN_SETUP=DEVICE_INACTIVE", "TOKENPLAN_STATE=RESTORED"]) {
+  for (const code of ["TOKENPLAN_SETUP=CONNECT_FAILED", "TOKENPLAN_SETUP=DEVICE_INACTIVE", "TOKENPLAN_STATE=RESTORED",
+    "TOKENPLAN_SETUP=BROWSER_FAILED", "TOKENPLAN_SETUP=LOGIN_DENIED", "TOKENPLAN_SETUP=LOGIN_EXPIRED",
+    "TOKENPLAN_SETUP=DEVICE_LIMIT", "TOKENPLAN_SETUP=LOGIN_UNAVAILABLE", "TOKENPLAN_SETUP=DISCONNECT_FAILED"]) {
     assert.ok(messages.has(code), `missing localized message for ${code}`);
   }
   assert.match(messages.get("TOKENPLAN_SETUP=RETRY_SAME")!, /тот же установщик/);

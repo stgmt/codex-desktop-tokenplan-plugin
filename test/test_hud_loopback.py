@@ -88,7 +88,10 @@ def usage_pair(tmp_path, monkeypatch):
                 self.close_connection = True
                 return
             if state.failure == "revoked":
-                self.send_error(401)
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":{"type":"new_api_error","code":"","message":"invalid"}}')
                 return
             if state.delay_first and len(state.calls) == 1:
                 state.waiting.set()
@@ -108,7 +111,7 @@ def usage_pair(tmp_path, monkeypatch):
         for home, user in [(a, "a"), (b, "b")]:
             (home / "tokenplan").mkdir(parents=True)
             (home / "tokenplan/credential.json").write_text(json.dumps({
-                "gateway_base": f"http://127.0.0.1:{server.server_port}/v1", "api_key": f"test-only-{user}",
+                "token_id": "1", "gateway_base": f"http://127.0.0.1:{server.server_port}/v1", "api_key": f"test-only-{user}",
             }), encoding="utf-8")
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
@@ -196,24 +199,28 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
     class Gateway(BaseHTTPRequestHandler):
         def do_GET(self):
             requests.append((self.path, self.headers.get("Authorization") == f"Bearer {key}"))
-            if len(requests) > 5:
-                self.send_error(401)
+            if len(requests) > 8:
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":{"type":"new_api_error","code":"","message":"invalid"}}')
                 return
-            tiny = 100 / 15_000_000
-            week, month = [(20, 40), (21.3, 41.3), (0, 0), (tiny, tiny), (0, 0)][len(requests) - 1]
+            tiny = 14_455 * 100 / 15_000_000
+            week, month = [(20, 40), (21.3, 41.3), (0, 0), (tiny, tiny), (50, 85), (50, 100), (0, 0), (0, 0)][len(requests) - 1]
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps({
                 "account": {"plan": "Pro", "period_end": "2027-01-15T00:00:00Z",
-                            "has_active_subscription": len(requests) < 5},
+                            "has_active_subscription": len(requests) < 7,
+                            **({"billing_source": "wallet", "wallet_units": 199.969028} if len(requests) == 8 else {})},
                 "weekly": {"used_percent": week, "limit_percent": 50, "resets_at": "2027-01-08T00:00:00Z"},
                 "monthly": {"used_percent": month, "limit_percent": 100, "resets_at": "2027-01-15T00:00:00Z"},
             }).encode())
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as server, sync_playwright() as pw:
         credential.write_text(json.dumps({
-            "gateway_base": f"http://127.0.0.1:{server.server_port}/v1", "api_key": key,
+            "token_id": "1", "gateway_base": f"http://127.0.0.1:{server.server_port}/v1", "api_key": key,
         }), encoding="utf-8")
         browser = pw.chromium.launch(headless=True)
         thread = Thread(target=server.serve_forever, daemon=True)
@@ -235,62 +242,49 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
 
             refresh()
             panel = page.locator('[data-panel="request"]')
-            button = panel.locator(".codex-usage-hud-main")
-            expect(button).to_be_visible()
-            expect(button).to_have_accessible_name("Tokenplan · нед. 20% · мес. 40%")
-            contrasts = {"pill": text_contrast(button.locator(".tokenplan-pill-name:visible"))}
-            capture(page, variant, "closed")
-            button.click(timeout=5000)
-            card = panel.locator(".codex-usage-hud-expanded-shell")
-            expect(card).to_be_visible()
-            expect(card).to_contain_text("План: Pro")
-            expect(card).to_contain_text("Неделя: 20% месячного лимита (потолок 50%) · сброс 08.01")
-            expect(card).to_contain_text("Месяц: 40% · сброс 15.01")
-            expect(card).to_contain_text("Подписка до 15.01")
-            collapse = card.get_by_role("button", name="Свернуть Tokenplan")
-            contrasts["title"] = text_contrast(collapse.locator(".codex-usage-hud-title"))
-            contrasts["chevron"] = text_contrast(collapse.locator('[aria-hidden="true"]'))
-            contrasts["plan"] = text_contrast(card.locator('[data-field="tokenplanPlan"]'))
-            capture(page, variant, "usage")
-            now += tokenplan_usage._CACHE_TTL_SECONDS + 1
-            refresh()
-            expect(card).to_be_visible()
-            expect(card).to_contain_text("Неделя: 21.3%")
-            expect(card).to_contain_text("Месяц: 41.3%")
-            for expected in ["0", "<0.1"]:
+            main = panel.locator(".codex-usage-hud-main")
+            expect(main).to_be_visible()
+            expect(main).to_have_accessible_name("Tokenplan · Осталось 60% месячного бюджета. За последние 7 дней потрачено 20% месячного бюджета.")
+            assert main.inner_text() == "Tokenplan · Осталось 60%"
+            assert text_contrast(main.locator(".tokenplan-pill-name:visible")) >= 4.5
+            assert text_contrast(main.locator(".tokenplan-full")) >= 4.5
+            capture(page, variant, "inline")
+            editor = page.locator(".ProseMirror")
+            editor.fill("Черновик")
+            for _ in range(2):
+                main.click()
+                page.keyboard.press("Escape")
+                expect(panel).to_have_attribute("data-expanded", "false")
+                expect(panel.locator('[data-action="toggle"],button,.codex-usage-hud-expanded-shell')).to_have_count(0)
+                expect(editor).to_have_text("Черновик")
+            for name, remaining in [
+                ("second", "58,7%"), ("zero", "100%"), ("first-charge", ">99,9%"),
+                ("low", "15%"), ("empty", "0%"),
+            ]:
                 now += tokenplan_usage._CACHE_TTL_SECONDS + 1
                 refresh()
-                expect(card).to_contain_text(f"Неделя: {expected}%")
-                expect(card).to_contain_text(f"Месяц: {expected}%")
-                collapse.click(timeout=5000)
-                expect(button).to_have_accessible_name(f"Tokenplan · нед. {expected}% · мес. {expected}%")
-                button.click(timeout=5000)
-                expect(card).to_be_visible()
-            capture(page, variant, "first-charge")
+                assert main.inner_text() == "Tokenplan · Осталось " + remaining
+                assert text_contrast(main.locator(".tokenplan-full")) >= 4.5
+                capture(page, variant, name)
             now += tokenplan_usage._CACHE_TTL_SECONDS + 1
             refresh()
-            expect(card).to_contain_text("Нет активной подписки")
-            for old in ("%", "15.01", "08.01", "Pro"):
-                expect(card).not_to_contain_text(old)
-            capture(page, variant, "no-subscription")
-            collapse.click(timeout=5000)
-            expect(button).to_have_accessible_name("Tokenplan · нет подписки")
-            button.click(timeout=5000)
-            expect(card).to_be_visible()
+            expect(main).to_have_attribute("href", "https://tokenplan.aipomogator.ru/wallet")
+            expect(main).to_contain_text("Проверить баланс")
+            expect(main).not_to_contain_text("%")
+            capture(page, variant, "check-wallet")
             now += tokenplan_usage._CACHE_TTL_SECONDS + 1
             refresh()
-            assert requests == [("/api/client/usage", True)] * 6
-            expect(card.locator('[data-field="tokenplanError"]')).to_be_visible()
-            expect(card).to_contain_text("ключ отклонён (401)")
-            expect(card).not_to_contain_text("Pro")
-            expect(card).not_to_contain_text("15.01")
-            expect(card).not_to_contain_text("%")
+            assert main.inner_text() == "Tokenplan · Кошелёк 199,969028 ед."
+            assert main.get_attribute("href") is None
+            capture(page, variant, "wallet")
+            now += tokenplan_usage._CACHE_TTL_SECONDS + 1
+            refresh()
+            assert requests == [("/api/client/usage", True)] * 9
+            assert main.inner_text() == "Tokenplan · Войти через установщик"
+            assert "199" not in main.inner_text() + main.get_attribute("aria-label")
+            assert main.get_attribute("href") is None
+            assert text_contrast(main.locator(".tokenplan-full")) >= 4.5
             capture(page, variant, "revoked")
-            collapse.click(timeout=5000)
-            expect(button).to_be_visible()
-            expect(button).to_have_accessible_name("Tokenplan · нужен вход")
-            expect(button).not_to_contain_text("%")
-            assert min(contrasts.values()) >= 4.5, contrasts
         finally:
             server.shutdown()
             thread.join()
