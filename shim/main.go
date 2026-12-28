@@ -6,7 +6,7 @@
 //     and disable the unsupported web_search tool for that thread only.
 //
 // Everything else is forwarded byte-for-byte. Parse failures fail open, except
-// an ambiguous ID-only resume/fork of a thread whose owner cannot be verified:
+// an ambiguous resume/fork of a thread whose owner cannot be verified:
 // it gets an explicit JSON-RPC error instead of being forwarded to a possibly
 // different provider. Tokenplan models come only from the gateway Codex catalog
 // endpoint ({gateway_base}/codex/models, the provider's own model_catalog_url).
@@ -95,6 +95,19 @@ func resolveRealCodex() (string, error) {
 
 func samePath(a, b string) bool {
 	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+}
+
+// On Windows thread/read can return a verbatim path even when thread/start
+// returned an ordinary one. Keep the actual path components intact.
+func rolloutPath(path string) string {
+	if filepath.Separator != '\\' {
+		return path
+	}
+	path = filepath.ToSlash(path)
+	if rest, ok := strings.CutPrefix(path, "//?/UNC/"); ok {
+		return "//" + rest
+	}
+	return strings.TrimPrefix(path, "//?/")
 }
 
 func codexHome() string {
@@ -335,7 +348,7 @@ func main() {
 
 	var mu sync.Mutex
 	pendingMerge := map[string]bool{}
-	var lookup threadLookup
+	lookup := threadLookup{catalog: catalog}
 	clientOut := &serialWriter{w: os.Stdout}
 
 	go func() {
@@ -390,12 +403,13 @@ func main() {
 	}
 }
 
-// A new app-server process can receive only a saved thread ID. Resume inherits
-// the provider but loses the search override. Fork may select the global provider.
+// Desktop can resume a saved thread with its model before model/list. Resume
+// inherits the provider but loses the search override. Fork may use the default.
 // Query metadata before forwarding either request, without loading chat turns.
 // The single stdin reader preserves request order. The stdout reader can keep
 // forwarding notifications and responses while the lookup is in flight.
 type threadLookup struct {
+	catalog *catalogSource
 	mu      sync.Mutex
 	id      string
 	reply   chan json.RawMessage
@@ -430,7 +444,7 @@ func (q *threadLookup) resolve(line []byte, send func([]byte) error) (forward, r
 			ModelProvider string `json:"model_provider"`
 		}
 	}
-	if json.Unmarshal(msg.Params, &p) != nil || p.ThreadID == "" || p.Path != nil || p.History != nil || p.Model != "" || p.Config.Model != "" {
+	if json.Unmarshal(msg.Params, &p) != nil || p.ThreadID == "" || p.History != nil {
 		return line, nil
 	}
 	for _, provider := range []string{p.ModelProvider, p.Config.ModelProvider} {
@@ -474,18 +488,17 @@ func (q *threadLookup) resolve(line []byte, send func([]byte) error) (forward, r
 	var response struct {
 		Result json.RawMessage `json:"result"`
 		Error  *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
+			Code int `json:"code"`
 		} `json:"error"`
 	}
 	if json.Unmarshal(data, &response) != nil {
 		return fail("invalid thread/read response")
 	}
 	if response.Error != nil {
-		return fail(fmt.Sprintf("thread/read failed (%d): %s", response.Error.Code, response.Error.Message))
+		return fail(fmt.Sprintf("thread/read failed (%d)", response.Error.Code))
 	}
 	var result struct {
-		Thread struct{ ID, ModelProvider, Model string }
+		Thread struct{ ID, ModelProvider, Model, Path string }
 	}
 	if json.Unmarshal(response.Result, &result) != nil || result.Thread.ID == "" {
 		return fail("invalid thread/read result")
@@ -499,14 +512,29 @@ func (q *threadLookup) resolve(line []byte, send func([]byte) error) (forward, r
 	if result.Thread.ModelProvider != tokenplanProviderID {
 		return line, nil
 	}
+	// Codex can load a rollout by path instead of ID. A lookup for a different
+	// rollout cannot authorize rewriting this request. Do not disclose paths.
+	if p.Path != nil && (*p.Path == "" || result.Thread.Path == "" || rolloutPath(*p.Path) != rolloutPath(result.Thread.Path)) {
+		return fail("thread/read did not confirm the requested path")
+	}
 	if result.Thread.Model == "" {
 		return fail("Tokenplan thread/read returned no model")
+	}
+	model := result.Thread.Model
+	for _, selected := range []string{p.Config.Model, p.Model} {
+		if selected == "" {
+			continue
+		}
+		if selected != result.Thread.Model && (q.catalog == nil || !q.catalog.isAdded(selected)) {
+			return line, nil
+		}
+		model = selected
 	}
 	var envelope, params map[string]json.RawMessage
 	if json.Unmarshal(line, &envelope) != nil || envelope == nil || json.Unmarshal(msg.Params, &params) != nil || params == nil {
 		return fail("invalid request")
 	}
-	params["model"], _ = json.Marshal(result.Thread.Model)
+	params["model"], _ = json.Marshal(model)
 	params["modelProvider"], _ = json.Marshal(tokenplanProviderID)
 	encoded, err := json.Marshal(params)
 	if err != nil {
@@ -565,8 +593,12 @@ func clientLine(line []byte, catalog *catalogSource, pending map[string]bool, mu
 		return line
 	}
 	switch msg.Method {
-	case "thread/start", "thread/resume", "thread/fork":
+	case "thread/start":
 		return configureThread(line, msg.Params, catalog)
+	case "thread/resume", "thread/fork":
+		// The saved provider (or an explicit choice) takes precedence over
+		// a matching picker slug. A native thread must keep its search setting.
+		return configureThread(line, msg.Params, nil)
 	}
 	return line
 }
@@ -596,7 +628,7 @@ func configureThread(line []byte, raw json.RawMessage, catalog *catalogSource) [
 		}
 	}
 	owned := provider == tokenplanProviderID || override == tokenplanProviderID
-	if !owned && model != "" && catalog.isAdded(model) {
+	if !owned && model != "" && catalog != nil && catalog.isAdded(model) {
 		owned = true
 	}
 	if !owned || (provider == tokenplanProviderID && (cfg["model_provider"] == nil || override == tokenplanProviderID) && string(cfg["web_search"]) == `"disabled"`) {
