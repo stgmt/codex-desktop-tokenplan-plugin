@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,10 +23,11 @@ func TestSavedThreadSearchPolicy(t *testing.T) {
 			{`{"threadId":"chat"}`, true, "another"},
 			{`{"threadId":"chat"}`, true, "openai"},
 			{`{"threadId":"chat","modelProvider":"openai"}`, false, ""},
-			{`{"threadId":"chat","model":"native"}`, false, ""},
+			{`{"threadId":"chat","modelProvider":"openai","model":"deepseek-flash"}`, false, ""},
+			{`{"threadId":"chat","model":"native"}`, true, "openai"},
 			{`{"threadId":"chat","config":{"model_provider":"another"}}`, false, ""},
-			{`{"threadId":"chat","config":{"model":"native"}}`, false, ""},
-			{`{"threadId":"chat","path":"/local/other"}`, false, ""},
+			{`{"threadId":"chat","config":{"model":"native"}}`, true, "another"},
+			{`{"threadId":"chat","path":"/local/other"}`, true, "openai"},
 			{`{"threadId":"chat","history":[]}`, false, ""},
 		} {
 			line := []byte(fmt.Sprintf(`{"id":2,"method":%q,"params":%s}`, method, tc.params))
@@ -72,11 +74,89 @@ func TestSavedThreadSearchPolicy(t *testing.T) {
 	}
 }
 
+func TestSavedThreadWindowsRolloutPath(t *testing.T) {
+	if filepath.Separator != '\\' {
+		t.Skip("Windows rollout path syntax")
+	}
+	for _, pair := range [][2]string{
+		{`\\?\E:\user\chat.jsonl`, "E:/user/chat.jsonl"},
+		{`\\?\UNC\server\share\chat.jsonl`, "//server/share/chat.jsonl"},
+	} {
+		if rolloutPath(pair[0]) != rolloutPath(pair[1]) {
+			t.Errorf("extended and ordinary rollout paths differ: %q", pair)
+		}
+	}
+}
+
+func TestSavedThreadBeforePicker(t *testing.T) {
+	for _, method := range []string{"thread/resume", "thread/fork"} {
+		for _, tc := range []struct {
+			name, params, owner, wantModel string
+			reject                         bool
+		}{
+			{"model", `"model":"shared"`, "tokenplan", "shared", false},
+			{"config", `"config":{"model":"shared","web_search":"live"}`, "tokenplan", "shared", false},
+			{"matching path", `"path":"/tmp/chat.jsonl","model":"shared"`, "tokenplan", "shared", false},
+			{"wrong path", `"path":"/tmp/wrong.jsonl","model":"shared"`, "tokenplan", "", true},
+			{"missing saved path", `"path":"/tmp/chat.jsonl"`, "tokenplan", "", true},
+			{"native collision", `"model":"shared"`, "openai", "", false},
+			{"foreign collision", `"config":{"model":"shared"}`, "another", "", false},
+			{"native choice", `"model":"native"`, "tokenplan", "", false},
+			{"config native choice", `"config":{"model":"native"}`, "tokenplan", "", false},
+			{"known alternative", `"model":"added"`, "tokenplan", "added", false},
+			{"known config alternative", `"config":{"model":"added"}`, "tokenplan", "added", false},
+			{"native owner beats picker", `"model":"added"`, "openai", "", false},
+			{"foreign owner beats picker", `"model":"added"`, "another", "", false},
+		} {
+			t.Run(method+"/"+tc.name, func(t *testing.T) {
+				line := []byte(fmt.Sprintf(`{"id":2,"method":%q,"params":{"threadId":"chat",%s}}`, method, tc.params))
+				q := threadLookup{catalog: &catalogSource{added: map[string]bool{"added": true}}}
+				forward, reply := q.resolve(line, func(request []byte) error {
+					var msg rpcMessage
+					if json.Unmarshal(request, &msg) != nil || msg.Method != "thread/read" {
+						t.Fatal("expected metadata lookup")
+					}
+					path := "/tmp/chat.jsonl"
+					if tc.name == "missing saved path" {
+						path = ""
+					}
+					data := fmt.Sprintf(`{"id":%s,"result":{"thread":{"id":"chat","modelProvider":%q,"model":"shared","path":%q}}}`, msg.ID, tc.owner, path)
+					if !q.consume([]byte(data)) {
+						t.Fatal("internal reply leaked")
+					}
+					return nil
+				})
+				if tc.reject {
+					if forward != nil || !bytes.Contains(reply, []byte(`"error"`)) || bytes.Contains(reply, []byte("/tmp/")) {
+						t.Fatal("conflicting saved path must fail without disclosing paths")
+					}
+					return
+				}
+				if reply != nil {
+					t.Fatal("unexpected lookup error")
+				}
+				got := clientLine(forward, q.catalog, map[string]bool{}, &sync.Mutex{})
+				if tc.wantModel == "" {
+					if !bytes.Equal(got, line) {
+						t.Fatalf("unrelated model rerouted: %s", got)
+					}
+					return
+				}
+				for _, field := range []string{`"model":"` + tc.wantModel + `"`, `"modelProvider":"tokenplan"`, `"web_search":"disabled"`} {
+					if !bytes.Contains(got, []byte(field)) {
+						t.Fatalf("missing %s: %s", field, got)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestSavedThreadReadFailureAndLateReply(t *testing.T) {
 	var q threadLookup
 	line := []byte(`{"id":42,"method":"thread/fork","params":{"threadId":"one"}}`)
 	for _, response := range []string{
-		`"error":{"code":-32601,"message":"unknown method"}`,
+		`"error":{"code":-32601,"message":"sensitive path"}`,
 		`"result":{"thread":{"id":"other","modelProvider":"tokenplan","model":"deepseek-flash"}}`,
 		`"result":{"thread":{"id":"one","modelProvider":"tokenplan"}}`,
 	} {
@@ -98,6 +178,9 @@ func TestSavedThreadReadFailureAndLateReply(t *testing.T) {
 		})
 		if forward != nil {
 			t.Fatalf("unverified thread forwarded request: %s", forward)
+		}
+		if bytes.Contains(got, []byte("sensitive path")) {
+			t.Fatal("thread/read error details leaked")
 		}
 		if bytes.Equal(got, line) {
 			t.Fatalf("unverified thread fell back to forwarding: %s", got)
@@ -264,6 +347,12 @@ func TestThreadSearchPolicy(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/%d", method, idx), func(t *testing.T) {
 				input := []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":"q","method":%q,"params":%s,"extra":"keep"}`, method, params))
 				out := run(input)
+				if idx == 0 && method != "thread/start" {
+					if !bytes.Equal(out, input) {
+						t.Fatalf("explicit openai choice changed on %s", method)
+					}
+					return
+				}
 				var doc struct {
 					ID     string
 					Method string

@@ -90,7 +90,9 @@ Tokenplan и полный список Codex. Если Codex вернул лиш
 
 Маршрут Tokenplan Responses не поддерживает встроенный поиск Codex. Команда `codex -p tokenplan` использует `web_search = "disabled"` только в файле `tokenplan.config.toml`. Глобальную настройку поиска установщик оставляет прежней.
 
-В Desktop плагин запускает `app-server` через входящий в поставку shim. Он отключает встроенный поиск для `thread/start`, `thread/resume` и `thread/fork` только в потоке Tokenplan. Для этого используется явный провайдер или модель, добавленная плагином в список Codex. При совпадении идентификаторов остаётся родная модель Codex. Если при продолжении или ответвлении передан только идентификатор чата, shim запрашивает у Codex метаданные через `thread/read`, без сообщений. Если принадлежность определить не удалось, запрос завершается ошибкой, а не отправляется другому провайдеру.
+В Desktop плагин запускает `app-server` через входящий в поставку shim. При создании чата (`thread/start`) shim отключает встроенный поиск для явно выбранного провайдера Tokenplan и для моделей, которые плагин добавил в список Codex. При совпадении идентификаторов в списке остаётся родная модель Codex.
+
+После перезапуска можно продолжить открытый чат Tokenplan до загрузки списка моделей. Для продолжения (`thread/resume`) и ответвления (`thread/fork`) по идентификатору shim запрашивает у Codex метаданные чата через `thread/read` без сообщений. Так он восстанавливает настройку поиска и при передаче сохранённой модели в `model` или `config.model`. Если передан путь к истории чата Tokenplan, он должен совпадать с путём из метаданных. При расхождении shim останавливает запрос. Явный выбор OpenAI или другого провайдера сохраняется. Поиск в чатах этих провайдеров остаётся без изменений.
 
 Для своего клиента app-server указывайте `modelProvider: "tokenplan"` при создании, продолжении и ответвлении. Запускайте app-server через shim. Если вы запускаете исходный бинарник напрямую, передавайте `config: {web_search: "disabled"}` для этих потоков самостоятельно. Без этой настройки шлюз отклоняет неподдерживаемый инструмент с HTTP 400 `unsupported_web_search`. Никогда не записывайте постоянные `thread-id` и User-Agent в таблицу провайдера.
 
@@ -169,8 +171,17 @@ from this bundle) to `~/.codex/tokenplan/shim/` and sets the user
 environment variable `CODEX_CLI_PATH` to the versioned executable. If
 `CODEX_CLI_PATH` already points somewhere else, setup stops without replacing
 it. `--no-shim` skips this step. The standalone CLI profile remains usable.
-Direct app-server clients must disable web search for Tokenplan threads. Uninstall removes the variable again
-when it still points at our shim.
+Uninstall removes the variable when it still points at our shim.
+
+After restarting Desktop, you can resume a Tokenplan chat before the model
+picker loads. For `thread/resume` and `thread/fork` by ID, the shim checks
+the saved provider via `thread/read` without fetching messages. It disables
+built-in web search for the saved Tokenplan model even when Desktop supplies
+`model` or `config.model`. If a supplied rollout path conflicts with the
+stored Tokenplan chat, the shim stops the request. An explicit choice of
+OpenAI or another provider keeps that provider's search settings.
+Clients bypassing the shim must set `config.web_search` to `"disabled"`
+for Tokenplan threads.
 
 Start Codex CLI with the profile: `codex -p tokenplan`.
 

@@ -60,7 +60,7 @@ const server = createServer(async (req, res) => {
   res.end();
 });
 
-async function chat(previous, fork = false) {
+async function chat(previous, fork = false, overrides = {}, label = fork ? "fork" : "start") {
   const proc = spawn(shim, ["app-server", "--listen", "stdio://"], {
     cwd: home, stdio: ["pipe", "pipe", "ignore"], timeout: 45000,
     env: { ...env, TOKENPLAN_REAL_CODEX_EXE: resolve(binary) },
@@ -76,7 +76,10 @@ async function chat(previous, fork = false) {
       const row = await lines.next();
       assert.ok(!row.done, "Codex exited before completion");
       const message = JSON.parse(row.value);
-      assert.ok(!message.error && message.method !== "error", `Codex protocol failure: ${message.id ?? message.method}, code ${message.error?.code}`);
+      // Only our shim's fixed diagnostics, never raw server or chat content.
+      const reason = message.error?.code === -32000 && message.error.message?.startsWith("cannot safely forward thread/")
+        ? `, ${message.error.message}` : "";
+      assert.ok(!message.error && message.method !== "error", `Codex protocol failure (${label}): ${message.id ?? message.method}, code ${message.error?.code}${reason}`);
       if (predicate(message)) return message;
     }
   }
@@ -102,7 +105,7 @@ async function chat(previous, fork = false) {
       assert.ok(data.some(m => m.model !== model && m.isDefault), "Native default lost");
     }
     send(fork ? "thread/fork" : previous ? "thread/resume" : "thread/start", {
-      ...(previous ? { threadId: previous } : { model, modelProvider: "openai" }), cwd: home, sandbox: "read-only", approvalPolicy: "never",
+      ...(previous ? { threadId: previous, ...overrides } : { model, modelProvider: "openai" }), cwd: home, sandbox: "read-only", approvalPolicy: "never",
     }, 2);
     const result = (await wait((m) => m.id === 2)).result;
     // Fail before sending a prompt if fork selected the default provider.
@@ -119,7 +122,7 @@ async function chat(previous, fork = false) {
     assert.equal(done.params.turn.status, "completed");
     assert.equal(reply, "OK", "Codex did not deliver the fixture reply to this thread");
     completed = true;
-    return threadId;
+    return result.thread;
   } finally {
     proc.stdin.end();
     const [exit, signal] = await closed;
@@ -144,15 +147,26 @@ try {
   writeFileSync(join(home, "tokenplan/credential.json"), JSON.stringify({
     version: 1, api_key: "local-fixture", gateway_base: baseUrl,
   }), { mode: 0o600 });
-  const parent = await chat();
+  const { id: parent, path: savedPath } = await chat();
   const child = calls.find((r) => r.parent === parent);
   assert.ok(child && child.thread !== parent && child.session === parent, "Missing independent child thread");
   assert.ok(calls[0].thread === parent);
-  const resumed = await chat(parent);
-  assert.ok(resumed === parent && calls.at(-1).thread === parent, "Resume changed thread");
-  const fork = await chat(parent, true);
+  assert.ok(savedPath, "Started thread has no saved rollout path");
+  // Each call starts a fresh app-server. Desktop can restore an open chat
+  // before requesting the model list, with the selected model already set.
+  for (const [label, overrides] of [
+    ["ID", {}], ["model", { model, modelProvider: null }],
+    ["config.model", { config: { model, web_search: "live" } }],
+    ["path", { path: savedPath, model }],
+  ]) {
+    const before = calls.length;
+    const { id: resumed } = await chat(parent, false, overrides, `resume ${label}`);
+    assert.ok(resumed === parent && calls.length > before && calls.at(-1).thread === parent, "Resume changed thread");
+    assert.ok(calls.slice(before).every(r => !r.search), `Cold resume with ${label} advertised unsupported web search`);
+  }
+  const { id: fork } = await chat(parent, true);
   assert.ok(fork !== parent && fork !== child.thread && calls.at(-1).thread === fork, "Fork did not get its own thread");
-  const fresh = await chat();
+  const { id: fresh } = await chat();
   assert.ok(fresh !== parent && fresh !== child.thread && calls.at(-1).thread === fresh);
   assert.ok(calls.every((r) => r.ua && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(r.thread)));
   assert.ok(calls.every(r => r.uaCount === 1 && r.ua === r.expectedUA && r.ua.startsWith("Codex Desktop/")),
