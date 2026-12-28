@@ -82,7 +82,7 @@ const USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|au
                    on Windows also installs the merged-picker shim via CODEX_CLI_PATH
   refresh          rewrite the catalog from GET /v1/models and check for a newer release
   uninstall        roll back Tokenplan settings and remove the credential and catalog
-  usage            расход и остаток Tokenplan (--json для исходного ответа)
+  usage            расход подписки Tokenplan за 7 дней и за месяц (--json для точных значений)
   doctor           check credential, key and profile
   auth             print the stored api_key to stdout (the Codex provider auth command)
 

@@ -141,7 +141,7 @@ function usagePromptContent(cliPath) {
   const node = nodeCommand(cliPath);
   const invoke = node === "node" ? `node "${cliPath}"` : `& '${node.replaceAll("'", "''")}' '${cliPath.replaceAll("'", "''")}'`;
   return `---
-description: \u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u0440\u0430\u0441\u0445\u043E\u0434 \u0438 \u043E\u0441\u0442\u0430\u0442\u043E\u043A Tokenplan \u0447\u0435\u0440\u0435\u0437 \u0442\u0435\u0440\u043C\u0438\u043D\u0430\u043B
+description: \u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u0440\u0430\u0441\u0445\u043E\u0434 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 Tokenplan \u0447\u0435\u0440\u0435\u0437 \u0442\u0435\u0440\u043C\u0438\u043D\u0430\u043B
 ${USAGE_PROMPT_MARKER}
 ---
 \u0412\u044B\u043F\u043E\u043B\u043D\u0438 \u0432 \u0442\u0435\u0440\u043C\u0438\u043D\u0430\u043B\u0435 \u0442\u043E\u043B\u044C\u043A\u043E \u044D\u0442\u0443 \u043A\u043E\u043C\u0430\u043D\u0434\u0443 \u0438 \u043F\u043E\u043A\u0430\u0436\u0438 \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044E \u0435\u0451 \u0432\u044B\u0432\u043E\u0434 \u0431\u0435\u0437 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0439.
@@ -293,7 +293,7 @@ function toCodexCatalog(payload) {
 }
 
 // src/version.ts
-var VERSION = "1.5.0";
+var VERSION = "1.5.1";
 
 // src/gateway.ts
 var DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
@@ -522,8 +522,7 @@ async function fetchUsage(apiBase, apiKey) {
     headers: {
       authorization: `Bearer ${apiKey}`,
       accept: "application/json",
-      "user-agent": USER_AGENT,
-      "X-Tokenplan-Usage-View": "remaining"
+      "user-agent": USER_AGENT
     }
   }, 15e3);
   if (res.status === 401 && tokenDenied(res.status, await deviceReply(res))) {
@@ -532,9 +531,16 @@ async function fetchUsage(apiBase, apiKey) {
   if (!res.ok) throw new Error(`GET /api/client/usage failed (${res.status})`);
   const raw = JSON.parse(await res.text());
   const account = raw.account !== null && typeof raw.account === "object" ? raw.account : {};
+  if (account.has_active_subscription === false) {
+    return {
+      hasActiveSubscription: false,
+      weekly: {},
+      monthly: {},
+      raw: { account: { has_active_subscription: false }, weekly: null, monthly: null }
+    };
+  }
   return {
-    ...typeof account.has_active_subscription === "boolean" ? { hasActiveSubscription: account.has_active_subscription } : {},
-    ...account.has_active_subscription === false && account.billing_source === "wallet" && typeof account.wallet_units === "number" && Number.isFinite(account.wallet_units) && account.wallet_units >= 0 ? { walletUnits: account.wallet_units } : {},
+    ...account.has_active_subscription === true ? { hasActiveSubscription: true } : {},
     ...typeof account.plan === "string" ? { plan: account.plan } : {},
     ...typeof account.period_end === "string" ? { periodEnd: account.period_end } : {},
     weekly: windowOf(raw.weekly),
@@ -542,33 +548,25 @@ async function fetchUsage(apiBase, apiKey) {
     raw
   };
 }
-function whole(value) {
+function formatPercent(value) {
+  if (value === void 0 || !Number.isFinite(value) || value < 0) return "\u2014";
   return value > 0 && value < 1 ? "<1" : String(Math.floor(value));
 }
-function formatPercent(value) {
-  if (value === void 0 || !Number.isFinite(value) || value < 0) return "?";
-  if (value > 99 && value < 100) return ">99";
-  return whole(value);
-}
 function formatUsage(usage2) {
-  if (usage2.hasActiveSubscription === false) {
-    if (usage2.walletUnits === void 0) return `\u041D\u0435\u0442 \u0430\u043A\u0442\u0438\u0432\u043D\u043E\u0439 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438. \u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u0431\u0430\u043B\u0430\u043D\u0441 \u2014 ${DEFAULT_API_BASE}/wallet`;
-    const balance = whole(usage2.walletUnits);
-    return `\u041A\u043E\u0448\u0435\u043B\u0451\u043A Tokenplan \xB7 \u043E\u0441\u0442\u0430\u043B\u043E\u0441\u044C ${balance} \u0435\u0434.`;
-  }
+  if (usage2.hasActiveSubscription === false) return "\u041D\u0435\u0442 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438";
   const plan = usage2.plan ? `\u041F\u043B\u0430\u043D \xAB${usage2.plan}\xBB` : "Tokenplan";
   const lines = [usage2.periodEnd ? `${plan} \xB7 \u0434\u043E ${usage2.periodEnd}` : plan];
   const week = usage2.weekly.usedPercent;
   const month = usage2.monthly.usedPercent;
   if (week !== void 0 && Number.isFinite(week) && week >= 0) {
     lines.push(`\u0417\u0430 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0435 7 \u0434\u043D\u0435\u0439 \u043F\u043E\u0442\u0440\u0430\u0447\u0435\u043D\u043E ${formatPercent(week)}% \u043C\u0435\u0441\u044F\u0447\u043D\u043E\u0433\u043E \u0431\u044E\u0434\u0436\u0435\u0442\u0430`);
+  } else {
+    lines.push("\u0417\u0430 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0435 7 \u0434\u043D\u0435\u0439 \u2014");
   }
   if (month !== void 0 && Number.isFinite(month) && month >= 0) {
-    const remaining = Math.max(0, 100 - month);
-    const spent = month >= 1 && month <= 99 ? Math.ceil(month) : month;
-    lines.push(`\u0417\u0430 \u043C\u0435\u0441\u044F\u0446 \u043F\u043E\u0442\u0440\u0430\u0447\u0435\u043D\u043E ${formatPercent(spent)}% \xB7 \u043E\u0441\u0442\u0430\u043B\u043E\u0441\u044C ${formatPercent(remaining)}%`);
+    lines.push(`\u0417\u0430 \u043C\u0435\u0441\u044F\u0446 \u043F\u043E\u0442\u0440\u0430\u0447\u0435\u043D\u043E ${month >= 100 ? "100% !" : formatPercent(month) + "%"}`);
   } else {
-    lines.push(`\u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u0431\u0430\u043B\u0430\u043D\u0441 \u2014 ${DEFAULT_API_BASE}/wallet`);
+    lines.push("\u0417\u0430 \u043C\u0435\u0441\u044F\u0446 \u2014");
   }
   return lines.join("\n");
 }
@@ -1784,7 +1782,7 @@ var USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|auth
                    on Windows also installs the merged-picker shim via CODEX_CLI_PATH
   refresh          rewrite the catalog from GET /v1/models and check for a newer release
   uninstall        roll back Tokenplan settings and remove the credential and catalog
-  usage            \u0440\u0430\u0441\u0445\u043E\u0434 \u0438 \u043E\u0441\u0442\u0430\u0442\u043E\u043A Tokenplan (--json \u0434\u043B\u044F \u0438\u0441\u0445\u043E\u0434\u043D\u043E\u0433\u043E \u043E\u0442\u0432\u0435\u0442\u0430)
+  usage            \u0440\u0430\u0441\u0445\u043E\u0434 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 Tokenplan \u0437\u0430 7 \u0434\u043D\u0435\u0439 \u0438 \u0437\u0430 \u043C\u0435\u0441\u044F\u0446 (--json \u0434\u043B\u044F \u0442\u043E\u0447\u043D\u044B\u0445 \u0437\u043D\u0430\u0447\u0435\u043D\u0438\u0439)
   doctor           check credential, key and profile
   auth             print the stored api_key to stdout (the Codex provider auth command)
 

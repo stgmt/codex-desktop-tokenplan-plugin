@@ -32,7 +32,10 @@ COMPOSER = """
 <main class="_ComposerLayoutRoot_test" style="position:fixed; bottom:40px; left:40px; right:40px">
   <div class="ProseMirror" contenteditable="true" style="height:64px"></div>
   <div class="composer-footer" style="display:flex; justify-content:space-between">
-    <button>+</button><button>Model</button>
+    <button>+</button>
+    <button id="native-model" style="color:inherit;background:transparent;border:0;height:32px">
+      <span class="truncate whitespace-nowrap" style="font:500 13px/18px 'Segoe UI';letter-spacing:.13px">Select model</span>
+    </button>
   </div>
 </main>
 """
@@ -41,7 +44,7 @@ COMPOSER = """
 def text_contrast(label):
     expect(label).to_be_visible()
     # Draw two pixels with the actual CSS backgrounds, adding the text colour
-    # and label opacity only to the second pixel. The pill itself is transparent.
+    # and label opacity only to the second pixel.
     pixels = label.evaluate("""node => {
         const ctx = new OffscreenCanvas(2, 1).getContext('2d');
         const layers = [];
@@ -198,7 +201,8 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
 
     class Gateway(BaseHTTPRequestHandler):
         def do_GET(self):
-            requests.append((self.path, self.headers.get("Authorization") == f"Bearer {key}"))
+            requests.append((self.path, self.headers.get("Authorization") == f"Bearer {key}",
+                             self.headers.get("X-Tokenplan-Usage-View")))
             if len(requests) > 8:
                 self.send_response(401)
                 self.send_header("Content-Type", "application/json")
@@ -206,17 +210,18 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
                 self.wfile.write(b'{"error":{"type":"new_api_error","code":"","message":"invalid"}}')
                 return
             tiny = 14_455 * 100 / 15_000_000
-            week, month = [(20, 40), (21.3, 41.3), (0, 0), (tiny, tiny), (50, 85), (50, 100), (0, 0), (0, 0)][len(requests) - 1]
+            week, month = [(12.9, 38.9), (21.3, 41.3), (0, 0), (tiny, tiny), (50, 99.99), (50, 100), (0, 0), (17, 74)][len(requests) - 1]
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps({
-                "account": {"plan": "Pro", "period_end": "2027-01-15T00:00:00Z",
-                            "has_active_subscription": len(requests) < 7,
-                            **({"billing_source": "wallet", "wallet_units": 199.969028} if len(requests) == 8 else {})},
-                "weekly": {"used_percent": week, "limit_percent": 50, "resets_at": "2027-01-08T00:00:00Z"},
-                "monthly": {"used_percent": month, "limit_percent": 100, "resets_at": "2027-01-15T00:00:00Z"},
-            }).encode())
+            snapshot = {
+                "account": {"plan": "Pro", "period_end": "2027-01-15T00:00:00Z", "has_active_subscription": True},
+                "weekly": {"used_percent": week, "limit_percent": 50},
+                "monthly": {"used_percent": month, "limit_percent": 100},
+            }
+            if len(requests) == 7:
+                snapshot["account"] = {"has_active_subscription": False}
+            self.wfile.write(json.dumps(snapshot).encode())
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as server, sync_playwright() as pw:
         credential.write_text(json.dumps({
@@ -229,7 +234,7 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
             page = browser.new_page(viewport={"width": 840, "height": 600}, color_scheme=variant)
             page.route("**/*", lambda route: route.fulfill(content_type="text/html", body=COMPOSER))
             page.goto("http://127.0.0.1/")
-            page.add_style_tag(content=f"html {{ background: {THEMES[variant]['surface']}; color-scheme: {variant} }}")
+            page.add_style_tag(content=f"html {{ background: {THEMES[variant]['surface']}; color: {THEMES[variant]['ink']}; color-scheme: {variant} }}")
             page.add_script_tag(content=script)
 
             def refresh():
@@ -244,10 +249,15 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
             panel = page.locator('[data-panel="request"]')
             main = panel.locator(".codex-usage-hud-main")
             expect(main).to_be_visible()
-            expect(main).to_have_accessible_name("Tokenplan · Осталось 60% месячного бюджета. За последние 7 дней потрачено 20% месячного бюджета.")
-            assert main.inner_text() == "Tokenplan · Осталось 60%"
-            assert text_contrast(main.locator(".tokenplan-pill-name:visible")) >= 4.5
-            assert text_contrast(main.locator(".tokenplan-full")) >= 4.5
+            expect(panel).to_have_accessible_name("Расход месячного бюджета за последние 7 дней 12%, за месяц 38%")
+            assert main.inner_text() == "week 12% · mo 38%"
+            assert text_contrast(main) >= 4.5
+            expect(panel.locator("a, button, [href], [tabindex]")).to_have_count(0)
+            model = page.locator("#native-model")
+            right = main.bounding_box()
+            assert 0 < model.bounding_box()["x"] - (right["x"] + right["width"]) <= 20
+            styles = """n => {const s=getComputedStyle(n); return [s.fontFamily,s.fontSize,s.fontWeight,s.lineHeight,s.letterSpacing,s.color]}"""
+            assert main.locator(".tokenplan-metric").first.evaluate(styles) == model.locator("span").evaluate(styles)
             capture(page, variant, "inline")
             editor = page.locator(".ProseMirror")
             editor.fill("Черновик")
@@ -257,34 +267,22 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
                 expect(panel).to_have_attribute("data-expanded", "false")
                 expect(panel.locator('[data-action="toggle"],button,.codex-usage-hud-expanded-shell')).to_have_count(0)
                 expect(editor).to_have_text("Черновик")
-            for name, remaining in [
-                ("second", "58%"), ("zero", "100%"), ("first-charge", ">99%"),
-                ("low", "15%"), ("empty", "0%"),
+            for name, expected in [
+                ("second", "week 21% · mo 41%"), ("zero", "week 0% · mo 0%"),
+                ("first-charge", "week <1% · mo <1%"), ("low", "week 50% · mo 99%"),
+                ("empty", "week 50% · mo 100% !"), ("inactive", "Нет подписки"),
+                ("restored", "week 17% · mo 74%"), ("revoked", "week — · mo —"),
             ]:
                 now += tokenplan_usage._CACHE_TTL_SECONDS + 1
                 refresh()
-                assert main.inner_text() == "Tokenplan · Осталось " + remaining
-                assert text_contrast(main.locator(".tokenplan-full")) >= 4.5
+                assert main.inner_text() == expected
+                assert text_contrast(main) >= 4.5
+                if name == "empty":
+                    assert text_contrast(main.locator("[data-exhausted]")) >= 4.5
+                if name in {"inactive", "revoked"}:
+                    assert "%" not in panel.get_attribute("aria-label")
                 capture(page, variant, name)
-            now += tokenplan_usage._CACHE_TTL_SECONDS + 1
-            refresh()
-            expect(main).to_have_attribute("href", "https://tokenplan.aipomogator.ru/wallet")
-            expect(main).to_contain_text("Проверить баланс")
-            expect(main).not_to_contain_text("%")
-            capture(page, variant, "check-wallet")
-            now += tokenplan_usage._CACHE_TTL_SECONDS + 1
-            refresh()
-            assert main.inner_text() == "Tokenplan · Кошелёк 199 ед."
-            assert main.get_attribute("href") is None
-            capture(page, variant, "wallet")
-            now += tokenplan_usage._CACHE_TTL_SECONDS + 1
-            refresh()
-            assert requests == [("/api/client/usage", True)] * 9
-            assert main.inner_text() == "Tokenplan · Войти через установщик"
-            assert "199" not in main.inner_text() + main.get_attribute("aria-label")
-            assert main.get_attribute("href") is None
-            assert text_contrast(main.locator(".tokenplan-full")) >= 4.5
-            capture(page, variant, "revoked")
+            assert requests == [("/api/client/usage", True, None)] * 9
         finally:
             server.shutdown()
             thread.join()

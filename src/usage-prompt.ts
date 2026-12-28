@@ -12,7 +12,7 @@ export function usagePromptContent(cliPath: string): string {
   const node = nodeCommand(cliPath);
   const invoke = node === "node" ? `node "${cliPath}"` : `& '${node.replaceAll("'", "''")}' '${cliPath.replaceAll("'", "''")}'`;
   return `---
-description: Проверить расход и остаток Tokenplan через терминал
+description: Проверить расход подписки Tokenplan через терминал
 ${USAGE_PROMPT_MARKER}
 ---
 Выполни в терминале только эту команду и покажи пользователю её вывод без изменений.
