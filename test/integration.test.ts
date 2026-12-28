@@ -96,7 +96,7 @@ before(async () => {
     // РИСК: это локальная выдача каталога для настоящего app-server, не проверка подписки.
     if (req.method === "GET" && req.url?.split("?")[0] === "/v1/codex/models") {
       if (req.headers.authorization !== `Bearer ${API_KEY}`) { json(401, invalidKey); return; }
-      json(200, { models: [{ slug: modelId, display_name: "Tokenplan One" }] });
+      json(200, { models: [{ slug: modelId, display_name: "Tokenplan One", description: "Test", input_modalities: ["text"], supported_reasoning_levels: [], default_reasoning_level: null }] });
       return;
     }
     if (req.method === "GET" && req.url === "/v1/models") {
@@ -251,7 +251,7 @@ test("usage displays a confirmed wallet balance and keeps full precision in JSON
   const pair = await usagePair(t, "wallet");
   const text = await runCli(pair.first, "usage");
   assert.equal(text.code, 0);
-  assert.equal(text.stdout.trim(), "Кошелёк Tokenplan · осталось 199,969028 ед.");
+  assert.equal(text.stdout.trim(), "Кошелёк Tokenplan · осталось 199 ед.");
   assert.equal(text.stderr, "");
   const raw = await runCli(pair.first, "usage", "--json");
   assert.equal(raw.code, 0);
@@ -272,7 +272,7 @@ test("usage keeps concurrent CODEX_HOME profiles separate and follows a replacem
   pair.switchUser();
   const changed = await runCli(pair.first, "usage");
   assert.equal(changed.code, 0);
-  assert.match(changed.stdout, /Usage-B[\s\S]*<0,1%[\s\S]*44%/);
+  assert.match(changed.stdout, /Usage-B[\s\S]*<1%[\s\S]*44%/);
 });
 
 for (const change of usageChanges) {

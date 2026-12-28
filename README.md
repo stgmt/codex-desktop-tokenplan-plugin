@@ -17,7 +17,7 @@
 3. Сверьте SHA-256 с опубликованным для этого файла. Например, в PowerShell в папке загрузки:
 
    ```powershell
-   Get-FileHash .\Tokenplan-Codex-1.4.0-x64.exe -Algorithm SHA256
+   Get-FileHash .\Tokenplan-Codex-1.5.0-x64.exe -Algorithm SHA256
    ```
 
    Установщик не подписан сертификатом издателя. При несовпадении суммы или блокировке
@@ -37,7 +37,7 @@
 ## Как проверить расход
 
 Индикатор Tokenplan рядом с выбором модели показывает остаток без отправки
-сообщения. Он не раскрывается. Подробности доступны в
+сообщения. Остаток округляется вниз до целых единиц. Положительные значения меньше единицы показаны как `<1`, исчерпанный остаток — `0`. Команда `usage --json` сохраняет полную точность. Индикатор не раскрывается. Подробности доступны в
 [личном кабинете](https://tokenplan.aipomogator.ru/dashboard).
 
 - **Подписка.** Остаток за месяц — доля месячного бюджета. Расход за последние
@@ -87,6 +87,8 @@ Tokenplan и полный список Codex. Если Codex вернул лиш
 ## Сессия Codex
 
 При генерации Codex сам выставляет User-Agent и `thread-id`. Плагин не закрепляет заголовки за профилем. Субагент имеет собственный `thread-id`, а `session-id` может совпадать с родительским. Шлюз передаёт в OpenCode Go значение `thread-id` под именем `x-opencode-session`. При возобновлении чата сохраняется прежний UUID.
+
+Сервер Tokenplan сообщает название, описание, размеры контекста и ответа, типы входных данных и доступные уровни усилий для каждой модели. При открытии чата и отправке сообщений Desktop сверяет выбор с сервером. Если сохранённый уровень больше недоступен, применяется выбор по умолчанию этой модели. Явный неподдерживаемый запрос отклоняется до отправки. Для моделей без рассуждения переключатель не нужен. При смене подключения откройте список моделей заново. Внешние клиенты без обёртки должны сами учитывать эти значения.
 
 Маршрут Tokenplan Responses не поддерживает встроенный поиск Codex. Команда `codex -p tokenplan` использует `web_search = "disabled"` только в файле `tokenplan.config.toml`. Глобальную настройку поиска установщик оставляет прежней.
 
@@ -215,7 +217,7 @@ Files written under `$CODEX_HOME`:
 
 - `tokenplan/credential.json` — `{version, api_key, token_id, device_label, gateway_base}`,
   owner-only (`0600`, directory `0700`) where the OS supports it
-- `tokenplan/models.json` — Codex model catalog mapped from `GET /v1/models`
+- `tokenplan/models.json` — diagnostic model snapshot from `GET /v1/models`
   (kept fresh by `refresh`; the configured catalog itself is served by the
   gateway at `<base_url>/codex/models`)
 - `tokenplan/shim/codex-<version>.exe` — merged-picker shim copy (Windows), pointed to

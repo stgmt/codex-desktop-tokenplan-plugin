@@ -326,21 +326,20 @@ export async function fetchUsage(apiBase: string, apiKey: string): Promise<Usage
   };
 }
 
-function decimal(value: number, digits: number): string {
-  return String(Number(value.toFixed(digits))).replace(".", ",");
+function whole(value: number): string {
+  return value > 0 && value < 1 ? "<1" : String(Math.floor(value));
 }
 
 export function formatPercent(value: number | undefined): string {
   if (value === undefined || !Number.isFinite(value) || value < 0) return "?";
-  if (value > 0 && value < 0.1) return "<0,1";
-  if (value > 99.9 && value < 100) return ">99,9";
-  return decimal(value, 1);
+  if (value > 99 && value < 100) return ">99";
+  return whole(value);
 }
 
 export function formatUsage(usage: Usage): string {
   if (usage.hasActiveSubscription === false) {
     if (usage.walletUnits === undefined) return `Нет активной подписки. Проверить баланс — ${DEFAULT_API_BASE}/wallet`;
-    const balance = usage.walletUnits > 0 && usage.walletUnits < 0.000001 ? "<0,000001" : decimal(usage.walletUnits, 6);
+    const balance = whole(usage.walletUnits);
     return `Кошелёк Tokenplan · осталось ${balance} ед.`;
   }
   const plan = usage.plan ? `План «${usage.plan}»` : "Tokenplan";
@@ -351,9 +350,10 @@ export function formatUsage(usage: Usage): string {
     lines.push(`За последние 7 дней потрачено ${formatPercent(week)}% месячного бюджета`);
   }
   if (month !== undefined && Number.isFinite(month) && month >= 0) {
-    // Work in tenths so an exact 99.9% used leaves 0.1%, not "<0.1%".
-    const remaining = Math.max(0, 1000 - month * 10) / 10;
-    lines.push(`За месяц потрачено ${formatPercent(month)}% · осталось ${formatPercent(remaining)}%`);
+    const remaining = Math.max(0, 100 - month);
+    // Keep the displayed pair complementary without overstating what remains.
+    const spent = month >= 1 && month <= 99 ? Math.ceil(month) : month;
+    lines.push(`За месяц потрачено ${formatPercent(spent)}% · осталось ${formatPercent(remaining)}%`);
   } else {
     lines.push(`Проверить баланс — ${DEFAULT_API_BASE}/wallet`);
   }

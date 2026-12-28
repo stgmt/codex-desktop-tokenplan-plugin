@@ -1,9 +1,10 @@
 // codex-shim: forwards stdio between the caller (Codex Desktop) and the real
-// codex app-server binary, rewriting only two JSON-RPC aspects:
+// codex app-server binary, rewriting only Tokenplan picker and thread settings:
 //   - model/list responses for the default/openai provider gain Tokenplan
 //     models (merged picker without touching the global catalog);
 //   - start, resume and fork of a Tokenplan thread select its provider
 //     and disable the unsupported web_search tool for that thread only.
+//   - reasoning effort is restricted to that model's current server catalog.
 //
 // Everything else is forwarded byte-for-byte. Parse failures fail open, except
 // an ambiguous resume/fork of a thread whose owner cannot be verified:
@@ -123,11 +124,72 @@ type tpModel struct {
 	DisplayName   string   `json:"display_name"`
 	Description   string   `json:"description"`
 	Modalities    []string `json:"input_modalities"`
-	DefaultEffort string   `json:"default_reasoning_level"`
+	ContextWindow *int64   `json:"context_window"`
+	MaxOutput     *int64   `json:"max_output_tokens"`
+	DefaultEffort *string  `json:"default_reasoning_level"`
 	Efforts       []struct {
 		Effort      string `json:"effort"`
 		Description string `json:"description"`
 	} `json:"supported_reasoning_levels"`
+}
+
+// These are client protocol values, not the capabilities of a particular
+// model. Only the authenticated gateway can offer a level or choose a default.
+func (m tpModel) validate() error {
+	if strings.TrimSpace(m.Slug) == "" || m.Slug != strings.TrimSpace(m.Slug) {
+		return fmt.Errorf("invalid model id")
+	}
+	if m.ContextWindow != nil && *m.ContextWindow <= 0 || m.MaxOutput != nil && *m.MaxOutput <= 0 {
+		return fmt.Errorf("invalid model limits")
+	}
+	if len(m.Modalities) == 0 {
+		return fmt.Errorf("missing input modalities")
+	}
+	for _, v := range m.Modalities {
+		if v != "text" && v != "image" {
+			return fmt.Errorf("unsupported input modality")
+		}
+	}
+	if m.Efforts == nil || (len(m.Efforts) == 0) != (m.DefaultEffort == nil) {
+		return fmt.Errorf("inconsistent reasoning settings")
+	}
+	seen := map[string]bool{}
+	for _, level := range m.Efforts {
+		switch level.Effort {
+		case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
+		default:
+			return fmt.Errorf("unsupported reasoning level")
+		}
+		if seen[level.Effort] {
+			return fmt.Errorf("duplicate reasoning level")
+		}
+		seen[level.Effort] = true
+	}
+	if m.DefaultEffort != nil && !seen[*m.DefaultEffort] {
+		return fmt.Errorf("default reasoning level not in the model catalog")
+	}
+	return nil
+}
+
+func (m tpModel) effort(requested string) string {
+	for _, level := range m.Efforts {
+		if level.Effort == requested {
+			return requested
+		}
+	}
+	if m.DefaultEffort != nil {
+		return *m.DefaultEffort
+	}
+	return ""
+}
+
+// v2.Model.defaultReasoningEffort is a required nonempty string even for
+// models without a reasoning selector. The marker is never a selectable level.
+func (m tpModel) pickerDefault() string {
+	if m.DefaultEffort == nil {
+		return "none"
+	}
+	return *m.DefaultEffort
 }
 
 // Match Codex's ModelInfo -> ModelPreset -> v2.Model conversion. A native
@@ -136,9 +198,6 @@ func (m tpModel) pickerEntry() map[string]any {
 	levels := make([]map[string]string, 0, len(m.Efforts))
 	for _, level := range m.Efforts {
 		levels = append(levels, map[string]string{"reasoningEffort": level.Effort, "description": level.Description})
-	}
-	if m.DefaultEffort == "" {
-		m.DefaultEffort = "none"
 	}
 	name := strings.TrimSpace(m.DisplayName)
 	if len(name) > len("Tokenplan") && strings.EqualFold(name[:len("Tokenplan")], "Tokenplan") {
@@ -150,13 +209,12 @@ func (m tpModel) pickerEntry() map[string]any {
 	if name == "" {
 		name = m.Slug
 	}
-	if m.Description == "" || m.Description == m.DisplayName+" on Tokenplan" {
-		m.Description = "Модель Tokenplan для нового чата"
-	}
+	// Window and output limits belong to ModelInfo (model_catalog_url).
+	// v2.Model has no such fields. Do not copy limits from a native model.
 	return map[string]any{
 		"model": m.Slug, "id": m.Slug, "displayName": "Tokenplan · " + name, "description": m.Description,
 		"inputModalities": append([]string{}, m.Modalities...), "hidden": false, "isDefault": false,
-		"supportedReasoningEfforts": levels, "defaultReasoningEffort": m.DefaultEffort,
+		"supportedReasoningEfforts": levels, "defaultReasoningEffort": m.pickerDefault(),
 		"upgrade": nil, "upgradeInfo": nil, "availabilityNux": nil, "modelSpecialty": nil,
 		"multiAgentVersion": nil, "supportsPersonality": false, "availableAccessPrograms": nil,
 		"additionalSpeedTiers": []string{}, "serviceTiers": []any{}, "defaultServiceTier": nil,
@@ -164,18 +222,26 @@ func (m tpModel) pickerEntry() map[string]any {
 }
 
 type catalogSource struct {
-	// Only the app-server stdout reader fetches catalogs. The client stdin
-	// reader needs just the identifiers published in a completed response.
+	// Only the stdout reader updates the picker and its retry deadline.
+	// The stdin reader checks chat capabilities independently at dispatch.
 	nextRetry time.Time
+	account   catalogIdentity
 	mu        sync.Mutex
 	added     map[string]bool
+	addedFor  catalogIdentity
 }
 
 func (s *catalogSource) get() []tpModel {
-	if time.Now().Before(s.nextRetry) {
+	account := currentIdentity()
+	if account == s.account && time.Now().Before(s.nextRetry) {
 		return nil
 	}
+	s.account = account
+	s.nextRetry = time.Time{}
 	models, err := fetchGatewayCatalog()
+	if account != currentIdentity() {
+		return nil
+	}
 	if err != nil || len(models) == 0 {
 		logf("catalog: no available models (error: %v)", err)
 		s.nextRetry = time.Now().Add(catalogNegativeTTL)
@@ -188,6 +254,13 @@ func (s *catalogSource) setAdded(slugs map[string]bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.added = slugs
+	s.addedFor = s.account
+}
+
+func (s *catalogSource) changedSincePicker(slug string, account catalogIdentity) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.added[slug] && s.addedFor != account
 }
 
 func (s *catalogSource) isAdded(slug string) bool {
@@ -205,8 +278,8 @@ func parseCatalog(raw []byte) ([]tpModel, error) {
 	}
 	var out []tpModel
 	for _, m := range catalog.Models {
-		if m.Slug == "" {
-			continue
+		if err := m.validate(); err != nil {
+			return nil, err
 		}
 		out = append(out, m)
 	}
@@ -318,6 +391,7 @@ func main() {
 		os.Exit(126)
 	}
 	catalog := &catalogSource{}
+	effort := newEffortPolicy(catalog)
 	logf("starting Codex")
 
 	env := make([]string, 0, len(os.Environ()))
@@ -368,6 +442,13 @@ func main() {
 					continue
 				}
 				out := clientLine(forward, catalog, pendingMerge, &mu)
+				out, rejection := effort.prepare(out)
+				if len(rejection) != 0 {
+					if clientOut.write(rejection) != nil {
+						return
+					}
+					continue
+				}
 				if _, werr := stdin.Write(out); werr != nil {
 					return
 				}
@@ -383,6 +464,7 @@ func main() {
 		for {
 			line, err := reader.ReadBytes('\n')
 			if len(line) > 0 && !lookup.consume(line) {
+				effort.observe(line)
 				out := serverLine(line, catalog, pendingMerge, &mu)
 				if clientOut.write(out) != nil {
 					return
@@ -498,7 +580,7 @@ func (q *threadLookup) resolve(line []byte, send func([]byte) error) (forward, r
 		return fail(fmt.Sprintf("thread/read failed (%d)", response.Error.Code))
 	}
 	var result struct {
-		Thread struct{ ID, ModelProvider, Model, Path string }
+		Thread struct{ ID, ModelProvider, Model, Path, ReasoningEffort string }
 	}
 	if json.Unmarshal(response.Result, &result) != nil || result.Thread.ID == "" {
 		return fail("invalid thread/read result")
@@ -536,6 +618,19 @@ func (q *threadLookup) resolve(line []byte, send func([]byte) error) (forward, r
 	}
 	params["model"], _ = json.Marshal(model)
 	params["modelProvider"], _ = json.Marshal(tokenplanProviderID)
+	if model == result.Thread.Model && result.Thread.ReasoningEffort != "" {
+		cfg := map[string]json.RawMessage{}
+		if raw := params["config"]; raw != nil && json.Unmarshal(raw, &cfg) != nil {
+			return fail("invalid configuration")
+		}
+		if cfg == nil {
+			cfg = map[string]json.RawMessage{}
+		}
+		if _, ok := cfg["model_reasoning_effort"]; !ok {
+			cfg["model_reasoning_effort"], _ = json.Marshal(result.Thread.ReasoningEffort)
+			params["config"], _ = json.Marshal(cfg)
+		}
+	}
 	encoded, err := json.Marshal(params)
 	if err != nil {
 		return fail("cannot encode rewritten params")

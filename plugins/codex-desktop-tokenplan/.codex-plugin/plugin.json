@@ -1,6 +1,6 @@
 {
   "name": "codex-desktop-tokenplan",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Подключает модели Tokenplan к Codex Desktop на Windows и показывает остаток бюджета.",
   "homepage": "https://tokenplan.aipomogator.ru/",
   "interface": {

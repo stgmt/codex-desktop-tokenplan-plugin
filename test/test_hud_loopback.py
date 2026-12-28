@@ -258,7 +258,7 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
                 expect(panel.locator('[data-action="toggle"],button,.codex-usage-hud-expanded-shell')).to_have_count(0)
                 expect(editor).to_have_text("Черновик")
             for name, remaining in [
-                ("second", "58,7%"), ("zero", "100%"), ("first-charge", ">99,9%"),
+                ("second", "58%"), ("zero", "100%"), ("first-charge", ">99%"),
                 ("low", "15%"), ("empty", "0%"),
             ]:
                 now += tokenplan_usage._CACHE_TTL_SECONDS + 1
@@ -274,7 +274,7 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
             capture(page, variant, "check-wallet")
             now += tokenplan_usage._CACHE_TTL_SECONDS + 1
             refresh()
-            assert main.inner_text() == "Tokenplan · Кошелёк 199,969028 ед."
+            assert main.inner_text() == "Tokenplan · Кошелёк 199 ед."
             assert main.get_attribute("href") is None
             capture(page, variant, "wallet")
             now += tokenplan_usage._CACHE_TTL_SECONDS + 1
