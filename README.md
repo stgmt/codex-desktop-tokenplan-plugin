@@ -17,7 +17,7 @@
 3. Сверьте SHA-256 с опубликованным для этого файла. Например, в PowerShell в папке загрузки:
 
    ```powershell
-   Get-FileHash .\Tokenplan-Codex-1.6.2-x64.exe -Algorithm SHA256
+   Get-FileHash .\Tokenplan-Codex-*-x64.exe -Algorithm SHA256
    ```
 
    Установщик не подписан сертификатом издателя. При несовпадении суммы или блокировке
