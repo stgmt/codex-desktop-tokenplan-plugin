@@ -279,7 +279,7 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
                 ("second", "week 57% · mo 58%"), ("zero", "week 100% · mo 100%"),
                 ("first-charge", "week 99% · mo 99%"), ("low", "week 0% · mo <1%"),
                 ("empty", "week 0% · mo 0%"), ("inactive", "Активировать Токенплан"),
-                ("restored", "week 66% · mo 26%"), ("revoked", "Войти"),
+                ("restored", "week 66% · mo 26%"), ("revoked", "Активировать Токенплан"),
             ]:
                 now += tokenplan_usage._CACHE_TTL_SECONDS + 1
                 refresh()
@@ -291,10 +291,14 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
                     assert "%" not in panel.get_attribute("aria-label")
                 buy = panel.get_by_role("link", name="Активировать Токенплан")
                 if name == "inactive":
-                    expect(buy).to_have_attribute("href", "https://tokenplan.aipomogator.ru/dashboard/overview#billing")
+                    expect(buy).to_have_attribute("href", "https://tokenplan.aipomogator.ru/#plans")
                     buy.click(trial=True, timeout=1500)
                 else:
                     expect(buy).to_have_count(0)
+                if name == "revoked":
+                    main.get_by_role("button", name="Активировать Токенплан").press("Enter", timeout=2000)
+                    assert not menu.is_visible()
+                    assert page.evaluate("commands.map(c => c.action)") == ["tokenplanLogout", "tokenplanLogin"]
                 capture(page, variant, name)
             assert requests == [("/api/client/usage", True, None)] * 9
         finally:
