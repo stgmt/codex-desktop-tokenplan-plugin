@@ -636,6 +636,8 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   assert.equal(displayVersion(), original.version);
   assert.deepEqual(menuItem(), firstItem);
   assert.equal(receipt(), shortcutDigest(), "upgrade lost the shortcut receipt");
+  assert.ok(readFileSync(join(home, "tokenplan", "credential.json")).equals(priorKey),
+    "a successful upgrade must keep the existing device credential");
   assert.equal(seenPaths.slice(firstLogin).filter(p => p === "POST /api/client/device/start").length, 1);
   assert.deepEqual(revoked, []);
   const current = parseProfile(readFileSync(config, "utf8"));

@@ -226,8 +226,9 @@ begin
   if Step <> ssPostInstall then Exit;
   if Upgrading then begin
     WizardForm.StatusLabel.Caption := 'Обновляем Tokenplan. Если потребуется вход, подтвердите его в браузере.';
+    // The panel outlives setup. Its working directory must survive cleanup of Stage.
     Reason := RunSetupCaptured(Stage + '\runtime\node.exe',
-      '"' + Stage + '\windows-setup.mjs" upgrade "' + ExpandConstant('{app}') + '"' + LoginMode(), Stage, Code);
+      '"' + Stage + '\windows-setup.mjs" upgrade "' + ExpandConstant('{app}') + '"' + LoginMode(), ExpandConstant('{app}'), Code);
     Connected := Code = 0;
     CatalogUnavailable := Code = 21;
     if not Connected then begin
@@ -261,7 +262,7 @@ begin
   end;
   if Connected then begin
     FinishHeading := 'Tokenplan установлен';
-    FinishText := 'Если вы вышли из Токенплана, нажмите шестерёнку в Codex и выберите «Войти в Токенплан». После входа откройте новый чат и выберите модель с меткой Tokenplan.' + #13#10 + #13#10;
+    FinishText := 'Если вы вышли из Токенплана, нажмите «Активировать Токенплан» в Codex и подтвердите вход в браузере. После входа откройте новый чат и выберите модель с меткой Tokenplan.' + #13#10 + #13#10;
     if StartMenuEntry(False) then
       FinishText := FinishText + 'Запускайте «Codex с Tokenplan» из меню «Пуск».'
     else
