@@ -333,7 +333,7 @@ export function formatPercent(value: number | undefined): string {
 }
 
 export function formatUsage(usage: Usage): string {
-  if (usage.hasActiveSubscription === false) return "Купить Токенплан";
+  if (usage.hasActiveSubscription === false) return "Активировать Токенплан";
   const plan = usage.plan ? 'План «' + usage.plan + '»' : "Tokenplan";
   const lines = [usage.periodEnd ? plan + ' · до ' + usage.periodEnd : plan];
   const remaining = (used: number | undefined, limit: number | undefined) => {

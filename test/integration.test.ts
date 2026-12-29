@@ -234,7 +234,7 @@ test("usage hides placeholder zero windows for an inactive subscription in text 
   const pair = await usagePair(t, "inactive");
   const text = await runCli(pair.first, "usage");
   assert.equal(text.code, 0);
-  assert.equal(text.stdout.trim(), "Купить Токенплан");
+  assert.equal(text.stdout.trim(), "Активировать Токенплан");
   assert.doesNotMatch(text.stdout, /2025|Expired|%/);
   assert.equal(text.stderr, "");
   const raw = await runCli(pair.first, "usage", "--json");
