@@ -177,7 +177,7 @@ test("inactive usage strips obsolete account fields and cached window values", a
     weekly: { used_percent: 20 }, monthly: { used_percent: 50 } };
   stubFetch([() => jsonResponse(200, raw)]);
   const usage = await fetchUsage("https://gw.example", "key-1");
-  assert.equal(formatUsage(usage), "Купить Токенплан");
+  assert.equal(formatUsage(usage), "Активировать Токенплан");
   assert.deepEqual(usage.raw, { account: { has_active_subscription: false }, weekly: null, monthly: null });
 });
 

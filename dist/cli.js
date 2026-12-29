@@ -293,7 +293,7 @@ function toCodexCatalog(payload) {
 }
 
 // src/version.ts
-var VERSION = "1.5.2";
+var VERSION = "1.5.3";
 
 // src/gateway.ts
 var DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
@@ -553,7 +553,7 @@ function formatPercent(value) {
   return value > 0 && value < 1 ? "<1" : String(Math.floor(value));
 }
 function formatUsage(usage2) {
-  if (usage2.hasActiveSubscription === false) return "\u041A\u0443\u043F\u0438\u0442\u044C \u0422\u043E\u043A\u0435\u043D\u043F\u043B\u0430\u043D";
+  if (usage2.hasActiveSubscription === false) return "\u0410\u043A\u0442\u0438\u0432\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0422\u043E\u043A\u0435\u043D\u043F\u043B\u0430\u043D";
   const plan = usage2.plan ? "\u041F\u043B\u0430\u043D \xAB" + usage2.plan + "\xBB" : "Tokenplan";
   const lines = [usage2.periodEnd ? plan + " \xB7 \u0434\u043E " + usage2.periodEnd : plan];
   const remaining = (used, limit) => {

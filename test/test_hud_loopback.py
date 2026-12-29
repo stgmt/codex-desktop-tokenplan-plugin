@@ -270,7 +270,7 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
             for name, expected in [
                 ("second", "week 57% · mo 58%"), ("zero", "week 100% · mo 100%"),
                 ("first-charge", "week 99% · mo 99%"), ("low", "week 0% · mo <1%"),
-                ("empty", "week 0% · mo 0%"), ("inactive", "Купить Токенплан"),
+                ("empty", "week 0% · mo 0%"), ("inactive", "Активировать Токенплан"),
                 ("restored", "week 66% · mo 26%"), ("revoked", "week — · mo —"),
             ]:
                 now += tokenplan_usage._CACHE_TTL_SECONDS + 1
@@ -281,7 +281,7 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
                     assert text_contrast(main.locator("[data-exhausted]").last) >= 4.5
                 if name in {"inactive", "revoked"}:
                     assert "%" not in panel.get_attribute("aria-label")
-                buy = panel.get_by_role("link", name="Купить Токенплан")
+                buy = panel.get_by_role("link", name="Активировать Токенплан")
                 if name == "inactive":
                     expect(buy).to_have_attribute("href", "https://tokenplan.aipomogator.ru/dashboard/overview#billing")
                     buy.click(trial=True, timeout=1500)
