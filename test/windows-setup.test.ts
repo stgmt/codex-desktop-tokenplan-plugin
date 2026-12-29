@@ -919,6 +919,11 @@ test("retry removes only verified rollback copies and leaves unrelated user data
 });
 
 // Проверяем кодировку и словарь сборки. Отрисовку самого мастера проверяют в Windows.
+test("Inno prepares the updater directory outside the Desktop package before first launch", () => {
+  const source = readFileSync(new URL("../scripts/tokenplan.iss", import.meta.url), "utf8");
+  assert.match(source, /\[Dirs\]\s+Name: "\{localappdata\}\\TokenplanCodex\\updates"\s*(?:\r?\n|$)/);
+});
+
 test("Inno uses ASCII setup codes and local UTF-8 messages for non-Cyrillic Windows", () => {
   const file = readFileSync(new URL("../scripts/tokenplan.iss", import.meta.url));
   assert.equal(file.subarray(0, 3).toString("hex"), "efbbbf");

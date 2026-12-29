@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { runWindowsInstaller } from "../src/windows-update.ts";
 import { createHash } from "node:crypto";
-import { symlinkSync, rmdirSync } from "node:fs";
+import { lstatSync, symlinkSync, rmdirSync } from "node:fs";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -440,6 +440,7 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
     assert.equal(createHash("sha256").update(readFileSync(setup)).digest("hex"), sha.toLowerCase());
   }
   const normalApp = join(process.env.LOCALAPPDATA!, "Programs", isolated ? "TokenplanCodexIsolatedTest" : "TokenplanCodex");
+  const updates = join(process.env.LOCALAPPDATA!, isolated ? "TokenplanCodexIsolatedTest" : "TokenplanCodex", "updates");
   assert.ok(!existsSync(normalApp), "refusing to touch an existing installation");
   const shell = join(process.env.SystemRoot!, "System32/WindowsPowerShell/v1.0/powershell.exe");
   const ps = (cmd: string) => execFileSync(shell, ["-NoProfile", "-NonInteractive", "-Command",
@@ -557,6 +558,7 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   const firstLogin = seenPaths.length;
   revoked.length = 0;
   assert.equal(await exec(setup), 0);
+  assert.ok(lstatSync(updates).isDirectory(), "the installer must prepare a real update directory");
   const hudTarget = join(home, "tokenplan", "hud", "codex-hud.exe");
   assert.ok(existsSync(hudTarget));
   noShortcut();

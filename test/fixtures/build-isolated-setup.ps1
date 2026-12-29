@@ -32,6 +32,7 @@ $changes = [ordered]@{
   'AppName=Tokenplan для Codex Desktop' = 'AppName=Tokenplan Codex Isolated Test'
   'UninstallDisplayName=Tokenplan для Codex Desktop' = 'UninstallDisplayName=Tokenplan Codex Isolated Test'
   'DefaultDirName={localappdata}\Programs\TokenplanCodex' = 'DefaultDirName={localappdata}\Programs\TokenplanCodexIsolatedTest'
+  'Name: "{localappdata}\TokenplanCodex\updates"' = 'Name: "{localappdata}\TokenplanCodexIsolatedTest\updates"'
   '{userprograms}\Codex с Tokenplan.lnk' = '{userprograms}\Codex с Tokenplan (тест).lnk'
   'function InitializeSetup(): Boolean;' = 'function CheckSetupParameters(): Boolean;'
   'OutputBaseFilename=Tokenplan-Codex-{#PluginVersion}-x64' = 'OutputBaseFilename=tokenplan-isolated-test-only'

@@ -23,6 +23,10 @@ Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 [Messages]
 WelcomeLabel2=Сохраните работу в Codex. Мастер сам закроет приложение на время установки и откроет его с Токенпланом.%n%nПри первом подключении сверьте код и подтвердите вход в браузере. При обновлении вход сохранится.%n%nПосле установки открывайте Codex как обычно. Панель Токенплана появится автоматически.
 ConfirmUninstall=Закройте Codex Desktop и подключитесь к интернету. Мастер отключит это устройство от Tokenplan и удалит плагин и панель остатка. Подписка и другие устройства сохранятся.%n%nПродолжить удаление?
+; The Store app can redirect newly created AppData folders into its own
+; LocalCache. Create the real directory before the first update check.
+[Dirs]
+Name: "{localappdata}\TokenplanCodex\updates"
 [Files]
 Source: "{#NodeBinary}"; DestDir: "{app}\runtime"; DestName: "node.exe"; Flags: ignoreversion; Check: InitialCopy
 Source: "{#NodeLicense}"; DestDir: "{app}\runtime"; DestName: "LICENSE.txt"; Flags: ignoreversion; Check: InitialCopy
