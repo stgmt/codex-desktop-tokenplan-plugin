@@ -131,8 +131,10 @@ model to run the bundled `usage` CLI command and print the result. Codex does
 not allow a plugin to register an arbitrary `/tokenplanusage` slash command.
 On Windows the bundled HUD (`dist/hud/codex-hud.exe`, built from the
 `hud/` submodule fork) is required. Setup copies it to `~/.codex/tokenplan/hud/`
-and checks that its daemon starts. The configured app-server adapter starts the
-same panel on ordinary Desktop launches. The Windows control uses UI Automation
+and checks that its one-time launcher claimed the setup ticket and exited
+successfully. On every Desktop launch the configured app-server adapter checks
+the package, profile, process ID and creation time before starting the panel.
+The Windows control uses UI Automation
 to locate space next to the picker without reading chat content. It follows
 the active window and hides if the layout cannot be established. Set
 `TOKENPLAN_NO_HUD=1` to copy without starting. Re-running install updates
