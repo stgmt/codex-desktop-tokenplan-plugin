@@ -249,8 +249,8 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
             panel = page.locator('[data-panel="request"]')
             main = panel.locator(".codex-usage-hud-main")
             expect(main).to_be_visible()
-            expect(panel).to_have_accessible_name("Расход месячного бюджета за последние 7 дней 12%, за месяц 38%")
-            assert main.inner_text() == "week 12% · mo 38%"
+            expect(panel).to_have_accessible_name("Осталось на неделю 74%, на месяц 61%")
+            assert main.inner_text() == "week 74% · mo 61%"
             assert text_contrast(main) >= 4.5
             expect(panel.locator("a, button, [href], [tabindex]")).to_have_count(0)
             model = page.locator("#native-model")
@@ -268,19 +268,25 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
                 expect(panel.locator('[data-action="toggle"],button,.codex-usage-hud-expanded-shell')).to_have_count(0)
                 expect(editor).to_have_text("Черновик")
             for name, expected in [
-                ("second", "week 21% · mo 41%"), ("zero", "week 0% · mo 0%"),
-                ("first-charge", "week <1% · mo <1%"), ("low", "week 50% · mo 99%"),
-                ("empty", "week 50% · mo 100% !"), ("inactive", "Нет подписки"),
-                ("restored", "week 17% · mo 74%"), ("revoked", "week — · mo —"),
+                ("second", "week 57% · mo 58%"), ("zero", "week 100% · mo 100%"),
+                ("first-charge", "week 99% · mo 99%"), ("low", "week 0% · mo <1%"),
+                ("empty", "week 0% · mo 0%"), ("inactive", "Купить Токенплан"),
+                ("restored", "week 66% · mo 26%"), ("revoked", "week — · mo —"),
             ]:
                 now += tokenplan_usage._CACHE_TTL_SECONDS + 1
                 refresh()
                 assert main.inner_text() == expected
                 assert text_contrast(main) >= 4.5
                 if name == "empty":
-                    assert text_contrast(main.locator("[data-exhausted]")) >= 4.5
+                    assert text_contrast(main.locator("[data-exhausted]").last) >= 4.5
                 if name in {"inactive", "revoked"}:
                     assert "%" not in panel.get_attribute("aria-label")
+                buy = panel.get_by_role("link", name="Купить Токенплан")
+                if name == "inactive":
+                    expect(buy).to_have_attribute("href", "https://tokenplan.aipomogator.ru/dashboard/overview#billing")
+                    buy.click(trial=True, timeout=1500)
+                else:
+                    expect(buy).to_have_count(0)
                 capture(page, variant, name)
             assert requests == [("/api/client/usage", True, None)] * 9
         finally:

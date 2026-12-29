@@ -333,21 +333,16 @@ export function formatPercent(value: number | undefined): string {
 }
 
 export function formatUsage(usage: Usage): string {
-  if (usage.hasActiveSubscription === false) return "Нет подписки";
-  const plan = usage.plan ? `План «${usage.plan}»` : "Tokenplan";
-  const lines = [usage.periodEnd ? `${plan} · до ${usage.periodEnd}` : plan];
-  const week = usage.weekly.usedPercent;
-  const month = usage.monthly.usedPercent;
-  if (week !== undefined && Number.isFinite(week) && week >= 0) {
-    lines.push(`За последние 7 дней потрачено ${formatPercent(week)}% месячного бюджета`);
-  } else {
-    lines.push("За последние 7 дней —");
-  }
-  if (month !== undefined && Number.isFinite(month) && month >= 0) {
-    lines.push(`За месяц потрачено ${month >= 100 ? "100% !" : formatPercent(month) + "%"}`);
-  } else {
-    lines.push("За месяц —");
-  }
+  if (usage.hasActiveSubscription === false) return "Купить Токенплан";
+  const plan = usage.plan ? 'План «' + usage.plan + '»' : "Tokenplan";
+  const lines = [usage.periodEnd ? plan + ' · до ' + usage.periodEnd : plan];
+  const remaining = (used: number | undefined, limit: number | undefined) => {
+    if (used === undefined || !Number.isFinite(used) || used < 0 ||
+        limit === undefined || !Number.isFinite(limit) || limit <= 0) return "—";
+    return formatPercent(Math.max(0, 100 - 100 * used / limit)) + "%";
+  };
+  lines.push("На неделю осталось " + remaining(usage.weekly.usedPercent, usage.weekly.limitPercent));
+  lines.push("На месяц осталось " + remaining(usage.monthly.usedPercent, 100));
   return lines.join("\n");
 }
 

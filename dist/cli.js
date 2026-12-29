@@ -141,7 +141,7 @@ function usagePromptContent(cliPath) {
   const node = nodeCommand(cliPath);
   const invoke = node === "node" ? `node "${cliPath}"` : `& '${node.replaceAll("'", "''")}' '${cliPath.replaceAll("'", "''")}'`;
   return `---
-description: \u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u0440\u0430\u0441\u0445\u043E\u0434 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 Tokenplan \u0447\u0435\u0440\u0435\u0437 \u0442\u0435\u0440\u043C\u0438\u043D\u0430\u043B
+description: \u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u043E\u0441\u0442\u0430\u0442\u043E\u043A \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 Tokenplan \u0447\u0435\u0440\u0435\u0437 \u0442\u0435\u0440\u043C\u0438\u043D\u0430\u043B
 ${USAGE_PROMPT_MARKER}
 ---
 \u0412\u044B\u043F\u043E\u043B\u043D\u0438 \u0432 \u0442\u0435\u0440\u043C\u0438\u043D\u0430\u043B\u0435 \u0442\u043E\u043B\u044C\u043A\u043E \u044D\u0442\u0443 \u043A\u043E\u043C\u0430\u043D\u0434\u0443 \u0438 \u043F\u043E\u043A\u0430\u0436\u0438 \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044E \u0435\u0451 \u0432\u044B\u0432\u043E\u0434 \u0431\u0435\u0437 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0439.
@@ -293,7 +293,7 @@ function toCodexCatalog(payload) {
 }
 
 // src/version.ts
-var VERSION = "1.5.1";
+var VERSION = "1.5.2";
 
 // src/gateway.ts
 var DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
@@ -553,21 +553,15 @@ function formatPercent(value) {
   return value > 0 && value < 1 ? "<1" : String(Math.floor(value));
 }
 function formatUsage(usage2) {
-  if (usage2.hasActiveSubscription === false) return "\u041D\u0435\u0442 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438";
-  const plan = usage2.plan ? `\u041F\u043B\u0430\u043D \xAB${usage2.plan}\xBB` : "Tokenplan";
-  const lines = [usage2.periodEnd ? `${plan} \xB7 \u0434\u043E ${usage2.periodEnd}` : plan];
-  const week = usage2.weekly.usedPercent;
-  const month = usage2.monthly.usedPercent;
-  if (week !== void 0 && Number.isFinite(week) && week >= 0) {
-    lines.push(`\u0417\u0430 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0435 7 \u0434\u043D\u0435\u0439 \u043F\u043E\u0442\u0440\u0430\u0447\u0435\u043D\u043E ${formatPercent(week)}% \u043C\u0435\u0441\u044F\u0447\u043D\u043E\u0433\u043E \u0431\u044E\u0434\u0436\u0435\u0442\u0430`);
-  } else {
-    lines.push("\u0417\u0430 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0435 7 \u0434\u043D\u0435\u0439 \u2014");
-  }
-  if (month !== void 0 && Number.isFinite(month) && month >= 0) {
-    lines.push(`\u0417\u0430 \u043C\u0435\u0441\u044F\u0446 \u043F\u043E\u0442\u0440\u0430\u0447\u0435\u043D\u043E ${month >= 100 ? "100% !" : formatPercent(month) + "%"}`);
-  } else {
-    lines.push("\u0417\u0430 \u043C\u0435\u0441\u044F\u0446 \u2014");
-  }
+  if (usage2.hasActiveSubscription === false) return "\u041A\u0443\u043F\u0438\u0442\u044C \u0422\u043E\u043A\u0435\u043D\u043F\u043B\u0430\u043D";
+  const plan = usage2.plan ? "\u041F\u043B\u0430\u043D \xAB" + usage2.plan + "\xBB" : "Tokenplan";
+  const lines = [usage2.periodEnd ? plan + " \xB7 \u0434\u043E " + usage2.periodEnd : plan];
+  const remaining = (used, limit) => {
+    if (used === void 0 || !Number.isFinite(used) || used < 0 || limit === void 0 || !Number.isFinite(limit) || limit <= 0) return "\u2014";
+    return formatPercent(Math.max(0, 100 - 100 * used / limit)) + "%";
+  };
+  lines.push("\u041D\u0430 \u043D\u0435\u0434\u0435\u043B\u044E \u043E\u0441\u0442\u0430\u043B\u043E\u0441\u044C " + remaining(usage2.weekly.usedPercent, usage2.weekly.limitPercent));
+  lines.push("\u041D\u0430 \u043C\u0435\u0441\u044F\u0446 \u043E\u0441\u0442\u0430\u043B\u043E\u0441\u044C " + remaining(usage2.monthly.usedPercent, 100));
   return lines.join("\n");
 }
 async function newerTagNotice(currentVersion) {
@@ -1782,7 +1776,7 @@ var USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|auth
                    on Windows also installs the merged-picker shim via CODEX_CLI_PATH
   refresh          rewrite the catalog from GET /v1/models and check for a newer release
   uninstall        roll back Tokenplan settings and remove the credential and catalog
-  usage            \u0440\u0430\u0441\u0445\u043E\u0434 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 Tokenplan \u0437\u0430 7 \u0434\u043D\u0435\u0439 \u0438 \u0437\u0430 \u043C\u0435\u0441\u044F\u0446 (--json \u0434\u043B\u044F \u0442\u043E\u0447\u043D\u044B\u0445 \u0437\u043D\u0430\u0447\u0435\u043D\u0438\u0439)
+  usage            \u043E\u0441\u0442\u0430\u0442\u043E\u043A \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 Tokenplan \u043D\u0430 \u043D\u0435\u0434\u0435\u043B\u044E \u0438 \u043C\u0435\u0441\u044F\u0446 (--json \u0434\u043B\u044F \u0442\u043E\u0447\u043D\u044B\u0445 \u0437\u043D\u0430\u0447\u0435\u043D\u0438\u0439)
   doctor           check credential, key and profile
   auth             print the stored api_key to stdout (the Codex provider auth command)
 
@@ -2347,13 +2341,13 @@ async function usage(options, config) {
   const result = await fetchUsage(effectiveApiBase(credential, config.apiBase), credential.api_key).catch((error) => error instanceof DeviceKeyDenied ? error : null);
   const active = await readCredential(p.credential);
   if (!active || active.api_key !== credential.api_key || active.token_id !== credential.token_id || active.gateway_base !== credential.gateway_base) {
-    throw new Error("\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 Tokenplan \u0438\u0437\u043C\u0435\u043D\u0438\u043B\u043E\u0441\u044C. \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u0435 \u0437\u0430\u043F\u0440\u043E\u0441 \u0440\u0430\u0441\u0445\u043E\u0434\u0430.");
+    throw new Error("\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 Tokenplan \u0438\u0437\u043C\u0435\u043D\u0438\u043B\u043E\u0441\u044C. \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u0435 \u0437\u0430\u043F\u0440\u043E\u0441 \u043E\u0441\u0442\u0430\u0442\u043A\u0430.");
   }
   if (result instanceof DeviceKeyDenied) {
     if (!credential.token_id) throw new Error("\u041A\u043B\u044E\u0447 Tokenplan \u043E\u0442\u043A\u043B\u043E\u043D\u0451\u043D. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043A\u043B\u044E\u0447 \u0432 \u043B\u0438\u0447\u043D\u043E\u043C \u043A\u0430\u0431\u0438\u043D\u0435\u0442\u0435 Tokenplan.");
     throw new Error(`\u041A\u043B\u044E\u0447 Tokenplan \u043E\u0442\u043A\u043B\u043E\u043D\u0451\u043D. ${reconnect}`);
   }
-  if (!result) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u043E\u043B\u0443\u0447\u0438\u0442\u044C \u0440\u0430\u0441\u0445\u043E\u0434 Tokenplan. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 \u043A \u0438\u043D\u0442\u0435\u0440\u043D\u0435\u0442\u0443 \u0438 \u043F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u0435 \u0437\u0430\u043F\u0440\u043E\u0441.");
+  if (!result) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u043E\u043B\u0443\u0447\u0438\u0442\u044C \u043E\u0441\u0442\u0430\u0442\u043E\u043A Tokenplan. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 \u043A \u0438\u043D\u0442\u0435\u0440\u043D\u0435\u0442\u0443 \u0438 \u043F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u0435 \u0437\u0430\u043F\u0440\u043E\u0441.");
   if (options.json) console.log(JSON.stringify(result.raw, null, 2));
   else console.log(formatUsage(result));
 }
