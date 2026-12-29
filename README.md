@@ -29,10 +29,11 @@
    с пометкой **Tokenplan ·** и отправьте короткий запрос. Чтобы сменить
    поставщика, начните ещё один чат.
 
-Панель запускает Codex с локальным подключением для отладки. Не открывайте этот порт
-для других компьютеров. После перезагрузки используйте **Пуск → Codex с Tokenplan**.
-Если вы уже открыли Codex без панели, сохраните работу, полностью закройте его и
-запустите через этот пункт. Отдельно устанавливать Codex Usage HUD не нужно.
+Открывайте **Пуск → Codex с Tokenplan**. Панель появится в строке ввода,
+как только Codex загрузится. Если вы уже работаете в обычном Codex без
+локального подключения, можно продолжать текущий чат. Панель подключится
+при следующем запуске через этот ярлык. Плагин использует локальный порт
+на вашем компьютере. Не открывайте его для других устройств.
 
 ## Как проверить остаток
 
@@ -146,10 +147,11 @@ On Windows the bundled HUD (`dist/hud/codex-hud.exe`, built from the
 and checks that its daemon starts. The Russian usage pill uses a local CDP
 connection to Codex Desktop. A running process does not prove visibility. Set
 `TOKENPLAN_NO_HUD=1` to copy without starting. Re-running install updates
-the bundled HUD exe (a running daemon is stopped before the copy). If Codex
-Desktop is already running without the debug port, restart it once so the
-daemon can inject the pill. Uninstall stops the HUD pill (`--stop`) before
-removing Tokenplan files.
+the bundled HUD exe (a running daemon is stopped before the copy). Startup
+runs in the background. The plugin waits for the local Desktop connection
+and leaves an existing chat open. If that session has no debug port, the
+panel can attach on the next launch through the Tokenplan shortcut.
+Uninstall stops the panel (`--stop`) before removing Tokenplan files.
 
 Your native ChatGPT login stays the default. A small local shim (pointed to
 by the user environment variable `CODEX_CLI_PATH`) merges Tokenplan models
