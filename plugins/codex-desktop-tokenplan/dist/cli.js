@@ -3,7 +3,7 @@
 // src/cli.ts
 import { existsSync, realpathSync } from "node:fs";
 import { lstat as lstat4, open as open3, readFile as readFile6, readdir, rename as rename2, rm as rm5, rmdir, writeFile as writeFile3 } from "node:fs/promises";
-import { spawn as spawn3, spawnSync } from "node:child_process";
+import { spawn as spawn2, spawnSync } from "node:child_process";
 import { createHash as createHash3, randomBytes } from "node:crypto";
 import { basename, dirname as dirname3, join as join6, resolve as resolve4 } from "node:path";
 import { createInterface } from "node:readline";
@@ -255,7 +255,7 @@ function toCodexCatalog(payload) {
 }
 
 // src/version.ts
-var VERSION = "1.6.0";
+var VERSION = "1.6.2";
 
 // src/gateway.ts
 var DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
@@ -1992,7 +1992,6 @@ async function checkForUpdate(host, get = fetch, key) {
   const name = "Tokenplan-Codex-" + release.version + "-x64.exe";
   const dir = await mkdtemp(join4(host.cache, "download-"));
   const file = join4(dir, name);
-  let handedOff = false;
   try {
     await host.report("downloading", release.version);
     await pipeline(
@@ -2009,20 +2008,18 @@ async function checkForUpdate(host, get = fetch, key) {
     await checkInstaller(file, release);
     await host.report("installing", release.version);
     const result = await host.install(file, release);
-    handedOff = result === "handed-off";
-    if (!handedOff) await host.report(result, release.version);
+    await host.report(result, release.version);
   } finally {
-    if (!handedOff) await rm4(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+    await rm4(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   }
 }
 
 // src/windows-update.ts
-import { execFile, spawn as spawn2 } from "node:child_process";
+import { execFile } from "node:child_process";
 import { readFile as readFile5, lstat as lstat3, mkdir as mkdir3, realpath as realpath2 } from "node:fs/promises";
 import { dirname as dirname2, join as join5, resolve as resolve3 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { once } from "node:events";
 import { promisify } from "node:util";
 var execute = promisify(execFile);
 var WAIT = String.raw`
@@ -2038,32 +2035,37 @@ foreach($app in $apps) { $app.WaitForExit() }
 var INSTALL = String.raw`
 $ErrorActionPreference='Stop'
 $file=$env:TP_INSTALLER
-$code=-1
 $stream=$null
-$dir=[IO.Path]::GetDirectoryName($file)
 try {
-  # Release the old bundled node.exe before setup updates its own runtime.
-  $worker=Get-Process -Id ([int]$env:TP_WORKER) -ErrorAction SilentlyContinue
-  if ($worker -and !$worker.WaitForExit(30000)) { throw 'Worker still active' }
   $stream=[IO.File]::Open($file, 'Open', 'Read', 'Read')
-  if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne $env:TP_DIGEST) {throw 'Installer changed'}
-  $info=New-Object Diagnostics.ProcessStartInfo
+  $sha=[Security.Cryptography.SHA256]::Create()
+  try { $actual=[BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
+  finally { $sha.Dispose() }
+  if ($actual -ne $env:TP_DIGEST) {throw 'Installer changed'}
+  $info=[Diagnostics.ProcessStartInfo]::new()
   $info.FileName=$file
   $info.UseShellExecute=$false
   $info.CreateNoWindow=$true
   $info.Arguments='/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TPAUTO=' + $env:TP_FROM
   $p=[Diagnostics.Process]::Start($info)
   $p.WaitForExit()
-  $code=$p.ExitCode
+  [Console]::WriteLine([int]$p.ExitCode)
 } finally {
   if ($stream) { $stream.Dispose() }
-  $receipt=@{from=$env:TP_FROM; to=$env:TP_TO; exitCode=$code; time=[DateTime]::UtcNow.ToString('o')}
-  [IO.File]::WriteAllText((Join-Path ([IO.Path]::GetDirectoryName($dir)) 'last-install.json'), ($receipt|ConvertTo-Json -Compress))
-  for ($i=0; $i -lt 20; $i++) {
-    try { [IO.File]::Delete($file); [IO.Directory]::Delete($dir); break } catch { Start-Sleep -Milliseconds 250 }
-  }
 }
 `;
+async function runWindowsInstaller(file, hash, from, env) {
+  if (!env.SystemRoot || !/^\d+\.\d+\.\d+$/.test(from)) throw Error("Invalid update environment");
+  const shell = join5(env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const { stdout } = await execute(shell, ["-NoProfile", "-NonInteractive", "-Command", INSTALL], {
+    windowsHide: true,
+    cwd: dirname2(file),
+    env: { ...env, TP_INSTALLER: file, TP_DIGEST: hash, TP_FROM: from }
+  });
+  const result = stdout.trim();
+  if (!/^\d+$/.test(result)) throw Error("No installer receipt");
+  return Number(result);
+}
 async function automaticUpdate(cli, env = process.env) {
   if (process.platform !== "win32" || env.TOKENPLAN_NO_UPDATE_CHECK === "1" || !env.LOCALAPPDATA || !env.SystemRoot || !env.CODEX_HOME) return;
   const local = await realpath2(env.LOCALAPPDATA);
@@ -2118,23 +2120,16 @@ async function automaticUpdate(cli, env = process.env) {
         },
         async install(path, release) {
           if (!await stillInstalled() || dirname2(dirname2(path)) !== cache) return "not-installed";
-          const child = spawn2(shell, [...flags, INSTALL], {
-            detached: true,
-            windowsHide: true,
-            stdio: "ignore",
-            cwd: cache,
-            env: {
-              ...env,
-              TP_INSTALLER: path,
-              TP_DIGEST: release.sha256,
-              TP_FROM: VERSION,
-              TP_TO: release.version,
-              TP_WORKER: String(process.pid)
-            }
-          });
-          await once(child, "spawn");
-          child.unref();
-          return "handed-off";
+          const exitCode = await runWindowsInstaller(path, release.sha256, VERSION, env);
+          const installed = await installedVersion();
+          await writeAtomic(join5(cache, "last-install.json"), JSON.stringify({
+            from: VERSION,
+            to: release.version,
+            installed,
+            exitCode,
+            time: (/* @__PURE__ */ new Date()).toISOString()
+          }) + "\n");
+          return exitCode === 0 && installed === release.version ? "installed" : "not-installed";
         }
       });
     } catch {
@@ -2262,7 +2257,7 @@ function hudProcess(exe, home) {
     let child;
     try {
       const current = hudEnvironment(process.env, home, pickerPath());
-      child = spawn3(exe, ["--daemon"], {
+      child = spawn2(exe, ["--daemon"], {
         detached: true,
         stdio: "ignore",
         windowsHide: true,

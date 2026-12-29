@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { runWindowsInstaller } from "../src/windows-update.ts";
 import { createHash } from "node:crypto";
 import { realpathSync, symlinkSync, rmdirSync } from "node:fs";
 import { execFile, execFileSync, spawn } from "node:child_process";
@@ -693,7 +694,15 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
         assert.equal(JSON.parse(readFileSync(marker, "utf8")).phase, "active");
       } finally { writeFileSync(profile, installedProfile); }
     }
-    assert.equal(await autoSetup(from), 0);
+    // Exercise the same PowerShell handoff as the installed update worker.
+    // Inno remembers the test installation directory from the first setup.
+    const setupHash = createHash("sha256").update(readFileSync(setup)).digest("hex");
+    const result = await runWindowsInstaller(setup, setupHash, from, {
+      ...process.env, CODEX_HOME:home, TOKENPLAN_API_URL:apiBase, TOKENPLAN_BASE_URL:apiBase + "/v1",
+      GIT_ALLOW_PROTOCOL:"file", TOKENPLAN_NO_BROWSER:"1", TOKENPLAN_NO_SHIM:"1",
+      TOKENPLAN_NO_HUD:"1", TOKENPLAN_NO_UPDATE_CHECK:"1",
+    });
+    assert.equal(result, 0);
     assert.equal(await autoSetup(from), 7, "a second installer must not reapply the same version");
     assert.equal(JSON.parse(readFileSync(manifest, "utf8")).version, original.version);
     assert.equal(JSON.parse(readFileSync(marker, "utf8")).phase, "active");
