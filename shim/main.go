@@ -85,6 +85,11 @@ func resolveRealCodex() (string, error) {
 			return direct, nil
 		}
 	}
+	// Before Desktop's first launch, the user bin directory and PATH alias
+	// may both be absent. The Store package already includes the real CLI.
+	if p := packagedCodexCLI(); p != "" && !samePath(p, self) {
+		return p, nil
+	}
 	if p, err := exec.LookPath("codex"); err == nil {
 		if abs, err := filepath.Abs(p); err == nil && !samePath(abs, self) {
 			return abs, nil

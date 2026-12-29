@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -207,23 +208,79 @@ func readDesktopProcess(pid uint32) (desktopProcess, bool) {
 		return desktopProcess{}, false
 	}
 	full := packageString(parent, "GetPackageFullName")
-	name, err := syscall.UTF16PtrFromString(full)
-	pathProc := kernel.NewProc("GetPackagePathByFullName")
+	root := packageRoot(full)
 	imageProc := kernel.NewProc("QueryFullProcessImageNameW")
-	if err != nil || full == "" || pathProc.Find() != nil || imageProc.Find() != nil {
+	if root == "" || imageProc.Find() != nil {
 		return desktopProcess{}, false
 	}
-	var path, image [32768]uint16
-	size := uint32(len(path))
-	if rc, _, _ := pathProc.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&path[0]))); rc != 0 {
-		return desktopProcess{}, false
-	}
-	size = uint32(len(image))
+	var image [32768]uint16
+	size := uint32(len(image))
 	if ok, _, _ := imageProc.Call(uintptr(parent), 0, uintptr(unsafe.Pointer(&image[0])), uintptr(unsafe.Pointer(&size))); ok == 0 {
 		return desktopProcess{}, false
 	}
 	proc := desktopProcess{created, full, syscall.UTF16ToString(image[:])}
-	return proc, desktopImage(syscall.UTF16ToString(path[:]), proc.image)
+	return proc, desktopImage(root, proc.image)
+}
+
+func packageRoot(full string) string {
+	name, err := syscall.UTF16PtrFromString(full)
+	pathProc := kernel.NewProc("GetPackagePathByFullName")
+	if err != nil || full == "" || pathProc.Find() != nil {
+		return ""
+	}
+	var path [32768]uint16
+	size := uint32(len(path))
+	if rc, _, _ := pathProc.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&path[0]))); rc != 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(path[:])
+}
+
+func packagedCodexCLI() string {
+	get := kernel.NewProc("GetPackagesByPackageFamily")
+	family, err := syscall.UTF16PtrFromString(codexFamily)
+	if err != nil || get.Find() != nil {
+		return ""
+	}
+	// Windows fills a pointer table and caller-owned UTF-16 storage.
+	// Do not guess paths under WindowsApps, or use other users' registrations.
+	var names [64]*uint16
+	var buffer [32768]uint16
+	count, length := uint32(len(names)), uint32(len(buffer))
+	rc, _, _ := get.Call(uintptr(unsafe.Pointer(family)), uintptr(unsafe.Pointer(&count)),
+		uintptr(unsafe.Pointer(&names[0])), uintptr(unsafe.Pointer(&length)), uintptr(unsafe.Pointer(&buffer[0])))
+	if rc != 0 || count > uint32(len(names)) || length > uint32(len(buffer)) {
+		return ""
+	}
+	// The full names are consecutive null-terminated strings in buffer.
+	var roots []string
+	for _, name := range names[:count] {
+		for i := uint32(0); i < length; i++ {
+			if &buffer[i] == name {
+				roots = append(roots, packageRoot(syscall.UTF16ToString(buffer[i:length])))
+				break
+			}
+		}
+	}
+	runtime.KeepAlive(&buffer)
+	return installedResourceCLI(roots)
+}
+
+func installedResourceCLI(roots []string) string {
+	selected := ""
+	for _, root := range roots {
+		if !filepath.IsAbs(root) {
+			continue
+		}
+		path := filepath.Join(root, "app", "resources", "codex.exe")
+		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+			if selected != "" && !samePath(selected, path) {
+				return ""
+			}
+			selected = path
+		}
+	}
+	return selected
 }
 
 func desktopImage(root, image string) bool {
