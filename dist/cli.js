@@ -59,7 +59,7 @@ function isHudRunning(pid, exe, windowsCommand2) {
 }
 
 // src/cli.ts
-import { setTimeout as delay2 } from "node:timers/promises";
+import { setTimeout as delay3 } from "node:timers/promises";
 
 // src/credential.ts
 import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
@@ -147,6 +147,7 @@ import { lstat, open as open2, readFile as readFile2, realpath, rm as rm2, write
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join as join2, resolve as resolve2 } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 // src/gateway.ts
 import { spawn } from "node:child_process";
@@ -255,7 +256,7 @@ function toCodexCatalog(payload) {
 }
 
 // src/version.ts
-var VERSION = "1.6.4";
+var VERSION = "1.7.0";
 
 // src/gateway.ts
 var DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
@@ -459,14 +460,36 @@ async function usageRejectsKey(apiBase, apiKey) {
   const check = await fetchWithTimeout(`${trimSlash(apiBase)}/api/client/usage`, { headers, cache: "no-store" }, 15e3);
   return tokenDenied(check.status, await deviceReply(check));
 }
+var DeviceRevokeError = class extends Error {
+  kind;
+  constructor(kind, status) {
+    super(status === void 0 ? "revoke failed (network)" : `revoke failed (HTTP ${status})`);
+    this.kind = kind;
+  }
+};
 async function revokeDevice(apiBase, apiKey, tokenId, options = {}) {
   const base = trimSlash(apiBase);
   const headers = { authorization: `Bearer ${apiKey}`, "user-agent": USER_AGENT, accept: "application/json" };
-  const res = await fetchWithTimeout(`${base}/api/client/devices/${encodeURIComponent(tokenId)}`, {
-    method: "DELETE",
-    headers
-  }, 15e3);
-  const reply = await deviceReply(res);
+  let res;
+  let reply;
+  try {
+    res = await fetchWithTimeout(`${base}/api/client/devices/${encodeURIComponent(tokenId)}`, {
+      method: "DELETE",
+      headers
+    }, 15e3);
+    if ([429, 500, 502, 503, 504].includes(res.status)) {
+      await res.body?.cancel().catch(() => {
+      });
+      throw new DeviceRevokeError("busy", res.status);
+    }
+    reply = await deviceReply(res);
+  } catch (error) {
+    const cause = error instanceof Error ? error.cause : void 0;
+    if (error instanceof Error && error.name === "TimeoutError" || ["UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN"].includes(cause?.code ?? "")) {
+      throw new DeviceRevokeError("transport");
+    }
+    throw error;
+  }
   if (res.status === 200 && reply?.revoked === true) return "revoked";
   if (options.confirmInactive && tokenDenied(res.status, reply) && await usageRejectsKey(base, apiKey)) return "inactive";
   throw new Error(`revoke failed (HTTP ${res.status})`);
@@ -1540,12 +1563,13 @@ function applyProfile(existing, options) {
   withSessionStartHook(profile, options.refreshCommand);
   return profile;
 }
-function applyDesktopProvider(existing, options) {
+function applyDesktopProvider(existing, options, managed = false) {
   const config = { ...existing };
-  if (config.model_provider === PROVIDER) delete config.model_provider;
-  if (options.catalogPath && config.model_catalog_json === options.catalogPath) {
-    delete config.model_catalog_json;
-  }
+  const localCatalog = options.catalogPath && config.model_catalog_json === options.catalogPath;
+  const previous = table(table(existing.model_providers)[PROVIDER]);
+  const selected = managed && !localCatalog && previous.model_catalog_url === options.catalogUrl;
+  if (config.model_provider === PROVIDER && !selected) delete config.model_provider;
+  if (localCatalog) delete config.model_catalog_json;
   withProvider(config, options);
   removeRefreshHook(config);
   return config;
@@ -1741,9 +1765,17 @@ async function changeSession(action, home, config, authorize) {
       await checkCurrent();
       if (!await localFile(p.signedOut)) await writeFile(p.signedOut, SIGNED_OUT, { flag: "wx", mode: 384 });
     }
-    await checkCurrent();
-    await rm2(p.catalog, { force: true });
-    if (saved) await rm2(p.credential);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await checkCurrent();
+        await rm2(p.catalog, { force: true });
+        if (saved) await rm2(p.credential);
+        break;
+      } catch (error) {
+        if (process.platform !== "win32" || attempt >= 4 || !["EBUSY", "EPERM"].includes(error?.code ?? "")) throw error;
+        await delay(100 * (attempt + 1));
+      }
+    }
     console.log(confirmed ? "\u0412\u044B \u0432\u044B\u0448\u043B\u0438 \u0438\u0437 Tokenplan." : "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0432\u044B\u0445\u043E\u0434 \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D. \u041E\u0442\u0437\u044B\u0432 \u043A\u043B\u044E\u0447\u0430 \u043D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430 \u0432 \u043B\u0438\u0447\u043D\u043E\u043C \u043A\u0430\u0431\u0438\u043D\u0435\u0442\u0435.");
     return confirmed ? 0 : 5;
   }
@@ -2019,7 +2051,7 @@ import { execFile } from "node:child_process";
 import { readFile as readFile5, lstat as lstat3, mkdir as mkdir3, realpath as realpath2 } from "node:fs/promises";
 import { dirname as dirname2, join as join5, resolve as resolve3 } from "node:path";
 import { pathToFileURL } from "node:url";
-import { setTimeout as delay } from "node:timers/promises";
+import { setTimeout as delay2 } from "node:timers/promises";
 import { promisify } from "node:util";
 var execute = promisify(execFile);
 var WAIT = String.raw`
@@ -2101,7 +2133,7 @@ async function automaticUpdate(cli, env = process.env) {
   const report = (state, next) => writeAtomic(join5(cache, "status.json"), JSON.stringify({ state, current: VERSION, next, time: (/* @__PURE__ */ new Date()).toISOString() }) + "\n");
   await withSessionLock(cache, async () => {
     try {
-      if (!await stillInstalled()) await delay(5e3);
+      if (!await stillInstalled()) await delay2(5e3);
       await checkForUpdate({
         current: VERSION,
         cache,
@@ -2114,7 +2146,7 @@ async function automaticUpdate(cli, env = process.env) {
           for (let i = 0; i < 3; i++) {
             const result = main2(["check"]);
             if (result !== 1) return result === 0;
-            await delay(2e3);
+            await delay2(2e3);
           }
           return false;
         },
@@ -2244,9 +2276,18 @@ function hudProcess(exe, home) {
     return isHudRunning(pid, exe, windowsCommand);
   }
   async function stop() {
-    if (!await running()) return;
-    const result = spawnSync(exe, ["--stop"], { timeout: 3e4, windowsHide: true, env });
-    if (result.status !== 0 || await running()) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C \u043F\u0430\u043D\u0435\u043B\u044C Tokenplan.");
+    if (await running()) {
+      const result = spawnSync(exe, ["--stop"], { timeout: 3e4, windowsHide: true, env });
+      if (result.status !== 0) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C \u043F\u0430\u043D\u0435\u043B\u044C Tokenplan.");
+    }
+    const path = exe.replaceAll("'", "''");
+    windowsCommand(`$until = [DateTime]::UtcNow.AddSeconds(12)
+      while (Get-Process -Name codex-hud -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq '${path}' }) {
+        if ([DateTime]::UtcNow -ge $until) { throw 'Panel still running' }
+        Start-Sleep -Milliseconds 250
+      }
+      exit 0`);
+    if (await running()) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C \u043F\u0430\u043D\u0435\u043B\u044C Tokenplan.");
   }
   async function start() {
     const ticket = randomBytes(16).toString("hex");
@@ -2270,11 +2311,11 @@ function hudProcess(exe, home) {
       child.unref();
       const deadline = Date.now() + 2e4;
       do {
-        await delay2(250);
+        await delay3(250);
         if (failed) throw failed;
         if (child.exitCode !== null && child.exitCode !== 0) break;
         if (existsSync(claimed) && await running()) {
-          await delay2(1e3);
+          await delay3(1e3);
           if (await running()) {
             started = true;
             return;
@@ -2286,7 +2327,7 @@ function hudProcess(exe, home) {
       await rm5(pending, { force: true });
       if (!started && !existsSync(claimed) && child?.pid) {
         const until = Date.now() + 1e4;
-        while (child.exitCode === null && child.signalCode === null && Date.now() < until) await delay2(100);
+        while (child.exitCode === null && child.signalCode === null && Date.now() < until) await delay3(100);
       }
       await rm5(claimed, { force: true });
     }
@@ -2469,7 +2510,7 @@ async function updateDesktopBinaries(options, raw) {
           return;
         } catch (error) {
           if (attempt >= 20 || !["EPERM", "EBUSY", "EACCES"].includes(error.code ?? "")) throw error;
-          await delay2(250);
+          await delay3(250);
         }
       }
     };
@@ -2602,7 +2643,7 @@ ${stamp}
         await replace(desktopBak, () => writeFile3(desktopBak, desktopText, { flag: "wx", mode: 384 }));
       }
     }
-    await replace(desktopPath, () => writeAtomic(desktopPath, renderConfig(applyDesktopProvider(desktopExisting, profileOptions))));
+    await replace(desktopPath, () => writeAtomic(desktopPath, renderConfig(applyDesktopProvider(desktopExisting, profileOptions, managed))));
     if (staged !== profileText) await writeAtomic(p.profile, profileText);
     if (process.platform !== "win32") {
       shimNote = "merged-picker shim is Windows-only; the provider still works per chat";
@@ -2644,8 +2685,9 @@ ${stamp}
         await deploy();
         console.log(`${hudDest}: Tokenplan HUD pill installed (start skipped, TOKENPLAN_NO_HUD=1)`);
       } else {
-        await activateHud(hudProcess(hudDest, options.codexHome), deploy, undo);
-        console.log(`${hudDest}: Tokenplan HUD pill installed; process running, visibility in Codex not verified`);
+        const deferred = process.env.TOKENPLAN_SETUP_REPORT === "1";
+        await activateHud(hudProcess(hudDest, options.codexHome), deploy, undo, deferred ? "keep-closed" : "start");
+        console.log(`${hudDest}: Tokenplan HUD pill installed`);
       }
     }
     try {
@@ -2846,6 +2888,23 @@ async function auth(options) {
 `);
 }
 async function main(argv) {
+  if (argv[0] === "setup-launch") {
+    if (argv.length !== 1 || process.platform !== "win32") return 2;
+    if (process.env.TOKENPLAN_NO_HUD === "1") return 0;
+    try {
+      const home = resolve4(codexHomeOf());
+      const journal = join6(dirname3(SELF_CLI), "../../..", "connected-profile.json");
+      const state = JSON.parse(await readFile6(journal, "utf8"));
+      if (state.home !== home || state.phase !== "active" || state.rollback || state.cleanup) return 1;
+      const dest = join6(pathsFor(home).tokenplanDir, "hud", "codex-hud.exe");
+      if (!(await lstat4(dest)).isFile() || !(await readFile6(dest)).equals(await readFile6(SELF_HUD))) return 1;
+      const panel = hudProcess(dest, home);
+      if (!await panel.running()) await panel.start();
+      return 0;
+    } catch {
+      return 1;
+    }
+  }
   if (argv[0] === "auto-update") {
     if (argv.length !== 1) return 2;
     try {
@@ -2910,6 +2969,10 @@ ${USAGE}`);
       if (error instanceof DeviceLoginError && ["LOGIN_DENIED", "LOGIN_EXPIRED"].includes(error.code)) {
         console.error("\u0412\u0445\u043E\u0434 \u043E\u0442\u043C\u0435\u043D\u0451\u043D \u0438\u043B\u0438 \u0441\u0440\u043E\u043A \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u044F \u043A\u043E\u0434\u0430 \u0438\u0441\u0442\u0451\u043A.");
         return 4;
+      }
+      if (command === "logout" && process.env.TOKENPLAN_EXPECT_CREDENTIAL_SHA256) {
+        if (error instanceof DeviceRevokeError) return error.kind === "transport" ? 6 : 7;
+        if (["EBUSY", "EPERM", "EACCES"].includes(error?.code ?? "")) return 8;
       }
       console.error(command === "login" ? "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0432\u043E\u0439\u0442\u0438 \u0432 Tokenplan. \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u0435 \u0432\u0445\u043E\u0434." : "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E Tokenplan. \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u0435 \u0432\u044B\u0445\u043E\u0434.");
       return 1;

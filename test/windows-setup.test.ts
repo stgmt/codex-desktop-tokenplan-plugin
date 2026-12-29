@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -53,6 +54,7 @@ type Io = {
   configure: (action: string, info: { runtime: string; cli: string; root: string; connected: boolean; interactive: boolean;
     automatic?: { previous: string; shimHash: string; hudHash: string; priorHud: string; restore?: boolean } }) => number | null;
   warn: (message: string) => void;
+  desktopTarget?: (identity: string) => void;
   error: (message: string) => void;
 };
 
@@ -74,7 +76,7 @@ type Fixture = {
 
 function fixture(t: TestContext): Fixture {
   const base = mkdtempSync(join(tmpdir(), "tp-windows-setup-"));
-  t.after(() => rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  t.after(() => rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }));
   const codexDir = join(base, "OpenAI.Codex");
   put(codexDir, { "app/resources/codex.exe": "fake-codex-cli" });
   const home = join(base, "home");
@@ -336,6 +338,124 @@ test("only ChatGPT.exe and Codex.exe inside OpenAI.Codex count as running Codex"
     { name: "ChatGPT", path: `${packageRoot.toLowerCase()}\\app\\ChatGPT.exe` },
   ]), ["ChatGPT", "Codex"]);
   assert.deepEqual(matchingCodexProcesses(packageRoot, [{ name: "ChatGPT", path: foreign }]), []);
+});
+
+// РИСК: список процессов подменён, запрос выхода к Windows не отправляется.
+test("only an interactive check identifies the unique verified Desktop process for Restart Manager", t => {
+  const ctx = fixture(t);
+  const emitted: string[] = [];
+  ctx.io.desktopTarget = value => emitted.push(value);
+  const root = { name: "ChatGPT", path: join(ctx.codexDir,"app","ChatGPT.exe"), sessionId: 1,
+    desktopPid: 321, created: "132585593964738729" };
+  const renderer = { name: "ChatGPT", path: root.path, sessionId: 1 };
+  const foreign = { ...root, path: join(ctx.codexDir + ".old","app","ChatGPT.exe") };
+  const cli = { ...root, name: "codex", path: join(ctx.codexDir,"app","resources","codex.exe") };
+  ctx.io.listProcesses = () => [foreign, root, renderer, cli];
+  assert.equal(main(["check"], options(ctx,ctx.stage)), 1);
+  assert.equal(main(automaticArgs(ctx), options(ctx,ctx.stage)), 1);
+  assert.deepEqual(emitted, []);
+  assert.equal(main(["check","interactive"], options(ctx,ctx.stage)), 1);
+  const check = (pid: number) => [pid, Number(BigInt.asIntN(32, BigInt(root.created))), Number(BigInt(root.created) >> 32n)].join(":");
+  assert.deepEqual(emitted,[check(321)]);
+  const codex = {...root, name:"codex", path: join(ctx.codexDir,"app","Codex.exe"), desktopPid: 410};
+  ctx.io.listProcesses = () => [codex];
+  assert.equal(main(["check","interactive"], options(ctx,ctx.stage)), 1);
+  assert.deepEqual(emitted,[check(321),check(410)]);
+  for (const refused of [[renderer], [cli], [root, codex], [{...root,sessionId:0}], [{...root,created:"NaN"}]]) {
+    ctx.io.listProcesses = () => refused;
+    assert.equal(main(["check","interactive"], options(ctx,ctx.stage)), 1);
+    assert.equal(emitted.length, 2);
+  }
+  ctx.io.listProcesses = () => [foreign];
+  assert.equal(main(["check","interactive"], options(ctx,ctx.stage)), 0);
+  assert.equal(emitted.length, 2);
+});
+
+test("a missing AppX package and a denied process query stop setup with distinct states", t => {
+  const ctx = fixture(t);
+  const opts = options(ctx,ctx.stage);
+  const before = readFileSync(ctx.marker);
+  ctx.io.desktopTarget = () => assert.fail("unverified process selected");
+  ctx.io.locateCodex = () => "";
+  assert.equal(main(["check","interactive"],opts), 2);
+  ctx.io.locateCodex = () => { throw Error("unavailable"); };
+  assert.equal(main(["check","interactive"],opts), 3);
+  ctx.io.locateCodex = () => ctx.codexDir;
+  ctx.io.listProcesses = () => { throw Error("denied"); };
+  assert.equal(main(["check","interactive"],opts), 3);
+  assert.equal(main(["upgrade",ctx.root,"interactive"],opts), 1);
+  assert.deepEqual(ctx.calls.configure, []);
+  assert.deepEqual(readFileSync(ctx.marker), before);
+});
+
+// РИСК: тестовая копия node проверяет реальный опрос Windows, но не закрытие UI Codex.
+test("Windows process probe distinguishes a tray process from an Electron helper", {skip: process.platform !== "win32"}, async t => {
+  const ctx = fixture(t);
+  const {copyFileSync, realpathSync} = await import("node:fs");
+  // AppX supplies an absolute package location. TEMP on hosted Windows may
+  // use a short user directory alias while Get-Process reports the long path.
+  const packageRoot = realpathSync.native(ctx.codexDir);
+  const exe = join(packageRoot, "app", "ChatGPT.exe");
+  copyFileSync(process.execPath, exe);
+  const idle = "process.stdin.once('data',()=>process.exit(0));setTimeout(()=>process.exit(1),45000);process.stdout.write('ready')";
+  const target = spawn(exe, ["-e", idle], {windowsHide:true});
+  const helper = spawn(exe, ["-e", idle, "--", "--type=renderer"], {windowsHide:true});
+  const emitted: string[] = [];
+  const opts = { stageDir:ctx.stage, env:process.env,
+    io:{ locateCodex:()=>packageRoot, desktopTarget:(id:string)=>emitted.push(id) } };
+  try {
+    await Promise.all([target, helper].map(async child => {
+      const [ready] = await once(child.stdout, "data", {signal: AbortSignal.timeout(15000)});
+      assert.equal(ready.toString(), "ready");
+    }));
+    const ps = join(process.env.SystemRoot!, "System32/WindowsPowerShell/v1.0/powershell.exe");
+    const raw = execFileSync(ps, ["-NoProfile", "-Command",
+      "(Get-Process -Id $PID).SessionId"], {encoding:"utf8", windowsHide:true}).trim();
+    assert.match(raw, /^\d+$/);
+    const session = Number(raw);
+    t.diagnostic('Windows process probe: session=' + session + ' canonicalized TEMP=' + (packageRoot !== ctx.codexDir));
+    assert.equal(main(["check","interactive"],opts), 1);
+    // Session 0 is a noninteractive service. It must block replacement but
+    // must never be selected for a Restart Manager shutdown.
+    if (session === 0) {
+      assert.deepEqual(emitted, []);
+    } else {
+      assert.equal(emitted.length, 1);
+      assert.equal(Number(emitted[0]!.split(":")[0]), target.pid);
+    }
+    assert.equal(target.exitCode,null);
+    assert.equal(helper.exitCode,null);
+  } finally {
+    await Promise.all([target, helper].map(async child => {
+      if (child.exitCode !== null) return;
+      const exited = once(child, "exit");
+      child.stdin.end("done");
+      await exited;
+    }));
+  }
+});
+
+// РИСК: домашняя папка настоящая, регистрацию и вход выполняют двойники.
+test("first installation prepares an unopened Desktop profile before the first CLI call", t => {
+  const ctx = fixture(t);
+  const fresh = join(ctx.base,"unopened");
+  unlinkSync(ctx.marker);
+  const run = ctx.io.runCodex;
+  ctx.io.runCodex = args => {
+    if (args[0] === "marketplace" && args[1] === "list") {
+      assert.deepEqual(readdirSync(fresh), []);
+      return '{"marketplaces":[]}';
+    }
+    return run(args);
+  };
+  const opts = options(ctx,ctx.root);
+  opts.env.CODEX_HOME = fresh;
+  assert.equal(main(["check", "interactive"],opts), 0);
+  assert.equal(existsSync(fresh),false);
+  assert.equal(main(["install",ctx.root,"interactive"],opts),0,ctx.calls.errors.join(";"));
+  assert.equal(readMarker(ctx).phase,"active");
+  assert.equal(readMarker(ctx).home,fresh);
+  assert.equal(existsSync(join(fresh,"auth.json")),false);
 });
 
 // РИСК: PowerShell, Codex CLI и CLI Tokenplan заменены функциями io; файлы и журнал настоящие во временной папке.
@@ -802,6 +922,8 @@ test("Inno uses ASCII setup codes and local UTF-8 messages for non-Cyrillic Wind
   const file = readFileSync(new URL("../scripts/tokenplan.iss", import.meta.url));
   assert.equal(file.subarray(0, 3).toString("hex"), "efbbbf");
   const source = new TextDecoder("utf-8", { fatal: true }).decode(file);
+  assert.match(source, /WelcomeLabel2=.*сам закроет приложение/);
+  assert.doesNotMatch(source, /WelcomeLabel2=.*закройте/i);
   const messages = new Map(Array.from(source.matchAll(/'(TOKENPLAN_(?:SETUP|STATE)=[A-Z_]+)' then\s+\w+ := '([^']+)'/g),
     ([, code, message]) => [code!, message!]));
   for (const code of ["TOKENPLAN_SETUP=CONNECT_FAILED", "TOKENPLAN_SETUP=DEVICE_INACTIVE", "TOKENPLAN_STATE=RESTORED",
@@ -815,6 +937,20 @@ test("Inno uses ASCII setup codes and local UTF-8 messages for non-Cyrillic Wind
     assert.match(message, /[А-Яа-яЁё]{4}/u, code);
     assert.doesNotMatch(message, /\?\?|\uFFFD/u, code);
   }
+});
+
+// РИСК: проверяем связку сценария Inno с обработчиком. Выход из трея
+// и фактический запуск приложения проверяются отдельно на гостевой Windows.
+test("Inno reserves shutdown and post-commit launch for an interactive setup", () => {
+  const source = readFileSync(new URL("../scripts/tokenplan.iss", import.meta.url), "utf8");
+  const check = source.slice(source.indexOf("function CodexState"), source.indexOf("function PrepareToInstall"));
+  assert.match(check, /if not Automatic and not WizardSilent then begin\s+if not ExecAndCaptureOutput[^;]*' interactive'/);
+  assert.match(check, /if not RequestDesktopExit[^;]*then Exit;[\s\S]+RunSetupCaptured\(Exe, Params, StageDir, Code\)/);
+  assert.match(source, /RmRegisterResources\(Session, 0, 0, 1, App, 0, 0\)/);
+  assert.match(source, /RmShutdown\(Session, 0, 0\)/);
+  assert.match(source, /finally\s+RmEndSession\(Session\)/);
+  assert.match(source, /if \(Step = ssDone\) and Connected and not Automatic and not WizardSilent then begin[\s\S]*?cli\.js'[^;]*setup-launch/);
+  assert.equal((source.match(/setup-launch/g) ?? []).length, 1);
 });
 
 test("Inno refuses installation and upgrade without Codex Desktop before modifying any files", {

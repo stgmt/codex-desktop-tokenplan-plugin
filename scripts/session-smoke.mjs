@@ -79,7 +79,7 @@ const server = createServer(async (req, res) => {
 });
 
 async function chat(previous, fork = false, overrides = {}, label = fork ? "fork" : "start",
-                    turns = [[{}, model, "low"]], initialEffort) {
+                    turns = [[{}, model, "low"]], initialEffort, expectedProvider = "tokenplan") {
   const proc = spawn(shim, ["app-server", "--listen", "stdio://"], {
     cwd: home, stdio: ["pipe", "pipe", "ignore"], timeout: 45000,
     env: { ...env, TOKENPLAN_REAL_CODEX_EXE: resolve(binary) },
@@ -110,7 +110,13 @@ async function chat(previous, fork = false, overrides = {}, label = fork ? "fork
       capabilities: { experimentalApi: true } }, 1);
     expectedUA = (await wait((m) => m.id === 1)).result.userAgent;
     send("initialized", {});
-    if (!previous) {
+    if (!previous && overrides.modelProvider === null) {
+      // The selected provider already supplies the model, so it need not be
+      // one of the model ids appended to the native picker by the shim.
+      send("model/list", { modelProvider: expectedProvider }, 4);
+      const { data } = (await wait((m) => m.id === 4)).result;
+      assert.ok(data.some(entry => entry.model === model), label + " provider model list");
+    } else if (!previous) {
       send("model/list", {}, 4);
       const { data } = (await wait((m) => m.id === 4)).result;
       assert.equal(data.filter(m => m.model === model && m.isDefault === false).length, 1, "Tokenplan model missing from picker");
@@ -136,7 +142,7 @@ async function chat(previous, fork = false, overrides = {}, label = fork ? "fork
     }, 2);
     const result = (await wait((m) => m.id === 2)).result;
     // Fail before sending a prompt if fork selected the default provider.
-    assert.equal(result.modelProvider, "tokenplan");
+    assert.equal(result.modelProvider, expectedProvider);
     assert.equal(result.model, overrides.model ?? model);
     const threadId = result.thread.id;
     const spec = catalog.find(m => m.slug === result.model);
@@ -251,6 +257,18 @@ try {
   assert.ok(calls.every((r) => r.ua && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(r.thread)));
   assert.ok(calls.every(r => r.uaCount === 1 && r.ua === r.expectedUA && r.ua.startsWith("Codex Desktop/")),
     "Expected one unmodified Desktop User-Agent per HTTP request");
+  // РИСК: моделируем выбор "Gateway or custom provider" в чистом профиле.
+  // Codex сам разрешает провайдера по config.toml. Проверяем фактический HTTP.
+  const firstRun = renderProfile({ ...profile, model, model_provider: "tokenplan", web_search: "cached",
+    model_reasoning_effort: "low" });
+  writeFileSync(join(home, "config.toml"), firstRun);
+  const firstCall = calls.length;
+  await chat(undefined, false, { modelProvider: null }, "implicit provider");
+  await chat(undefined, false, { model: null, modelProvider: null, config: { web_search: "live" } }, "implicit provider and model");
+  assert.ok(calls.length >= firstCall + 2);
+  assert.ok(calls.slice(firstCall).every(r => !r.search), "Implicit Tokenplan provider advertised web search");
+  assert.equal(readFileSync(join(home, "config.toml"), "utf8"), firstRun);
+  writeFileSync(join(home, "config.toml"), renderProfile(profile));
   console.log("Verified a single Desktop User-Agent per request:", calls[0].ua.split(" (")[0]);
   const count = calls.length;
   const cliProfile = applyProfile({ model_reasoning_effort: "high" }, {
@@ -267,6 +285,18 @@ try {
   assert.ok(calls.length > count && calls.at(-1).thread, "CLI did not use the Tokenplan gateway");
   assert.equal(calls.at(-1).effort, "high");
   assert.ok(calls.every(r => !r.search), "Tokenplan thread advertised unsupported web search");
+
+  // РИСК: второй тестовый провайдер использует тот же локальный HTTP-сервер
+  // и те же имена моделей. Единственное отличие — выбранный провайдер Codex.
+  const other = renderProfile({ ...profile, model_provider: "other", model,
+    model_providers: { ...profile.model_providers, other: { ...profile.model_providers.tokenplan, name: "Other" } },
+    web_search: "live", model_reasoning_effort: "low" });
+  writeFileSync(join(home, "config.toml"), other);
+  const localStart = calls.length;
+  await chat(undefined, false, { modelProvider: null }, "foreign provider", undefined, undefined, "other");
+  assert.ok(calls.length > localStart && calls.slice(localStart).every(r => r.search),
+    "Shim changed search for another provider with an identical model");
+  assert.equal(readFileSync(join(home, "config.toml"), "utf8"), other);
 } finally {
   server.close();
   server.closeAllConnections();

@@ -70,17 +70,16 @@ export function applyProfile(existing: Table, options: ProfileOptions): Table {
   return profile;
 }
 
-// Codex Desktop reads <CODEX_HOME>/config.toml. The native provider stays
-// the default: we only add our provider table (the merged picker is the
-// shim's job, see shim/). Footprint of the old install — top-level
-// model_provider/model_catalog_json and our SessionStart hook — is removed
-// when it still carries our previously installed values.
-export function applyDesktopProvider(existing: Table, options: ProfileOptions): Table {
+// A manual update can follow a native "Gateway or custom provider" login.
+// Preserve that choice only for a verified managed pair with the server catalog.
+// Old installations set a global provider and local catalog themselves.
+export function applyDesktopProvider(existing: Table, options: ProfileOptions, managed = false): Table {
   const config: Table = { ...existing };
-  if (config.model_provider === PROVIDER) delete config.model_provider;
-  if (options.catalogPath && config.model_catalog_json === options.catalogPath) {
-    delete config.model_catalog_json;
-  }
+  const localCatalog = options.catalogPath && config.model_catalog_json === options.catalogPath;
+  const previous = table(table(existing.model_providers)[PROVIDER]);
+  const selected = managed && !localCatalog && previous.model_catalog_url === options.catalogUrl;
+  if (config.model_provider === PROVIDER && !selected) delete config.model_provider;
+  if (localCatalog) delete config.model_catalog_json;
   withProvider(config, options);
   removeRefreshHook(config);
   return config;

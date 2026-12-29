@@ -252,7 +252,7 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
             main = panel.locator(".codex-usage-hud-main")
             expect(main).to_be_visible()
             expect(panel).to_have_accessible_name("Осталось на неделю 74%, на месяц 61%")
-            assert main.inner_text() == "week 74% · mo 61%"
+            assert main.inner_text() == "нед. 74% · мес. 61%"
             assert text_contrast(main) >= 4.5
             gear = panel.get_by_role("button", name="Настройки Токенплана")
             expect(gear).to_be_visible()
@@ -276,10 +276,10 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
                 expect(panel.locator('[data-action="toggle"],.codex-usage-hud-expanded-shell')).to_have_count(0)
                 expect(editor).to_have_text("Черновик")
             for name, expected in [
-                ("second", "week 57% · mo 58%"), ("zero", "week 100% · mo 100%"),
-                ("first-charge", "week 99% · mo 99%"), ("low", "week 0% · mo <1%"),
-                ("empty", "week 0% · mo 0%"), ("inactive", "Активировать Токенплан"),
-                ("restored", "week 66% · mo 26%"), ("revoked", "Активировать Токенплан"),
+                ("second", "нед. 57% · мес. 58%"), ("zero", "нед. 100% · мес. 100%"),
+                ("first-charge", "нед. 99% · мес. 99%"), ("low", "нед. 0% · мес. <1%"),
+                ("empty", "нед. 0% · мес. 0%"), ("inactive", "Активировать Токенплан"),
+                ("restored", "нед. 66% · мес. 26%"), ("revoked", "Активировать Токенплан"),
             ]:
                 now += tokenplan_usage._CACHE_TTL_SECONDS + 1
                 refresh()

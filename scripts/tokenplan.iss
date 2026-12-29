@@ -21,7 +21,7 @@ DisableWelcomePage=no
 [Languages]
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 [Messages]
-WelcomeLabel2=Сохраните работу и полностью закройте Codex Desktop.%n%nПри первом подключении сверьте код и подтвердите вход в браузере. Если вы уже подключены, мастер сохранит действующий вход.%n%nПанель остатка использует локальное подключение к Codex Desktop в режиме отладки.
+WelcomeLabel2=Сохраните работу в Codex. Мастер сам закроет приложение на время установки и откроет его с Токенпланом.%n%nПри первом подключении сверьте код и подтвердите вход в браузере. При обновлении вход сохранится.%n%nПанель остатка использует локальное подключение к Codex Desktop в режиме отладки.
 ConfirmUninstall=Закройте Codex Desktop и подключитесь к интернету. Мастер отключит это устройство от Tokenplan и удалит плагин и панель остатка. Подписка и другие устройства сохранятся.%n%nПродолжить удаление?
 [Files]
 Source: "{#NodeBinary}"; DestDir: "{app}\runtime"; DestName: "node.exe"; Flags: ignoreversion; Check: InitialCopy
@@ -97,25 +97,25 @@ begin
   else if Line = 'TOKENPLAN_SETUP=GATEWAY_UNAVAILABLE' then
     Result := 'Не удалось связаться с Tokenplan. Проверьте подключение к интернету и повторите попытку.'
   else if Line = 'TOKENPLAN_SETUP=CODEX_RUNNING' then
-    Result := 'Codex Desktop запущен. Сохраните работу, полностью закройте приложение и повторите попытку.'
+    Result := 'Codex открыт. Сохраните изменения и дождитесь завершения активных задач перед повторной попыткой.'
   else if Line = 'TOKENPLAN_SETUP=CODEX_FAILED' then
-    Result := 'Codex Desktop не завершил операцию с плагином. Полностью закройте приложение и повторите попытку.'
+    Result := 'Codex Desktop не завершил операцию с плагином. Повторите попытку.'
   else if Line = 'TOKENPLAN_SETUP=MARKET_CONFLICT' then
     Result := 'В Codex Desktop уже подключён другой источник плагина Tokenplan. Проверьте источники плагинов.'
   else if Line = 'TOKENPLAN_SETUP=RETRY_SAME' then
-    Result := 'Установка прервалась. Полностью закройте Codex Desktop и запустите тот же установщик Tokenplan.'
+    Result := 'Установка прервалась. Запустите тот же установщик Tokenplan, чтобы продолжить.'
   else if Line = 'TOKENPLAN_SETUP=FINISH_UNINSTALL' then
     Result := 'Сначала завершите удаление Tokenplan через список установленных приложений Windows. Затем запустите установку заново.'
   else if Line = 'TOKENPLAN_SETUP=ROLLBACK_FAILED' then
-    Result := 'Не удалось восстановить предыдущую версию Tokenplan. Сохраните резервную копию, закройте Codex Desktop и повторите установку.'
+    Result := 'Не удалось восстановить предыдущую версию Tokenplan. Сохраните резервную копию и повторите установку.'
   else if Line = 'TOKENPLAN_SETUP=CONNECT_FAILED' then
-    Result := 'Не удалось подключить Tokenplan. Проверьте вход в личный кабинет, закройте Codex Desktop и повторите установку.'
+    Result := 'Не удалось подключить Tokenplan. Проверьте вход в личный кабинет и повторите установку.'
   else if Line = 'TOKENPLAN_SETUP=DISCONNECT_FAILED' then
     Result := 'Не удалось подтвердить отключение устройства от Tokenplan. Проверьте интернет, закройте Codex Desktop и повторите удаление через установленные приложения Windows.'
   else if Line = 'TOKENPLAN_SETUP=HUD_FAILED' then
-    Result := 'Не удалось запустить панель остатка Tokenplan. Закройте Codex Desktop и другие запущенные панели остатка, затем повторите установку.'
+    Result := 'Не удалось обновить панель остатка Tokenplan. Проверьте, не запущена ли другая панель, и повторите установку.'
   else if Line = 'TOKENPLAN_SETUP=PICKER_FAILED' then
-    Result := 'Не удалось подключить список моделей Tokenplan. Полностью закройте Codex Desktop и повторите установку.';
+    Result := 'Не удалось подключить список моделей Tokenplan. Повторите установку.';
 end;
 
 function RunSetupCaptured(const Exe, Params, WorkDir: String; var Code: Integer): String;
@@ -153,15 +153,75 @@ begin
   if (Result <> '') and (Previous <> '') then Result := Previous + #13#10 + Result;
 end;
 
+// Restart Manager accepts a PID together with its creation FILETIME, so even
+// a PID reused between the probe and the shutdown cannot close another app.
+type
+  TRmUniqueProcess = record
+    PID, CreatedLow, CreatedHigh: Integer;
+  end;
+function RmStartSession(var Session: Cardinal; Flags: Cardinal; Key: String): Cardinal;
+  external 'RmStartSession@rstrtmgr.dll stdcall setuponly';
+function RmRegisterResources(Session, Files: Cardinal; FileNames: Cardinal;
+  AppCount: Cardinal; var App: TRmUniqueProcess; ServiceCount: Cardinal; Services: Cardinal): Cardinal;
+  external 'RmRegisterResources@rstrtmgr.dll stdcall setuponly';
+function RmShutdown(Session, Flags, Callback: Cardinal): Cardinal;
+  external 'RmShutdown@rstrtmgr.dll stdcall setuponly';
+function RmEndSession(Session: Cardinal): Cardinal;
+  external 'RmEndSession@rstrtmgr.dll stdcall setuponly';
+
+function RequestDesktopExit(const Identity: String): Boolean;
+var
+  App: TRmUniqueProcess;
+  Parts: TArrayOfString;
+  Session, Status: Cardinal;
+  Key: String;
+begin
+  Result := False;
+  Parts := StringSplit(Identity, [':'], stAll);
+  if GetArrayLength(Parts) <> 3 then Exit;
+  App.PID := StrToInt(Parts[0]);
+  App.CreatedLow := StrToInt(Parts[1]);
+  App.CreatedHigh := StrToInt(Parts[2]);
+  if (App.PID <= 0) or (App.CreatedHigh <= 0) then Exit;
+  Key := StringOfChar(' ', 33);
+  Status := RmStartSession(Session, 0, Key);
+  if Status = 0 then begin
+    try
+      Status := RmRegisterResources(Session, 0, 0, 1, App, 0, 0);
+      // No RmForceShutdown. A refusal or timeout leaves the application open.
+      if Status = 0 then Status := RmShutdown(Session, 0, 0);
+    finally
+      RmEndSession(Session);
+    end;
+  end;
+  Log('Tokenplan: Desktop exit request=' + IntToStr(Status));
+  Result := Status = 0;
+end;
+
 function CodexState(const StageDir: String): Integer;
 var
+  Output: TExecOutput;
   Code: Integer;
-  Ignored: String;
+  Exe, Params, Ignored: String;
 begin
-  // windows-setup.mjs check: 0 installed and closed, 1 running, 2 cannot verify.
-  Ignored := RunSetupCaptured(StageDir + '\runtime\node.exe',
-    '"' + StageDir + '\windows-setup.mjs" check', StageDir, Code);
-  Result := Code;
+  Result := -1;
+  Exe := StageDir + '\runtime\node.exe';
+  Params := '"' + StageDir + '\windows-setup.mjs" check';
+  try
+    if not Automatic and not WizardSilent then begin
+      if not ExecAndCaptureOutput(Exe, Params + ' interactive', StageDir,
+          SW_HIDE, ewWaitUntilTerminated, Code, Output) then Exit;
+      Result := Code;
+      if (Code <> 1) or (GetArrayLength(Output.StdOut) <> 1) then Exit;
+      if not RequestDesktopExit(Trim(Output.StdOut[0])) then Exit;
+      // Also wait for any package helpers to release their files.
+      Sleep(750);
+    end;
+    Ignored := RunSetupCaptured(Exe, Params, StageDir, Code);
+    Result := Code;
+  except
+    Result := -1;
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -182,11 +242,11 @@ begin
   Log('Tokenplan: Codex state=' + IntToStr(Code));
   if Code <> 0 then begin
     if Code = 1 then
-      Result := 'Codex Desktop запущен. Сохраните работу, полностью закройте Codex Desktop (включая окно чата) и повторите установку или обновление.'
+      Result := 'Codex ещё работает. Сохраните изменения и подтвердите выход, если Codex об этом попросил. Дождитесь окончания активных задач и повторите установку.'
     else if Code = 2 then
-      Result := 'Не удалось подтвердить установленный и закрытый Codex Desktop. Установите Codex Desktop для текущего пользователя Windows, полностью закройте его и повторите установку.'
+      Result := 'Установите Codex Desktop для текущего пользователя Windows и повторите установку.'
     else
-      Result := 'Не удалось проверить, закрыт ли Codex Desktop. Закройте его полностью и повторите установку.';
+      Result := 'Windows не удалось проверить состояние Codex Desktop. Настройки не изменены. Повторите установку или обратитесь в поддержку.';
     Exit;
   end;
   if not Upgrading then Exit;
@@ -267,6 +327,15 @@ var
   Code: Integer;
   Reason: String;
 begin
+  if (Step = ssDone) and Connected and not Automatic and not WizardSilent then begin
+    // A previous or partially written profile must never be launched.
+    Reason := RunSetupCaptured(NodePath(),
+      '"' + ExpandConstant('{app}\plugins\codex-desktop-tokenplan\dist\cli.js') + '" setup-launch',
+      ExpandConstant('{app}'), Code);
+    if Code <> 0 then
+      SuppressibleMsgBox('Токенплан установлен, но Codex не открылся. В меню «Пуск» выберите «Codex с Tokenplan».', mbError, MB_OK, IDOK);
+    Exit;
+  end;
   if Step <> ssPostInstall then Exit;
   if Upgrading then begin
     WizardForm.StatusLabel.Caption := 'Обновляем Tokenplan. Если потребуется вход, подтвердите его в браузере.';
@@ -283,7 +352,7 @@ begin
       else if Reason <> '' then
         FinishText := Reason
       else
-        FinishText := 'Обновление не завершено. Закройте Codex Desktop полностью и повторите установку.';
+        FinishText := 'Обновление не завершено. Повторите установку.';
       if not RegistryRestored then
         FinishText := Trim(FinishText + ' Не удалось вернуть прежний номер версии в списке приложений Windows.');
     end;
@@ -301,14 +370,14 @@ begin
       else if Reason <> '' then
         FinishText := Reason
       else
-        FinishText := 'Файлы установлены, но подключение не завершено. Проверьте вход, полностью закройте Codex Desktop и запустите тот же установщик Tokenplan.';
+        FinishText := 'Файлы установлены, но подключение не завершено. Проверьте вход и запустите тот же установщик Tokenplan.';
     end;
   end;
   if Connected and not Automatic then begin
     FinishHeading := 'Tokenplan установлен';
-    FinishText := 'Если вы вышли из Токенплана, нажмите «Активировать Токенплан» в Codex и подтвердите вход в браузере. После входа откройте новый чат и выберите модель с меткой Tokenplan.' + #13#10 + #13#10;
+    FinishText := 'Нажмите «Завершить», и мастер откроет Codex. В новом чате выберите модель с меткой Tokenplan.' + #13#10 + #13#10;
     if StartMenuEntry(False) then
-      FinishText := FinishText + 'Запускайте «Codex с Tokenplan» из меню «Пуск».'
+      FinishText := FinishText + 'В следующий раз выберите «Codex с Tokenplan» в меню «Пуск».'
     else
       FinishText := FinishText + 'Не удалось создать ярлык в меню «Пуск». Для повторного запуска панели обратитесь в поддержку.';
   end;

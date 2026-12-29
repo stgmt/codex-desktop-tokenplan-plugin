@@ -1480,6 +1480,15 @@ test("Desktop install adds only the provider table; uninstall removes only it", 
     assert.equal(config.model_catalog_json, undefined);
     assert.equal(config.hooks, undefined);
     assert.equal(config.model_providers.tokenplan.model_catalog_url, `${apiBase}/v1/codex/models`);
+    // Desktop writes this selection after "Gateway or custom provider" login.
+    // Replacing the installer must not send the user back to ChatGPT sign-in.
+    writeFileSync(path, 'web_search = "cached"\n' + readFileSync(path, "utf8")
+      .replace('model_provider = "original"', 'model_provider = "tokenplan"'));
+    const updated = await runCli(home, "install");
+    assert.equal(updated.code, 0, updated.stderr);
+    const reloaded = parseProfile(readFileSync(path, "utf8"));
+    assert.equal(reloaded.model_provider, "tokenplan");
+    assert.equal(reloaded.web_search, "cached");
     const removed = await runCli(home, "uninstall");
     assert.equal(removed.code, 0, removed.stderr);
     const after = parseProfile(readFileSync(path, "utf8")) as Record<string, any>;
