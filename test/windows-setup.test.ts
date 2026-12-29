@@ -691,3 +691,19 @@ test("Inno refuses installation and upgrade without Codex Desktop before modifyi
     } else assert.ok(!existsSync(app));
   }
 });
+
+
+// РИСК: CLI заменён ответом после проверки профиля, настоящий выход проверяется в session.test.ts.
+test("Windows removes a signed-out installation and restores the original profile", t => {
+  const ctx = fixture(t);
+  put(ctx.home, {
+    "tokenplan.config.toml": "managed",
+    "tokenplan.config.toml.bak": "original",
+    "tokenplan/signed-out": "tokenplan-signed-out-v1\n",
+  });
+  assert.equal(main(["uninstall"], options(ctx, ctx.root)), 0, ctx.calls.errors.join(";"));
+  assert.deepEqual(ctx.calls.configure, ["uninstall"]);
+  assert.equal(readFileSync(join(ctx.home, "tokenplan.config.toml"), "utf8"), "original");
+  assert.ok(!existsSync(join(ctx.home, "tokenplan/signed-out")));
+  assert.ok(!existsSync(ctx.marker));
+});

@@ -12,7 +12,7 @@ import pytest
 from playwright.sync_api import expect, sync_playwright
 from PyInstaller.archive.readers import CArchiveReader
 
-from codex_usage_hud import tokenplan_usage
+from codex_usage_hud import tokenplan_usage, tokenplan_auth
 from codex_usage_hud.platforms.codex_theme import CodexThemeSnapshot, _contrast_ratio
 from codex_usage_hud.renderer_catalog import renderer_hud_script_with_model_catalog
 from codex_usage_hud.renderer_payload_builder import _renderer_theme_payload
@@ -235,11 +235,13 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
             page.route("**/*", lambda route: route.fulfill(content_type="text/html", body=COMPOSER))
             page.goto("http://127.0.0.1/")
             page.add_style_tag(content=f"html {{ background: {THEMES[variant]['surface']}; color: {THEMES[variant]['ink']}; color-scheme: {variant} }}")
+            session = tokenplan_auth.TokenplanSession()
+            page.evaluate("() => {window.commands = []; window.codexUsageHudSettingsCommand = command => commands.push(JSON.parse(command))}")
             page.add_script_tag(content=script)
 
             def refresh():
                 domains = payload_domains({
-                    "tokenplan": tokenplan_usage.tokenplan_snapshot(),
+                    "tokenplan": session.snapshot(),
                     "theme": _renderer_theme_payload(theme),
                 })
                 assert key not in json.dumps(domains)
@@ -252,7 +254,13 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
             expect(panel).to_have_accessible_name("Осталось на неделю 74%, на месяц 61%")
             assert main.inner_text() == "week 74% · mo 61%"
             assert text_contrast(main) >= 4.5
-            expect(panel.locator("a, button, [href], [tabindex]")).to_have_count(0)
+            gear = panel.get_by_role("button", name="Настройки Токенплана")
+            expect(gear).to_be_visible()
+            gear.click(timeout=2000)
+            menu = panel.get_by_role("menu")
+            expect(menu).to_be_visible()
+            menu.get_by_text("Выйти из Токенплана").click(timeout=2000)
+            assert page.evaluate("commands.map(c => c.action)") == ["tokenplanLogout"]
             model = page.locator("#native-model")
             right = main.bounding_box()
             assert 0 < model.bounding_box()["x"] - (right["x"] + right["width"]) <= 20
@@ -265,13 +273,13 @@ def test_packaged_panel_shows_usage_and_clears_it_after_revocation(tmp_path, mon
                 main.click()
                 page.keyboard.press("Escape")
                 expect(panel).to_have_attribute("data-expanded", "false")
-                expect(panel.locator('[data-action="toggle"],button,.codex-usage-hud-expanded-shell')).to_have_count(0)
+                expect(panel.locator('[data-action="toggle"],.codex-usage-hud-expanded-shell')).to_have_count(0)
                 expect(editor).to_have_text("Черновик")
             for name, expected in [
                 ("second", "week 57% · mo 58%"), ("zero", "week 100% · mo 100%"),
                 ("first-charge", "week 99% · mo 99%"), ("low", "week 0% · mo <1%"),
                 ("empty", "week 0% · mo 0%"), ("inactive", "Активировать Токенплан"),
-                ("restored", "week 66% · mo 26%"), ("revoked", "week — · mo —"),
+                ("restored", "week 66% · mo 26%"), ("revoked", "Войти"),
             ]:
                 now += tokenplan_usage._CACHE_TTL_SECONDS + 1
                 refresh()
