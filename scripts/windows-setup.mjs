@@ -77,13 +77,25 @@ function parseJson(raw, message) {
   try { return JSON.parse(raw); } catch { throw Error(message); }
 }
 
+function isNewerRelease(candidate, previous) {
+  const release = /^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/;
+  if (!release.test(candidate) || !release.test(previous)) return false;
+  const parts = candidate.split('.').map(Number), old = previous.split('.').map(Number);
+  for (let i = 0; i < parts.length; i++) if (parts[i] !== old[i]) return parts[i] > old[i];
+  return false;
+}
+
 export function runSetup(argv = process.argv.slice(2), options = {}) {
   const env = options.env ?? process.env;
   const io = options.io ?? {};
   const stage = options.stageDir ?? SCRIPT_DIR;
   const action = argv[0];
-  const upgrade = action === 'upgrade';
-  if (!['install', 'upgrade', 'uninstall', 'check'].includes(action)) throw Error('Expected install or uninstall');
+  const upgrade = action === 'upgrade' || action === 'check-auto';
+  const automatic = argv[2] === 'auto';
+  if (!['install', 'upgrade', 'uninstall', 'check', 'check-auto'].includes(action)) throw Error('Expected install or uninstall');
+  if ((action === 'check-auto' && !automatic) || (automatic && (!upgrade || argv.length !== 5 || !isNewerRelease(argv[4], argv[3])))) {
+    throw Error('Требуется более новая стабильная версия Tokenplan.');
+  }
   const root = upgrade ? resolve(argv[1]) : stage;
   const marker = join(root, 'connected-profile.json');
   const home = resolve(env.CODEX_HOME ?? join(homedir(), '.codex'));
@@ -122,9 +134,9 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
 
   if (action === 'check') { inspectCodex(); return 0; }
 
-  let state;
+  let state, originalRecord;
   if (hasRecord) {
-    try { state = JSON.parse(readFileSync(marker, 'utf8')); }
+    try { originalRecord = readFileSync(marker, 'utf8'); state = JSON.parse(originalRecord); }
     catch { throw Error('Повреждена запись установки Tokenplan.'); }
     if (!state || typeof state !== 'object') throw Error('Повреждена запись установки Tokenplan.');
   } else {
@@ -132,6 +144,9 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
   }
   if (upgrade && !hasRecord) throw Error('Нет подключённой установки Tokenplan.');
   if (state.home !== home) throw new SetupFailure('Tokenplan настроен для другого профиля Codex. Настройки не изменены.', 'OTHER_PROFILE');
+  if (automatic && (state.phase !== 'active' || state.rollback !== undefined || state.cleanup !== undefined)) {
+    throw Error('Установка Tokenplan не завершена.');
+  }
   if (!PHASES.includes(state.phase) || !Array.isArray(state.files)) throw Error('Повреждена запись установки Tokenplan.');
   if (['rollback', 'applying'].includes(state.phase) && !upgrade) {
     throw new SetupFailure('Обновление Tokenplan не завершено. Закройте Codex Desktop полностью и повторно запустите тот же установщик.', 'RETRY_SAME');
@@ -145,6 +160,8 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
   const opts = { windowsHide: true, encoding: 'utf8', timeout: 60000 };
   const plugin = join(root, 'plugins', PLUGIN);
   const cli = join(plugin, 'dist', 'cli.js');
+  const installedHud = join(home, 'tokenplan', 'hud', 'codex-hud.exe');
+  const hudRelative = join('plugins', PLUGIN, 'dist', 'hud', 'codex-hud.exe');
   const retrySame = 'Подключение не завершено. Закройте Codex Desktop и повторно запустите тот же установщик Tokenplan.';
 
   function save(phase, files = state.files, cleanup = undefined, rollback = undefined) {
@@ -238,6 +255,28 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
     }
     return null;
   }
+
+  function verifyAutomaticSource() {
+    const invalid = 'Установка Tokenplan изменилась. Автоматическое обновление отменено.';
+    const record = lstatSync(marker);
+    if (!record.isFile() || record.nlink !== 1 || lstatSync(root).isSymbolicLink() ||
+        readFileSync(marker, 'utf8') !== originalRecord || pluginVersion(root) !== argv[3] || pluginVersion(stage) !== argv[4]) {
+      throw Error(invalid);
+    }
+    const prior = validateManifest(state.files);
+    for (const path of ['runtime/node.exe', 'windows-setup.mjs', '.agents/plugins/marketplace.json',
+      ...['.codex-plugin/plugin.json', 'dist/cli.js', 'dist/hud/codex-hud.exe', 'shim/codex.exe'].map(file => `plugins/${PLUGIN}/${file}`)]) {
+      if (!prior.has(join(...path.split('/')))) throw Error(invalid);
+    }
+    for (const file of prior.values()) if (currentHash(file.path) !== file.hash) throw Error(invalid);
+    if (!lstatSync(installedHud).isFile() || digest(installedHud) !== prior.get(hudRelative).hash ||
+        (env.TOKENPLAN_NO_SHIM !== '1' && lstatSync(join(home, 'tokenplan', 'shim', `codex-${argv[4]}.exe`), { throwIfNoEntry: false }))) {
+      throw Error(invalid);
+    }
+  }
+  if (automatic) verifyAutomaticSource();
+  if (action === 'check-auto') return 0;
+
   // Never recursively delete a journal path. Only our numbered, unchanged
   // copies belong to setup, even when resuming from another process.
   function discardCopies(backup, changes) {
@@ -329,13 +368,15 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
   };
   const rawConfigure = io.configure ?? ((name, info) => spawnSync(info.runtime, [info.cli, name], {
     stdio: 'inherit', windowsHide: true, env: { ...env, TOKENPLAN_SETUP_REPORT: '1', TOKENPLAN_REQUIRE_PROFILE: connected ? '1' : '0',
+      TOKENPLAN_SETUP_AUTO: info.automatic ? JSON.stringify(info.automatic) : '',
       TOKENPLAN_SETUP_INTERACTIVE: info.interactive ? '1' : '0',
       TOKENPLAN_RESUME_LOGIN: hasRecord && state.phase === 'connecting' && name === 'install' ? '1' : '0' },
   }).status);
-  function configure(name) {
+  function configure(name, auto) {
     let status;
     const interactive = name === 'install' && argv[2] === 'interactive';
-    try { status = rawConfigure(name, { runtime: join(root, 'runtime', 'node.exe'), cli, root, connected, interactive }); }
+    try { status = rawConfigure(name, { runtime: join(root, 'runtime', 'node.exe'), cli, root, connected, interactive,
+      ...(auto && { automatic: auto }) }); }
     catch { status = null; }
     if (name === 'install' && status === 21) throw new CatalogUnavailable('Нет доступных моделей Tokenplan.');
     if (status !== 0) throw Error(`Tokenplan: ${name === 'install' ? 'подключение' : 'удаление'} не завершено. ${retry}`);
@@ -470,6 +511,7 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
     }
     const previous = pluginVersion(root);
     if (!changes.length) {
+      if (automatic) throw Error('Версия Tokenplan уже изменилась.');
       try {
         register(version);
         configure('install');
@@ -489,7 +531,7 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
       dir: basename(backup), previousVersion: previous, needsRegister: false,
       changes: changes.map(({ path, oldHash, newHash }) => ({ path, oldHash, newHash })),
     };
-    let pending = false, beforeProfile;
+    let pending = false, beforeProfile, activation;
     const profile = join(home, 'tokenplan.config.toml');
     try {
       for (let index = 0; index < changes.length; index++) {
@@ -498,6 +540,10 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
         const saved = join(backup, String(index));
         copyFileSync(join(root, change.path), saved, fsConstants.COPYFILE_EXCL);
         if (digest(saved) !== change.oldHash) throw Error(`Не удалось сохранить резервную копию: ${change.path}`);
+      }
+      if (automatic) {
+        inspectCodex();
+        verifyAutomaticSource();
       }
       save('rollback', priorFiles, undefined, rollback);
       pending = true;
@@ -513,11 +559,27 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
           renameSync(temporary, destination);
         } finally { rmSync(temporary, { force: true }); }
       }
+      if (automatic) inspectCodex();
       save('rollback', priorFiles, undefined, { ...rollback, needsRegister: true });
       register(version);
       beforeProfile = hash(profile);
       save('applying', priorFiles, undefined, state.rollback);
-      configure('install');
+      if (automatic) {
+        inspectCodex();
+        const shim = join('plugins', PLUGIN, 'shim', 'codex.exe');
+        const hudChange = changes.findIndex(change => change.path === hudRelative);
+        const prior = validateManifest(priorFiles);
+        // Even a killed child may already have changed the picker or the HUD.
+        activation = {
+          previous, hudHash: prior.get(hudRelative).hash, shimHash: prior.get(shim).hash,
+          priorHud: hudChange === -1 ? join(root, hudRelative) : join(backup, String(hudChange)),
+        };
+        configure('install', activation);
+        inspectCodex();
+        // The CLI leaves TOML, credentials and catalog untouched. If this
+        // commit fails, restore the picker and HUD before the program files.
+        save('active', [...owned.values()]);
+      } else configure('install');
     } catch (error) {
       if (!pending) {
         discardCopies(backup, changes);
@@ -525,7 +587,17 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
       }
       // An interrupted CLI may not have run its own undo. Do not downgrade
       // the program under a profile that already points at the new version.
-      if (state.phase === 'applying' && hash(profile) !== beforeProfile) throw new SetupFailure(retrySame, 'RETRY_SAME');
+      if (!automatic && state.phase === 'applying' && hash(profile) !== beforeProfile) throw new SetupFailure(retrySame, 'RETRY_SAME');
+      if (activation) {
+        try {
+          configure('install', { ...activation, restore: true });
+          if (!lstatSync(installedHud).isFile() || digest(installedHud) !== activation.hudHash) throw Error();
+        } catch {
+          // Keep the new CLI, applying journal and all verified backups for
+          // a retry. Restoring just the package would strand the new picker.
+          throw new SetupFailure(retrySame, 'RETRY_SAME');
+        }
+      }
       try {
         if (state.phase === 'applying') save('rollback', priorFiles, undefined, state.rollback);
         recoverRollback();
@@ -539,7 +611,7 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
     }
     // The CLI has committed the new profile. Rolling back the package alone
     // would leave it pointing at a different version of the picker.
-    try { save('active', [...owned.values()]); } catch {
+    try { if (!automatic) save('active', [...owned.values()]); } catch {
       throw new SetupFailure('Не удалось записать результат обновления. Закройте Codex Desktop и повторно запустите тот же установщик Tokenplan.', 'RETRY_SAME');
     }
     discardCopies(backup, changes);

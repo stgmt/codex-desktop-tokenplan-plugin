@@ -86,6 +86,27 @@ for (const active of [false, true]) for (const failure of ["write", "startup"]) 
   });
 }
 
+test("automatic replacement stops an existing HUD and keeps Desktop closed even on rollback", async () => {
+  for (const fail of [true, false]) {
+    const calls: string[] = [];
+    const undo: Array<() => Promise<void>> = [];
+    const result = activateHud({
+      // РИСК: список вызовов проверяет порядок, реальные процессы не стартуют.
+      running: async () => true,
+      stop: async () => { calls.push("stop"); },
+      start: async () => { calls.push("start"); },
+      fingerprint: async () => "old",
+    }, async () => {
+      calls.push("replace");
+      if (fail) throw new Error("locked");
+    }, undo, "keep-closed");
+    if (fail) await assert.rejects(result, /locked/);
+    else await result;
+    for (const restore of undo.reverse()) await restore();
+    assert.deepEqual(calls, ["stop", "replace"]);
+  }
+});
+
 test("failed file restoration cannot restart the rejected binary", async () => {
   let running = true;
   let binary = "old";

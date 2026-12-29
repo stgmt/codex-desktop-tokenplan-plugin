@@ -17,7 +17,7 @@
 3. Сверьте SHA-256 с опубликованным для этого файла. Например, в PowerShell в папке загрузки:
 
    ```powershell
-   Get-FileHash .\Tokenplan-Codex-1.5.5-x64.exe -Algorithm SHA256
+   Get-FileHash .\Tokenplan-Codex-1.6.0-x64.exe -Algorithm SHA256
    ```
 
    Установщик не подписан сертификатом издателя. При несовпадении суммы или блокировке
@@ -52,6 +52,8 @@
 и подтвердите выход. Плагин останется в Codex. Подписка, вход в ChatGPT и вход
 на сайте сохранятся. Выход касается только подключения Токенплана на этом устройстве.
 
+В узкой строке надпись сокращается до **Активировать**. Если места мало, откройте меню шестерёнки.
+
 После выхода нажмите **Активировать Токенплан** или выберите **Войти в Токенплан**
 в меню шестерёнки. Проверьте аккаунт в браузере
 и подтвердите устройство. Если нужен другой аккаунт, смените его на сайте до подтверждения.
@@ -71,11 +73,17 @@ $app = Join-Path $env:LOCALAPPDATA 'Programs\TokenplanCodex'
 
 ## Обновление и удаление
 
-- **Обновление.** Полностью выйдите из Codex и запустите новый установщик для того же
-  пользователя и профиля. Удалять прежнюю версию не нужно. Действующее подключение
-  используется повторно. Если Tokenplan отклонит сохранённый ключ и при получении
-  моделей, и при проверке расхода, подтвердите повторное подключение в мастере,
-  затем вход на сайте. Плагин не устанавливает обновления автоматически.
+- **Переход с 1.5.5 и более ранних версий.** Один раз закройте Codex и установите
+  новую версию поверх старой для того же пользователя Windows. Удалять плагин не нужно.
+- **Автообновление.** При запуске через «Codex с Tokenplan» плагин в фоне проверяет
+  последний стабильный выпуск и загружает его, если он новее. Для установки полностью
+  закройте Codex, включая значок в области уведомлений. Плагин не закрывает чаты и
+  не запускает Codex после установки. Следующий запуск — через тот же ярлык.
+  Подключение устройства сохраняется. Если вы вышли, новый вход не начнётся сам.
+- Проверка обновления использует подпись описания выпуска и SHA-256 установщика.
+  Если сеть недоступна, подпись неверна или Codex снова открыт, установку пропускаем.
+  Следующая проверка пройдёт при запуске. Для ручной установки закройте Codex
+  и запустите скачанный файл. Если старый ключ отозван, мастер предложит новый вход.
 - **Вход или обновление прервались.** Закройте Codex и повторно запустите тот же установщик.
   Если мастер сообщает о незавершённом восстановлении, не удаляйте папку приложения
   или резервные копии. Если ошибка повторяется, сообщите поддержке текст ошибки и время.
@@ -290,3 +298,27 @@ Windows registry, Start menu and uninstaller using a known CLI directory in
 place of Desktop discovery. Neither test proves that the Windows wizard,
 sign-in or usage panel works in Desktop. Run the separate Windows 11 tests
 with the unmodified installer and verify the subscription and visible panel.
+
+## Publishing a stable Windows update
+
+Keep the installer and its signature in the same GitHub release. On the Windows
+release account, run the following command in PowerShell 7 with the SHA-256 of
+the reviewed installer.
+
+```powershell
+./scripts/sign-windows-update.ps1 -OutputDir $env:OUTPUT_DIR -ExpectedSha256 $env:VERIFIED_SHA256
+```
+
+Upload both the unchanged installer and `tokenplan-windows.json` before making
+the release the latest stable version. Check the published asset digests.
+The signature covers the Windows x64 product, version, byte count and SHA-256.
+The verification key is pinned in `src/update.ts`. The P-256 private key is
+protected by Windows DPAPI for the release account and stays outside the
+repository and CI. A key rotation needs a release trusted by the previous key
+or a manual installer update.
+
+The update worker writes its state to `%LOCALAPPDATA%\TokenplanCodex\updates\status.json`.
+Once the installer exits, `last-install.json` in the same folder records the
+versions and exit code. Check the installed version as well as that code.
+To skip automatic checks for a session, set `TOKENPLAN_NO_UPDATE_CHECK=1`
+in the environment before launching the plugin.

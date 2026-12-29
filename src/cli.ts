@@ -32,6 +32,8 @@ import {
 } from "./gateway.ts";
 import { applyDesktopProvider, applyProfile, checkDesktopProvider, desktopProviderToRestore, isManaged, parseProfile, PROVIDER, renderConfig, renderProfile, restoreDesktopConfig } from "./profile.ts";
 import { table } from "./table.ts";
+import { newerVersion } from "./update.ts";
+import { automaticUpdate } from "./windows-update.ts";
 import { VERSION } from "./version.ts";
 import { EmptyCatalogError } from "./models.ts";
 
@@ -337,7 +339,107 @@ function reportSetup(code: SetupNotice | DeviceLoginError["code"]) {
   if (process.env.TOKENPLAN_SETUP_REPORT === "1") console.error(`TOKENPLAN_SETUP=${code}`);
 }
 
+// An automatic update uses the existing provider and session verbatim. It
+// replaces only binaries owned by the previous installation, with no login,
+// network requests, prompt updates or launches of the Desktop application.
+async function updateDesktopBinaries(options: Options, raw: string): Promise<void> {
+  const { previous, hudHash, shimHash, priorHud, restore } = JSON.parse(raw);
+  if (process.platform !== "win32" || options.paste || process.env.TOKENPLAN_REQUIRE_PROFILE !== "1" ||
+      process.env.TOKENPLAN_SETUP_REPORT !== "1" || process.env.TOKENPLAN_SETUP_INTERACTIVE !== "0" ||
+      typeof previous !== "string" || !newerVersion(VERSION, previous) ||
+      ![hudHash, shimHash].every(value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value))) {
+    throw new Error("Не удалось проверить предыдущее подключение.");
+  }
+  const p = pathsFor(options.codexHome);
+  const hud = join(p.tokenplanDir, "hud", "codex-hud.exe");
+  const shimDir = join(p.tokenplanDir, "shim");
+  const oldPicker = join(shimDir, `codex-${previous}.exe`);
+  const newPicker = join(shimDir, `codex-${VERSION}.exe`);
+  const usePicker = process.env.TOKENPLAN_NO_SHIM !== "1";
+  const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+  const verified = async (path: string, ...expected: string[]) => {
+    const stat = await lstat(path);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("Установленный файл Tokenplan заменён.");
+    const data = await readFile(path);
+    if (!expected.includes(digest(data))) {
+      throw new Error("Установленные файлы Tokenplan изменились.");
+    }
+    return data;
+  };
+  const requireClosed = () => {
+    const root = resolve(SELF_CLI, "../../../..");
+    if (join(root, "plugins", "codex-desktop-tokenplan", "dist", "cli.js") !== SELF_CLI ||
+        spawnSync(process.execPath, [join(root, "windows-setup.mjs"), "check"], {
+          timeout: 125000, windowsHide: true, stdio: "ignore",
+        }).status !== 0) throw new Error("Не удалось подтвердить, что Codex закрыт.");
+  };
+  for (const dir of [p.tokenplanDir, dirname(hud), ...(usePicker ? [shimDir] : [])]) {
+    if (!(await lstat(dir)).isDirectory()) throw new Error("Не удалось проверить папку Tokenplan.");
+  }
+  const nextHud = await readFile(SELF_HUD);
+  if (nextHud.subarray(0, 2).toString() !== "MZ") throw new Error("Invalid bundled Tokenplan HUD");
+  const nextShim = usePicker ? await readFile(SELF_SHIM) : null;
+  if (restore) {
+    // The failed process may have stopped before or after either change.
+    // Validate each component independently and accept an already restored one.
+    const oldHud = await verified(priorHud, hudHash);
+    const currentHud = await verified(hud, hudHash, digest(nextHud));
+    if (nextShim) {
+      await verified(oldPicker, shimHash);
+      const current = pickerPath();
+      const staged = existsSync(newPicker);
+      if (staged) await verified(newPicker, digest(nextShim));
+      if (current === newPicker && staged) changePicker(newPicker, oldPicker);
+      if (pickerPath() !== oldPicker) throw new Error("Прежний путь выбора моделей не подтверждён.");
+      if (staged) await rm(newPicker);
+    }
+    if (!currentHud.equals(oldHud)) await writeAtomic(hud, oldHud);
+    await verified(hud, hudHash);
+    if (nextShim && (pickerPath() !== oldPicker || existsSync(newPicker))) throw new Error("Не удалось восстановить выбор моделей.");
+    return;
+  }
+  await verified(hud, hudHash);
+  if (nextShim) {
+    await verified(oldPicker, shimHash);
+    if (pickerPath() !== oldPicker || existsSync(newPicker)) throw new Error("Настройки выбора моделей изменились.");
+  }
+  const undo: Array<() => Promise<void>> = [];
+  try {
+    if (nextShim) {
+      await writeFile(newPicker, nextShim, { flag: "wx" });
+      undo.push(() => rm(newPicker));
+      undo.push(async () => { if (pickerPath() === newPicker) changePicker(newPicker, oldPicker); });
+      requireClosed();
+      changePicker(oldPicker, newPicker);
+    }
+    const deploy = async () => {
+      // The Windows bootloader can briefly hold the file after the daemon PID exits.
+      for (let attempt = 0; ; attempt++) {
+        await verified(hud, hudHash);
+        try { await writeAtomic(hud, nextHud); return; }
+        catch (error) {
+          if (attempt >= 20 || !["EPERM", "EBUSY", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+          await delay(250);
+        }
+      }
+    };
+    requireClosed();
+    if (process.env.TOKENPLAN_NO_HUD === "1") await deploy();
+    else await activateHud(hudProcess(hud, options.codexHome), deploy, undo, "keep-closed");
+  } catch (error) {
+    for (const restore of undo.reverse()) await restore();
+    throw error;
+  }
+}
+
 async function install(options: Options, config: GatewayConfig): Promise<void> {
+  const automatic = process.env.TOKENPLAN_SETUP_AUTO;
+  if (automatic && JSON.parse(automatic).restore === true) {
+    // Recovery only verifies binaries. A malformed profile may have caused
+    // the failure and must not prevent restoring an unchanged installation.
+    await updateDesktopBinaries(options, automatic);
+    return;
+  }
   const p = pathsFor(options.codexHome);
   const savedLogin = await readCredential(p.credential);
   const desktopBak = join(options.codexHome, "config.toml.bak-tokenplan");
@@ -358,6 +460,15 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
   }
   if (savedLogin && savedLogin.gateway_base !== config.gatewayBase) {
     throw new Error("Gateway changed. Disconnect the previous Tokenplan profile before changing servers.");
+  }
+  if (process.env.TOKENPLAN_SETUP_AUTO) {
+    const desktop = parseProfile(await readFile(join(options.codexHome, "config.toml"), "utf8"));
+    if (!existingText || !managed || savedLogin?.pending_profile_backup || existingText.includes("# tokenplan-pending-desktop:") ||
+        (!savedLogin && !disconnected) || !checkDesktopProvider(desktop, parseProfile(existingText), config.gatewayBase, "install")) {
+      throw new Error("Требуется завершённая установка Tokenplan.");
+    }
+    await updateDesktopBinaries(options, process.env.TOKENPLAN_SETUP_AUTO);
+    return;
   }
   if (disconnected && options.paste) throw new Error("Для входа в установленный профиль используйте login.");
   let loginResult: LoginResult | null = disconnected ? null : savedLogin && !options.paste
@@ -722,6 +833,11 @@ async function auth(options: Options): Promise<void> {
 }
 
 export async function main(argv: string[]): Promise<number> {
+  if (argv[0] === "auto-update") {
+    if (argv.length !== 1) return 2;
+    try { await automaticUpdate(SELF_CLI); return 0; }
+    catch { return 1; }
+  }
   let parsed: { command: string | undefined; options: Options };
   try {
     parsed = parseArgs(argv);

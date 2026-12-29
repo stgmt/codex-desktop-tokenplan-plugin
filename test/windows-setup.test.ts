@@ -50,7 +50,8 @@ type Io = {
   locateCodex: () => string;
   listProcesses: () => Array<{ name: string; path: string }>;
   runCodex: (args: string[]) => string;
-  configure: (action: string, info: { runtime: string; cli: string; root: string; connected: boolean; interactive: boolean }) => number | null;
+  configure: (action: string, info: { runtime: string; cli: string; root: string; connected: boolean; interactive: boolean;
+    automatic?: { previous: string; shimHash: string; hudHash: string; priorHud: string; restore?: boolean } }) => number | null;
   warn: (message: string) => void;
   error: (message: string) => void;
 };
@@ -78,6 +79,7 @@ function fixture(t: TestContext): Fixture {
   put(codexDir, { "app/resources/codex.exe": "fake-codex-cli" });
   const home = join(base, "home");
   mkdirSync(home);
+  put(home, { "tokenplan/hud/codex-hud.exe": "hud-binary" });
   const root = join(base, "app");
   const stage = join(base, "stage");
   const oldFiles = packageFiles("1.0.0", "old-cli");
@@ -133,6 +135,162 @@ function readMarker(ctx: Fixture) {
     };
   };
 }
+
+const automaticArgs = (ctx: Fixture, before = "1.0.0", after = "1.1.0", command = "upgrade") =>
+  [command, ctx.root, "auto", before, after];
+
+// РИСК: регистрация Codex и процесс настройки заменены двойниками. Проверяем
+// журнал, замену настоящих файлов и повторный запуск с тем же номером версии.
+test("automatic upgrade requires the exact active version and commits only once", t => {
+  const ctx = fixture(t);
+  const opts = options(ctx, ctx.stage);
+  const initial = readFileSync(ctx.marker);
+  assert.equal(main(automaticArgs(ctx, "1.0.0", "1.1.0", "check-auto"), opts), 0);
+  assert.deepEqual(readFileSync(ctx.marker), initial);
+  assert.deepEqual(ctx.calls.registrations, []);
+  let observed: Parameters<Io["configure"]>[1] | undefined;
+  ctx.io.configure = (_, info) => { observed = info; return 0; };
+  assert.equal(main(automaticArgs(ctx), opts), 0);
+  assert.equal(observed?.automatic?.previous, "1.0.0");
+  assert.equal(observed?.automatic?.hudHash, hashText("hud-binary"));
+  assert.equal(observed?.automatic?.shimHash, hashText("shim-binary"));
+  assert.equal(observed?.interactive, false);
+  assert.equal(observed?.connected, true);
+  assert.equal(readMarker(ctx).phase, "active");
+  assert.equal(readFileSync(ctx.cliFile, "utf8"), "new-cli");
+  const upgraded = readFileSync(ctx.marker);
+  assert.equal(main(automaticArgs(ctx), opts), 1);
+  assert.deepEqual(readFileSync(ctx.marker), upgraded);
+  assert.deepEqual(ctx.calls.registrations, ["1.1.0"]);
+});
+
+test("the 1.5.6 active journal permits the next stable minor release", t => {
+  const ctx = fixture(t);
+  const previous = packageFiles("1.5.6", "previous");
+  put(ctx.root, previous);
+  put(ctx.stage, packageFiles("1.6.0", "candidate"));
+  writeFileSync(ctx.marker, JSON.stringify({ home: ctx.home, phase: "active", files: manifest(ctx.root, previous) }));
+  const args = automaticArgs(ctx, "1.5.6", "1.6.0");
+  assert.equal(main(args, options(ctx, ctx.stage)), 0);
+  assert.equal(readMarker(ctx).phase, "active");
+  assert.deepEqual(ctx.calls.registrations, ["1.6.0"]);
+  assert.equal(readFileSync(ctx.cliFile, "utf8"), "candidate");
+});
+
+test("automatic upgrade rejects fresh install, interrupted journal, missing files, tampering, replay and downgrade", t => {
+  for (const reason of ["absent", "connecting", "rollback", "applying", "market", "files", "missing", "foreign",
+    "incomplete", "version", "package", "same", "older", "invalid", "oversize", "leading-zero"]) {
+    const ctx = fixture(t);
+    const record = readMarker(ctx);
+    let args = automaticArgs(ctx);
+    if (reason === "absent") unlinkSync(ctx.marker);
+    else if (reason === "missing") unlinkSync(ctx.cliFile);
+    else if (reason === "foreign") writeFileSync(ctx.cliFile, "other");
+    else if (reason === "incomplete") {
+      record.files = record.files.filter(file => file.path !== native(ctx.cliRel));
+      writeFileSync(ctx.marker, JSON.stringify(record));
+    } else if (reason === "version") args = automaticArgs(ctx, "1.0.9");
+    else if (reason === "package") args = automaticArgs(ctx, "1.0.0", "1.2.0");
+    else if (["same", "older", "invalid", "oversize", "leading-zero"].includes(reason)) {
+      const after = ({ same: "1.0.0", older: "0.9.9", invalid: "2.0.0-rc.1", oversize: "1000000.1.1", "leading-zero": "02.0.0" } as Record<string, string>)[reason]!;
+      put(ctx.stage, packageFiles(after, "other"));
+      args = automaticArgs(ctx, "1.0.0", after);
+    } else writeFileSync(ctx.marker, JSON.stringify({ ...record, phase: reason }));
+    const prior = existsSync(ctx.marker) ? readFileSync(ctx.marker) : null;
+    const cli = existsSync(ctx.cliFile) ? readFileSync(ctx.cliFile) : null;
+    assert.equal(main(args, options(ctx, ctx.stage)), 1, reason);
+    assert.deepEqual(ctx.calls.configure, []);
+    assert.deepEqual(ctx.calls.registrations, []);
+    assert.deepEqual(existsSync(ctx.marker) ? readFileSync(ctx.marker) : null, prior);
+    assert.deepEqual(existsSync(ctx.cliFile) ? readFileSync(ctx.cliFile) : null, cli);
+  }
+});
+
+test("automatic upgrade rechecks Desktop after staging and registration and restores the original package", t => {
+  for (const openedAt of [1, 2, 3, 4]) {
+    const ctx = fixture(t);
+    let checks = 0;
+    ctx.io.listProcesses = () => ++checks === openedAt ? [{ name: "Codex", path: join(ctx.codexDir, "Codex.exe") }] : [];
+    assert.equal(main(automaticArgs(ctx), options(ctx, ctx.stage)), 1);
+    assert.equal(readFileSync(ctx.cliFile, "utf8"), "old-cli");
+    assert.equal(readMarker(ctx).phase, "active");
+    assert.deepEqual(ctx.calls.registrations, openedAt === 4 ? ["1.1.0", "1.0.0"] : []);
+    assert.deepEqual(ctx.calls.configure, []);
+    assert.equal(existsSync(join(ctx.root, PLUGIN_REL, "dist/release.txt")), false);
+  }
+});
+
+// РИСК: переключение панели происходит на файле временного профиля.
+// Прерывание процесса и открытие Desktop задаются на границе configure.
+for (const cause of ["child interrupted", "Desktop opened", "restore interrupted", "unverified restore"]) {
+  test(`automatic upgrade verifies local activation after ${cause}`, t => {
+    const ctx = fixture(t);
+    const installed = join(ctx.home, "tokenplan", "hud", "codex-hud.exe");
+    put(ctx.stage, { [`${PLUGIN_REL}/dist/hud/codex-hud.exe`]: "new-hud" });
+    const phases: string[] = [];
+    let running = false;
+    ctx.io.listProcesses = () => running ? [{ name: "Codex", path: join(ctx.codexDir, "Codex.exe") }] : [];
+    ctx.io.configure = (_, info) => {
+      const auto = info.automatic;
+      if (!auto) return 1;
+      if (auto.restore) {
+        phases.push("restore");
+        if (cause === "restore interrupted") return null;
+        if (cause !== "unverified restore") writeFileSync(installed, readFileSync(auto.priorHud));
+        return 0;
+      }
+      phases.push("activate");
+      writeFileSync(installed, "new-hud");
+      running = cause === "Desktop opened";
+      return running ? 0 : null;
+    };
+    const opts = options(ctx, ctx.stage);
+    assert.equal(main(automaticArgs(ctx), opts), 1);
+    assert.deepEqual(phases, ["activate", "restore"]);
+    const state = readMarker(ctx);
+    if (cause === "child interrupted" || cause === "Desktop opened") {
+      assert.equal(state.phase, "active");
+      assert.equal(readFileSync(installed, "utf8"), "hud-binary");
+      assert.equal(readFileSync(ctx.cliFile, "utf8"), "old-cli");
+      assert.match(ctx.calls.errors[0]!, /^TOKENPLAN_STATE=RESTORED$/m);
+      assert.deepEqual(ctx.calls.registrations, ["1.1.0", "1.0.0"]);
+    } else {
+      assert.equal(state.phase, "applying");
+      assert.equal(readFileSync(ctx.cliFile, "utf8"), "new-cli");
+      assert.ok(existsSync(join(ctx.root, state.rollback!.dir)));
+      assert.match(ctx.calls.errors[0]!, /^TOKENPLAN_SETUP=RETRY_SAME$/m);
+      assert.doesNotMatch(ctx.calls.errors[0]!, /TOKENPLAN_STATE=RESTORED/);
+      assert.equal(main(automaticArgs(ctx), opts), 1);
+      ctx.io.configure = () => 0;
+      assert.equal(main(["upgrade", ctx.root], opts), 0);
+      assert.equal(readMarker(ctx).phase, "active");
+      assert.equal(existsSync(join(ctx.root, state.rollback!.dir)), false);
+    }
+  });
+}
+
+test("automatic upgrade rolls back package and native binaries without interactive setup on journal failure", t => {
+  const ctx = fixture(t);
+  put(ctx.stage, { [`${PLUGIN_REL}/dist/hud/codex-hud.exe`]: "candidate-hud" });
+  const held = join(ctx.base, "active.json");
+  const phases: boolean[] = [];
+  ctx.io.configure = (_, info) => {
+    const auto = info.automatic;
+    if (!auto || info.interactive || readFileSync(auto.priorHud, "utf8") !== "hud-binary") return 1;
+    phases.push(Boolean(auto.restore));
+    // РИСК: временная блокировка журнала до отката имитируется каталогом.
+    if (!auto.restore) { renameSync(ctx.marker, held); mkdirSync(ctx.marker); }
+    else { rmdirSync(ctx.marker); renameSync(held, ctx.marker); }
+    return 0;
+  };
+  assert.equal(main(automaticArgs(ctx), options(ctx, ctx.stage)), 1);
+  assert.deepEqual(phases, [false, true]);
+  assert.equal(readFileSync(ctx.cliFile, "utf8"), "old-cli");
+  assert.equal(readFileSync(join(ctx.root, PLUGIN_REL, "dist/hud/codex-hud.exe"), "utf8"), "hud-binary");
+  assert.equal(readMarker(ctx).phase, "active");
+  assert.deepEqual(ctx.calls.registrations, ["1.1.0", "1.0.0"]);
+  assert.match(ctx.calls.errors[0]!, /^TOKENPLAN_STATE=RESTORED$/m);
+});
 
 function makePending(ctx: Fixture) {
   const backupName = ".rollback-fixture";
