@@ -139,6 +139,16 @@ test('desktop config gains only the provider table and keeps the native default'
   assert.equal(cleaned.model, 'gpt-x');
 });
 
+test("manual update preserves the Desktop choice only for the managed server catalog", () => {
+  const selected = { ...applyDesktopProvider({}, options), model_provider: "tokenplan" };
+  assert.equal(applyDesktopProvider(selected, options, true).model_provider, "tokenplan");
+  assert.equal(applyDesktopProvider(selected, options).model_provider, undefined);
+  const old = { ...selected, model_catalog_json: options.catalogPath };
+  assert.equal(applyDesktopProvider(old, options, true).model_provider, undefined);
+  const native = { ...selected, model_provider: "openai", web_search: "live" };
+  assert.deepEqual(applyDesktopProvider(native, options, true), native);
+});
+
 test('desktop install migrates away the old global takeover and our hook', () => {
   const oldInstall = {
     model: 'gpt-x',

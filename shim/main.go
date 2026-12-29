@@ -509,12 +509,101 @@ func (q *threadLookup) waitTimeout() time.Duration {
 	return defaultThreadLookupTimeout
 }
 
+func (q *threadLookup) read(method string, params map[string]any, send func([]byte) error) (json.RawMessage, string) {
+	id := lookupPrefix + rand.Text()
+	request, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": id, "method": method,
+		"params": params,
+	})
+	replyCh := make(chan json.RawMessage, 1)
+	q.mu.Lock()
+	q.id, q.reply = id, replyCh
+	q.mu.Unlock()
+	clear := func() {
+		q.mu.Lock()
+		if q.id == id {
+			q.id, q.reply = "", nil
+		}
+		q.mu.Unlock()
+	}
+	if send(append(request, '\n')) != nil {
+		clear()
+		return nil, method + " request failed"
+	}
+	timer := time.NewTimer(q.waitTimeout())
+	defer timer.Stop()
+	var data json.RawMessage
+	select {
+	case data = <-replyCh:
+	case <-timer.C:
+		clear()
+		return nil, method + " timed out"
+	}
+	var response struct {
+		Result json.RawMessage `json:"result"`
+		Error  *struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(data, &response) != nil {
+		return nil, "invalid " + method + " response"
+	}
+	if response.Error != nil {
+		return nil, fmt.Sprintf("%s failed (%d)", method, response.Error.Code)
+	}
+	return response.Result, ""
+}
+
+// After "Gateway or custom provider" login the active provider can be omitted
+// from thread/start and its catalog may already be native to app-server. Ask
+// Codex for the effective configuration of this cwd, including project layers.
+// Do not use the installed plugin, the model name or a previous chat as proof.
+func (q *threadLookup) newThread(line []byte, msg rpcMessage, send func([]byte) error) []byte {
+	var p struct {
+		Cwd                  *string
+		Model, ModelProvider string
+		Config               struct {
+			ModelProvider string `json:"model_provider"`
+		}
+	}
+	if len(msg.ID) == 0 || len(msg.Params) == 0 || string(msg.Params) == "null" || json.Unmarshal(msg.Params, &p) != nil ||
+		p.ModelProvider != "" || p.Config.ModelProvider != "" || (p.Model != "" && q.catalog != nil && q.catalog.isAdded(p.Model)) {
+		return line
+	}
+	data, reason := q.read("config/read", map[string]any{"cwd": p.Cwd, "includeLayers": false}, send)
+	var result struct {
+		Config struct {
+			Provider string `json:"model_provider"`
+		}
+	}
+	if reason != "" || json.Unmarshal(data, &result) != nil || result.Config.Provider != tokenplanProviderID {
+		return line
+	}
+	// Leave selection to app-server. A start without a model must not be
+	// forced through the picker's explicit model and effort validation.
+	params, err := fieldObject(msg.Params)
+	if err != nil {
+		return line
+	}
+	cfg, err := fieldObject(params["config"])
+	if err != nil {
+		return line
+	}
+	return writeThreadSettings(line, params, cfg)
+}
+
 func (q *threadLookup) resolve(line []byte, send func([]byte) error) (forward, reply []byte) {
-	if !bytes.Contains(line, []byte("thread/resume")) && !bytes.Contains(line, []byte("thread/fork")) {
+	if !bytes.Contains(line, []byte("thread/start")) && !bytes.Contains(line, []byte("thread/resume")) && !bytes.Contains(line, []byte("thread/fork")) {
 		return line, nil
 	}
 	var msg rpcMessage
-	if json.Unmarshal(line, &msg) != nil || (msg.Method != "thread/resume" && msg.Method != "thread/fork") {
+	if json.Unmarshal(line, &msg) != nil {
+		return line, nil
+	}
+	if msg.Method == "thread/start" {
+		return q.newThread(line, msg, send), nil
+	}
+	if msg.Method != "thread/resume" && msg.Method != "thread/fork" {
 		return line, nil
 	}
 	var p struct {
@@ -534,55 +623,18 @@ func (q *threadLookup) resolve(line []byte, send func([]byte) error) (forward, r
 			return line, nil
 		}
 	}
-	id := lookupPrefix + rand.Text()
-	request, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0", "id": id, "method": "thread/read",
-		"params": map[string]any{"threadId": p.ThreadID, "includeTurns": false},
-	})
-	replyCh := make(chan json.RawMessage, 1)
-	q.mu.Lock()
-	q.id, q.reply = id, replyCh
-	q.mu.Unlock()
-	clear := func() {
-		q.mu.Lock()
-		if q.id == id {
-			q.id, q.reply = "", nil
-		}
-		q.mu.Unlock()
-	}
 	fail := func(reason string) ([]byte, []byte) {
 		return nil, rpcErrorLine(msg.ID, rpcLookupErrorCode,
 			"cannot safely forward "+msg.Method+": "+reason)
 	}
-	if send(append(request, '\n')) != nil {
-		clear()
-		return fail("thread/read request failed")
-	}
-	timer := time.NewTimer(q.waitTimeout())
-	defer timer.Stop()
-	var data json.RawMessage
-	select {
-	case data = <-replyCh:
-	case <-timer.C:
-		clear()
-		return fail("thread/read timed out")
-	}
-	var response struct {
-		Result json.RawMessage `json:"result"`
-		Error  *struct {
-			Code int `json:"code"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(data, &response) != nil {
-		return fail("invalid thread/read response")
-	}
-	if response.Error != nil {
-		return fail(fmt.Sprintf("thread/read failed (%d)", response.Error.Code))
+	resultData, reason := q.read("thread/read", map[string]any{"threadId": p.ThreadID, "includeTurns": false}, send)
+	if reason != "" {
+		return fail(reason)
 	}
 	var result struct {
 		Thread struct{ ID, ModelProvider, Model, Path, ReasoningEffort string }
 	}
-	if json.Unmarshal(response.Result, &result) != nil || result.Thread.ID == "" {
+	if json.Unmarshal(resultData, &result) != nil || result.Thread.ID == "" {
 		return fail("invalid thread/read result")
 	}
 	if result.Thread.ID != p.ThreadID {
@@ -729,10 +781,6 @@ func configureThread(line []byte, raw json.RawMessage, catalog *catalogSource) [
 	if !owned || (provider == tokenplanProviderID && (cfg["model_provider"] == nil || override == tokenplanProviderID) && string(cfg["web_search"]) == `"disabled"`) {
 		return line
 	}
-	var envelope map[string]json.RawMessage
-	if json.Unmarshal(line, &envelope) != nil || envelope == nil {
-		return line
-	}
 	if cfg == nil {
 		cfg = make(map[string]json.RawMessage)
 	}
@@ -740,6 +788,14 @@ func configureThread(line []byte, raw json.RawMessage, catalog *catalogSource) [
 	params["modelProvider"] = pb
 	if _, ok := cfg["model_provider"]; ok {
 		cfg["model_provider"] = pb
+	}
+	return writeThreadSettings(line, params, cfg)
+}
+
+func writeThreadSettings(line []byte, params, cfg rawFields) []byte {
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal(line, &envelope) != nil || envelope == nil {
+		return line
 	}
 	cfg["web_search"] = json.RawMessage(`"disabled"`)
 	params["config"], _ = json.Marshal(cfg)

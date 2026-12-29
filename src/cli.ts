@@ -18,6 +18,7 @@ import { runDoctor } from "./doctor.ts";
 import {
   deviceStart,
   DeviceLoginError,
+  DeviceRevokeError,
   DeviceKeyDenied,
   fetchModels,
   fetchUsage,
@@ -174,9 +175,20 @@ function hudProcess(exe: string, home: string) {
     return isHudRunning(pid, exe, windowsCommand);
   }
   async function stop() {
-    if (!await running()) return;
-    const result = spawnSync(exe, ["--stop"], {timeout:30000, windowsHide:true, env});
-    if (result.status !== 0 || await running()) throw new Error("Не удалось остановить панель Tokenplan.");
+    if (await running()) {
+      const result = spawnSync(exe, ["--stop"], {timeout:30000, windowsHide:true, env});
+      if (result.status !== 0) throw new Error("Не удалось остановить панель Tokenplan.");
+    }
+    // The recorded process can exit before the one-file loader releases the
+    // same executable. Wait only for this installation, never stop by name.
+    const path = exe.replaceAll("'", "''");
+    windowsCommand(`$until = [DateTime]::UtcNow.AddSeconds(12)
+      while (Get-Process -Name codex-hud -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq '${path}' }) {
+        if ([DateTime]::UtcNow -ge $until) { throw 'Panel still running' }
+        Start-Sleep -Milliseconds 250
+      }
+      exit 0`);
+    if (await running()) throw new Error("Не удалось остановить панель Tokenplan.");
   }
   async function start() {
     const ticket = randomBytes(16).toString("hex");
@@ -576,7 +588,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
         await replace(desktopBak, () => writeFile(desktopBak, desktopText, {flag: "wx", mode: 0o600}));
       }
     }
-    await replace(desktopPath, () => writeAtomic(desktopPath, renderConfig(applyDesktopProvider(desktopExisting, profileOptions))));
+    await replace(desktopPath, () => writeAtomic(desktopPath, renderConfig(applyDesktopProvider(desktopExisting, profileOptions, managed))));
     if (staged !== profileText) await writeAtomic(p.profile, profileText);
 
     if (process.platform !== "win32") {
@@ -617,8 +629,11 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
         await deploy();
         console.log(`${hudDest}: Tokenplan HUD pill installed (start skipped, TOKENPLAN_NO_HUD=1)`);
       } else {
-        await activateHud(hudProcess(hudDest, options.codexHome), deploy, undo);
-        console.log(`${hudDest}: Tokenplan HUD pill installed; process running, visibility in Codex not verified`);
+        // Inno must first commit the installation journal and finish its UI.
+        // Direct CLI installs keep the existing immediate launch behavior.
+        const deferred = process.env.TOKENPLAN_SETUP_REPORT === "1";
+        await activateHud(hudProcess(hudDest, options.codexHome), deploy, undo, deferred ? "keep-closed" : "start");
+        console.log(`${hudDest}: Tokenplan HUD pill installed`);
       }
     }
 
@@ -833,6 +848,21 @@ async function auth(options: Options): Promise<void> {
 }
 
 export async function main(argv: string[]): Promise<number> {
+  if (argv[0] === "setup-launch") {
+    if (argv.length !== 1 || process.platform !== "win32") return 2;
+    if (process.env.TOKENPLAN_NO_HUD === "1") return 0;
+    try {
+      const home = resolve(codexHomeOf());
+      const journal = join(dirname(SELF_CLI), "../../..", "connected-profile.json");
+      const state = JSON.parse(await readFile(journal, "utf8"));
+      if (state.home !== home || state.phase !== "active" || state.rollback || state.cleanup) return 1;
+      const dest = join(pathsFor(home).tokenplanDir, "hud", "codex-hud.exe");
+      if (!(await lstat(dest)).isFile() || !(await readFile(dest)).equals(await readFile(SELF_HUD))) return 1;
+      const panel = hudProcess(dest, home);
+      if (!await panel.running()) await panel.start();
+      return 0;
+    } catch { return 1; }
+  }
   if (argv[0] === "auto-update") {
     if (argv.length !== 1) return 2;
     try { await automaticUpdate(SELF_CLI); return 0; }
@@ -882,6 +912,11 @@ export async function main(argv: string[]): Promise<number> {
       if (error instanceof DeviceLoginError && ["LOGIN_DENIED", "LOGIN_EXPIRED"].includes(error.code)) {
         console.error("Вход отменён или срок действия кода истёк.");
         return 4;
+      }
+      if (command === "logout" && process.env.TOKENPLAN_EXPECT_CREDENTIAL_SHA256) {
+        // The HUD consumes only exit codes. Never forward a path, key or body.
+        if (error instanceof DeviceRevokeError) return error.kind === "transport" ? 6 : 7;
+        if (["EBUSY", "EPERM", "EACCES"].includes((error as NodeJS.ErrnoException)?.code ?? "")) return 8;
       }
       // Transport, TOML and JSON exceptions may contain a private link or key.
       console.error(command === "login" ? "Не удалось войти в Tokenplan. Повторите вход." :

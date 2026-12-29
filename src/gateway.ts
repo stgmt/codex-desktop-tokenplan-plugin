@@ -261,15 +261,40 @@ export async function usageRejectsKey(apiBase: string, apiKey: string): Promise<
   return tokenDenied(check.status, await deviceReply(check));
 }
 
+// A disconnected socket is different from a rejection or an invalid URL.
+// Only known transport failures are eligible for a retry by the same device.
+export class DeviceRevokeError extends Error {
+  readonly kind: "transport" | "busy";
+  constructor(kind: "transport" | "busy", status?: number) {
+    super(status === undefined ? "revoke failed (network)" : `revoke failed (HTTP ${status})`);
+    this.kind = kind;
+  }
+}
+
 export async function revokeDevice(
   apiBase: string, apiKey: string, tokenId: string, options: { confirmInactive?: boolean } = {},
 ): Promise<"revoked" | "inactive"> {
   const base = trimSlash(apiBase);
   const headers = { authorization: `Bearer ${apiKey}`, "user-agent": USER_AGENT, accept: "application/json" };
-  const res = await fetchWithTimeout(`${base}/api/client/devices/${encodeURIComponent(tokenId)}`, {
-    method: "DELETE", headers,
-  }, 15_000);
-  const reply = await deviceReply(res);
+  let res: Response;
+  let reply: DeviceReply | null;
+  try {
+    res = await fetchWithTimeout(`${base}/api/client/devices/${encodeURIComponent(tokenId)}`, {
+      method: "DELETE", headers,
+    }, 15_000);
+    if ([429, 500, 502, 503, 504].includes(res.status)) {
+      await res.body?.cancel().catch(() => {});
+      throw new DeviceRevokeError("busy", res.status);
+    }
+    reply = await deviceReply(res);
+  } catch (error) {
+    const cause = error instanceof Error ? error.cause as NodeJS.ErrnoException | undefined : undefined;
+    if ((error instanceof Error && error.name === "TimeoutError") ||
+        ["UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN"].includes(cause?.code ?? "")) {
+      throw new DeviceRevokeError("transport");
+    }
+    throw error;
+  }
   if (res.status === 200 && reply?.revoked === true) return "revoked";
   if (options.confirmInactive && tokenDenied(res.status, reply) && await usageRejectsKey(base, apiKey)) return "inactive";
   throw new Error(`revoke failed (HTTP ${res.status})`);

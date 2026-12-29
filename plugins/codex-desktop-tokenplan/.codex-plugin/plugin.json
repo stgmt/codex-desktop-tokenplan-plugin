@@ -1,6 +1,6 @@
 {
   "name": "codex-desktop-tokenplan",
-  "version": "1.6.4",
+  "version": "1.7.0",
   "description": "Подключает модели Tokenplan к Codex Desktop на Windows и показывает остаток подписки на неделю и месяц.",
   "homepage": "https://tokenplan.aipomogator.ru/",
   "interface": {

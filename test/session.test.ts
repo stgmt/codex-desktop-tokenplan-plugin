@@ -40,7 +40,7 @@ async function fixture(t: TestContext, paste = false) {
   writeFileSync(desktop, original);
   const state = {
     issued: 0, denied: false, failModels: false, usageDenied: false, rejectRevoke: false,
-    inactive: false, onDelete: () => {}, onModels: (): void | Promise<void> => {}, expiry: false,
+    inactive: false, disconnect: false, revokeStatus: 0, onDelete: () => {}, onModels: (): void | Promise<void> => {}, expiry: false,
     events: [] as string[], revoke: [] as string[],
   };
   let base = "";
@@ -75,6 +75,8 @@ async function fixture(t: TestContext, paste = false) {
     if (action.startsWith("DELETE /api/client/devices/")) {
       state.onDelete();
       state.revoke.push(req.url + " " + req.headers.authorization);
+      if (state.disconnect) return res.destroy();
+      if (state.revokeStatus) return reply({ error: "private-message" }, state.revokeStatus);
       if (state.rejectRevoke) return reply({ revoked: false, error: "private-message" });
       if (state.inactive) return reply(invalid, 401);
       return reply({ revoked: true });
@@ -244,6 +246,27 @@ test("parallel processes cannot replace, revoke or refresh the same session duri
   assert.equal(f.state.issued, 2);
   assert.deepEqual(f.state.revoke, ["/api/client/devices/1 Bearer session-key-1"]);
   assert.equal(await f.run("logout"), 0);
+});
+
+test("HUD logout distinguishes a broken connection from server or profile refusal without losing the device", async t => {
+  const f = await fixture(t);
+  const selector = { TOKENPLAN_EXPECT_CREDENTIAL_SHA256: digest(f.key) };
+  const snapshot = [f.key, f.catalog].map(digest);
+  f.state.disconnect = true;
+  assert.equal(await f.run("logout", selector), 6);
+  f.state.disconnect = false;
+  for (const status of [429, 503]) {
+    f.state.revokeStatus = status;
+    assert.equal(await f.run("logout", selector), 7);
+  }
+  assert.equal(await f.run("logout"), 1);
+  f.state.revokeStatus = 403;
+  assert.equal(await f.run("logout", selector), 1);
+  assert.deepEqual([f.key, f.catalog].map(digest), snapshot);
+  assert.equal(existsSync(f.marker), false);
+  f.state.revokeStatus = 0;
+  assert.equal(await f.run("logout", selector), 0);
+  assert.equal(existsSync(f.key), false);
 });
 
 test("logout keeps retry data on an unconfirmed response, inactive device reports local-only exit", async t => {

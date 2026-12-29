@@ -394,3 +394,84 @@ func TestNativeAndForeignRequestsAreUntouched(t *testing.T) {
 		}
 	}
 }
+
+func TestImplicitProviderUsesEffectiveProjectConfig(t *testing.T) {
+	// Same model in two projects: the current app-server selection is authoritative.
+	var q threadLookup
+	for _, provider := range []string{"tokenplan", "openai", "other", "", "tokenplan"} {
+		line := []byte(`{"id":17,"method":"thread/start","params":{"model":"shared","modelProvider":null,"cwd":"/work","config":{"web_search":"live","future":"keep"}}}`)
+		seen := 0
+		out, failure := q.resolve(line, func(request []byte) error {
+			seen++
+			var msg rpcMessage
+			if json.Unmarshal(request, &msg) != nil || msg.Method != "config/read" {
+				t.Fatal("unexpected method")
+			}
+			var params struct {
+				Cwd           string
+				IncludeLayers *bool
+			}
+			if json.Unmarshal(msg.Params, &params) != nil || params.Cwd != "/work" || params.IncludeLayers == nil || *params.IncludeLayers {
+				t.Fatal("missing project scope")
+			}
+			res := fmt.Sprintf(`{"id":%s,"result":{"config":{"model_provider":%q,"extra":"private-test-field"}}}`, msg.ID, provider)
+			if !q.consume([]byte(res)) {
+				t.Fatal("internal configuration leaked")
+			}
+			return nil
+		})
+		if failure != nil || seen != 1 {
+			t.Fatalf("unexpected lookup count %d", seen)
+		}
+		if provider != "tokenplan" {
+			if !bytes.Equal(out, line) {
+				t.Fatalf("rewrote %q", provider)
+			}
+			continue
+		}
+		if !bytes.Contains(out, []byte(`"web_search":"disabled"`)) || !bytes.Contains(out, []byte(`"future":"keep"`)) || !bytes.Contains(out, []byte(`"modelProvider":null`)) || bytes.Contains(out, []byte("private-test-field")) {
+			t.Fatal("did not preserve per-thread isolation")
+		}
+	}
+}
+
+func TestImplicitSearchLeavesUnresolvedAndExplicitChoicesAlone(t *testing.T) {
+	q := threadLookup{timeout: 20 * time.Millisecond, catalog: &catalogSource{added: map[string]bool{"added": true}}}
+	for _, params := range []string{
+		`{"modelProvider":"openai","model":"native"}`, `{"modelProvider":"tokenplan","model":"shared"}`,
+		`{"model":"added"}`, `{"model":"native","config":{"model_provider":"other"}}`, `{"config":false}`,
+	} {
+		line := []byte(`{"id":"client","method":"thread/start","params":` + params + "}")
+		out, fail := q.resolve(line, func([]byte) error { t.Fatal("unexpected nested request"); return nil })
+		if fail != nil || !bytes.Equal(line, out) {
+			t.Fatal("changed explicit routing before model selection")
+		}
+	}
+	start := []byte(`{"id":4,"method":"thread/start","params":{"web_search":"live"}}`)
+	for _, response := range []string{"timeout", "send error", `"error":{"code":-32601,"message":"private-config"}`, `"result":{"config":null}`, `"result":{"config":{"model_provider":17}}`} {
+		var id json.RawMessage
+		out, fail := q.resolve(start, func(raw []byte) error {
+			var msg rpcMessage
+			if json.Unmarshal(raw, &msg) != nil {
+				t.Fatal("invalid lookup")
+			}
+			id = msg.ID
+			if response == "timeout" {
+				return nil
+			}
+			if response == "send error" {
+				return fmt.Errorf("unavailable")
+			}
+			if !q.consume([]byte(fmt.Sprintf(`{"id":%s,%s}`, id, response))) {
+				t.Fatal("leaked internal error")
+			}
+			return nil
+		})
+		if !bytes.Equal(out, start) || fail != nil || id == nil {
+			t.Fatal("changed an unverified provider")
+		}
+		if !q.consume([]byte(fmt.Sprintf(`{"id":%s,"result":{"config":{"model_provider":"tokenplan"}}}`, id))) {
+			t.Fatal("late config response escaped")
+		}
+	}
+}

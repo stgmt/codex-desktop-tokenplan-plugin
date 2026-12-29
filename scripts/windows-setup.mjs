@@ -14,6 +14,7 @@ const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 
 class CatalogUnavailable extends Error {}
 class CodexRunning extends Error {}
+class CodexMissing extends Error {}
 class SetupFailure extends Error {
   constructor(message, code, previous) {
     super(message);
@@ -55,19 +56,55 @@ function defaultLocateCodex(env) {
   }
 }
 // Only matching package processes leave PowerShell; unrelated process data stays local.
-function defaultListProcesses(env, packageRoot) {
-  const command = [
-    '[Console]::OutputEncoding=[Text.Encoding]::UTF8;',
-    "$root = [IO.Path]::GetFullPath($env:TOKENPLAN_CODEX_PACKAGE_ROOT).TrimEnd([char]92) + [char]92;",
-    'Get-Process | ForEach-Object { try { $p = $_.Path; if ($p -and $p.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { $_.ProcessName + [char]9 + $_.SessionId + [char]9 + $p } } catch {} }',
-  ].join(' ');
+function defaultListProcesses(env, packageRoot, interactive) {
+  // The main process and Chromium helpers share an executable. A windowless
+  // tray instance still needs a quit request, so don't filter by window title.
+  const command = String.raw`
+    $ErrorActionPreference = 'Stop'
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    $root = [IO.Path]::GetFullPath($env:TOKENPLAN_CODEX_PACKAGE_ROOT).TrimEnd([char]92) + [char]92
+    $desktop = @(($root + 'app\ChatGPT.exe'), ($root + 'app\Codex.exe'))
+    $session = (Get-Process -Id $PID).SessionId
+    $apps = $null
+    foreach ($process in Get-Process) {
+      try { $path = $process.Path } catch { continue }
+      if (!$path -or !$path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { continue }
+      $identity = ''
+      if ($env:TOKENPLAN_INTERACTIVE_CHECK -eq '1' -and $process.SessionId -eq $session -and $path -in $desktop) {
+        $created = $process.StartTime.ToFileTimeUtc()
+        if ($null -eq $apps) {
+          $apps = @{}
+          $filter = "SessionId=$session AND (Name='ChatGPT.exe' OR Name='Codex.exe')"
+          Get-CimInstance Win32_Process -Filter $filter | ForEach-Object { $apps[[int]$_.ProcessId] = $_ }
+        }
+        $app = $apps[$process.Id]
+        if ($app -and $app.ExecutablePath -eq $path -and $app.CommandLine -and $app.CommandLine -notmatch '(^|\s)"?--type\b') {
+          $owner = Invoke-CimMethod -InputObject $app -MethodName GetOwnerSid
+          if ($owner.ReturnValue -eq 0 -and $owner.Sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
+            $identity = [string]$process.Id + [char]9 + $created
+          }
+        }
+      }
+      $process.ProcessName + [char]9 + $process.SessionId + [char]9 + $path + [char]9 + $identity
+    }
+  `;
   let output;
-  try { output = ps(env, command, { TOKENPLAN_CODEX_PACKAGE_ROOT: packageRoot }); }
+  try { output = ps(env, command, { TOKENPLAN_CODEX_PACKAGE_ROOT: packageRoot, TOKENPLAN_INTERACTIVE_CHECK: interactive ? '1' : '0' }); }
   catch { throw Error('Не удалось проверить запущенные приложения Codex Desktop. Закройте Codex Desktop полностью и повторите установку или обновление.'); }
   return output.split(/\r?\n/).flatMap(line => {
-    const [name, session, path] = line.split('\t');
-    return name && path ? [{ name, sessionId: Number.parseInt(session, 10), path }] : [];
+    const [name, session, path, pid, created] = line.split('\t');
+    return name && path ? [{ name, sessionId: Number(session), path, desktopPid: Number(pid), created }] : [];
   });
+}
+
+function desktopIdentity(dir, processes) {
+  const paths = ['ChatGPT.exe', 'Codex.exe'].map(name => join(dir, 'app', name).toLowerCase());
+  const targets = processes.filter(p => p?.sessionId > 0 && paths.includes(p.path?.toLowerCase()) &&
+    Number.isInteger(p.desktopPid) && p.desktopPid > 0 && p.desktopPid <= 0x7fffffff && /^[1-9]\d{0,17}$/.test(p.created));
+  if (targets.length !== 1) return null;
+  const [{ desktopPid, created }] = targets;
+  const stamp = BigInt(created);
+  return [desktopPid, BigInt.asIntN(32, stamp), stamp >> 32n].join(':');
 }
 function safeMessage(error) {
   const text = error instanceof Error && typeof error.message === 'string' ? error.message : '';
@@ -115,17 +152,22 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
     dir = typeof codex === 'string' ? codex.trim() : '';
     const bin = dir ? join(dir, 'app/resources/codex.exe') : '';
     if (!bin || !existsSync(bin)) {
-      fail('Установите Codex Desktop для текущего пользователя Windows и повторите установку.');
+      if (required) throw new CodexMissing('Установите Codex Desktop для текущего пользователя Windows и повторите установку.');
       return { bin: null };
     }
+    const interactive = action === 'check' && argv.length === 2 && argv[1] === 'interactive';
     let processes;
-    try { processes = io.listProcesses ? io.listProcesses(dir) : defaultListProcesses(env, dir); }
+    try { processes = io.listProcesses ? io.listProcesses(dir) : defaultListProcesses(env, dir, interactive); }
     catch {
       fail('Не удалось проверить запущенные приложения Codex Desktop. Закройте Codex Desktop полностью и повторите установку или обновление.');
       return { bin: null };
     }
     const running = matchingCodexProcesses(dir, processes);
     if (running.length) {
+      if (interactive) {
+        const target = desktopIdentity(dir, processes);
+        if (target) (io.desktopTarget ?? console.log)(target);
+      }
       const label = action === 'uninstall' ? 'удаление' : action === 'install' ? 'установку' : action === 'upgrade' ? 'обновление' : 'установку или обновление';
       throw new CodexRunning(`Codex Desktop запущен (${running.join(', ')}). Сохраните работу, полностью закройте Codex Desktop и повторите ${label}.`);
     }
@@ -402,6 +444,8 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
 
   let market;
   if (action !== 'uninstall' || state.phase !== 'files') {
+    // Codex CLI requires an existing CODEX_HOME, even to list marketplaces.
+    if (action === 'install' && !hasRecord) mkdirSync(home, { recursive: true });
     const raw = run('marketplace', 'list', '--json');
     const listed = parseJson(raw, `Codex Desktop вернул неожиданный список источников плагинов. ${retry}`);
     if (!listed || !Array.isArray(listed.marketplaces)) throw Error(`Codex Desktop вернул неожиданный список источников плагинов. ${retry}`);
@@ -666,7 +710,7 @@ export function main(argv = process.argv.slice(2), options = {}) {
   const io = options.io ?? {};
   if (argv[0] === 'check') {
     try { runSetup(argv, options); return 0; }
-    catch (error) { return error instanceof CodexRunning ? 1 : 2; }
+    catch (error) { return error instanceof CodexRunning ? 1 : error instanceof CodexMissing ? 2 : 3; }
   }
   try {
     runSetup(argv, options);

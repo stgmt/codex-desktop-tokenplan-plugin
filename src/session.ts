@@ -3,6 +3,7 @@ import { lstat, open, readFile, realpath, rm, writeFile } from "node:fs/promises
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { parseCredential, pathsFor, writeAtomic, writeCredential, type Paths } from "./credential.ts";
 import {
@@ -108,9 +109,20 @@ export async function changeSession(
       await checkCurrent();
       if (!(await localFile(p.signedOut))) await writeFile(p.signedOut, SIGNED_OUT, { flag: "wx", mode: 0o600 });
     }
-    await checkCurrent();
-    await rm(p.catalog, { force: true });
-    if (saved) await rm(p.credential);
+    // A Windows reader can briefly keep a handle open. Retry only the local
+    // cleanup, under the same lock, and never unlink a replacement login.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await checkCurrent();
+        await rm(p.catalog, { force: true });
+        if (saved) await rm(p.credential);
+        break;
+      } catch (error) {
+        if (process.platform !== "win32" || attempt >= 4 ||
+            !["EBUSY", "EPERM"].includes((error as NodeJS.ErrnoException)?.code ?? "")) throw error;
+        await delay(100 * (attempt + 1));
+      }
+    }
     console.log(confirmed ? "Вы вышли из Tokenplan." :
       "Локальный выход выполнен. Отзыв ключа не подтверждён. Проверьте устройства в личном кабинете.");
     return confirmed ? 0 : 5;
