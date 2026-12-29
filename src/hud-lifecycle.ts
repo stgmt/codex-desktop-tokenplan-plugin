@@ -17,7 +17,14 @@ export interface HudProcess {
   fingerprint(): Promise<string>;
 }
 
-export async function activateHud(process: HudProcess, replace: () => Promise<void>, undo: Array<() => Promise<void>>) {
+export async function activateHud(process: HudProcess, replace: () => Promise<void>, undo: Array<() => Promise<void>>,
+                                  launch: "start" | "keep-closed" = "start") {
+  if (launch === "keep-closed") {
+    // The launcher opens Codex as well as the panel. Do not start it on rollback either.
+    await process.stop();
+    await replace();
+    return;
+  }
   if (await process.running()) {
     const previous = await process.fingerprint();
     // Restart last, after restoring the old executable, picker and credentials.

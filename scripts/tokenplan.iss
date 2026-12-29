@@ -15,6 +15,7 @@ OutputBaseFilename=Tokenplan-Codex-{#PluginVersion}-x64
 Compression=lzma2/fast
 CloseApplications=no
 RestartApplications=no
+SetupMutex=Tokenplan.CodexDesktop.Install
 WizardStyle=modern
 DisableWelcomePage=no
 [Languages]
@@ -34,8 +35,36 @@ Source: "..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion; Check: InitialCopy
 const UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Tokenplan.CodexDesktop_is1';
 // Inno recreates its uninstall key on every upgrade, including failed ones.
 const ShortcutKey = 'Software\Tokenplan.CodexDesktop';
-var Connected, Upgrading, CatalogUnavailable, RegistryRestored: Boolean;
-    Stage, PriorVersion, FinishHeading, FinishText: String;
+var Connected, Upgrading, CatalogUnavailable, RegistryRestored, Automatic: Boolean;
+    Stage, PriorVersion, FinishHeading, FinishText, ExpectedVersion: String;
+
+function InitializeSetup(): Boolean;
+var
+  I, J: Integer;
+  Arg: String;
+  Hidden: Boolean;
+begin
+  Result := False;
+  Hidden := False;
+  for I := 1 to ParamCount do begin
+    Arg := ParamStr(I);
+    if CompareText(Arg, '/VERYSILENT') = 0 then Hidden := True;
+    if CompareText(Copy(Arg, 1, 7), '/TPAUTO') = 0 then begin
+      if Automatic or (Copy(Arg, 8, 1) <> '=') then Exit;
+      Automatic := True;
+      ExpectedVersion := Copy(Arg, 9, Length(Arg));
+      if (Length(ExpectedVersion) = 0) or (Length(ExpectedVersion) > 40) then Exit;
+      for J := 1 to Length(ExpectedVersion) do
+        if Pos(Copy(ExpectedVersion, J, 1), '0123456789.') = 0 then Exit;
+    end;
+  end;
+  Result := (not Automatic) or Hidden;
+end;
+
+function AutoParams(): String;
+begin
+  Result := ' auto ' + ExpectedVersion + ' {#PluginVersion}';
+end;
 
 function InitialCopy(): Boolean;
 begin
@@ -138,10 +167,15 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
+  Location, Ignored: String;
 begin
   Result := '';
   NeedsRestart := False;
   Upgrading := FileExists(ExpandConstant('{app}\connected-profile.json'));
+  if Automatic and not Upgrading then begin
+    Result := 'Для автоматического обновления нужна действующая установка Tokenplan.';
+    Exit;
+  end;
   ExtractTemporaryFiles('{app}\*');
   Stage := ExpandConstant('{tmp}\') + '{app}';
   Code := CodexState(Stage);
@@ -160,6 +194,15 @@ begin
     Result := 'Не найдена регистрация установленной версии Tokenplan. Восстановите прежнюю версию установщиком Tokenplan или обратитесь в поддержку.';
     Exit;
   end;
+  if Automatic then begin
+    Result := 'Установка Tokenplan изменилась. Автоматическое обновление отменено.';
+    if PriorVersion <> ExpectedVersion then Exit;
+    if not RegQueryStringValue(HKCU, UninstallKey, 'InstallLocation', Location) then Exit;
+    if CompareText(AddBackslash(Location), AddBackslash(ExpandConstant('{app}'))) <> 0 then Exit;
+    Ignored := RunSetupCaptured(Stage + '\runtime\node.exe',
+      '"' + Stage + '\windows-setup.mjs" check-auto "' + ExpandConstant('{app}') + '"' + AutoParams(), Stage, Code);
+    if Code = 0 then Result := '';
+  end;
 end;
 
 function NodePath(): String;
@@ -169,7 +212,8 @@ end;
 
 function LoginMode(): String;
 begin
-  if WizardSilent then Result := '' else Result := ' interactive';
+  if Automatic then Result := AutoParams()
+  else if WizardSilent then Result := '' else Result := ' interactive';
 end;
 
 function GetCustomSetupExitCode(): Integer;
@@ -260,7 +304,7 @@ begin
         FinishText := 'Файлы установлены, но подключение не завершено. Проверьте вход, полностью закройте Codex Desktop и запустите тот же установщик Tokenplan.';
     end;
   end;
-  if Connected then begin
+  if Connected and not Automatic then begin
     FinishHeading := 'Tokenplan установлен';
     FinishText := 'Если вы вышли из Токенплана, нажмите «Активировать Токенплан» в Codex и подтвердите вход в браузере. После входа откройте новый чат и выберите модель с меткой Tokenplan.' + #13#10 + #13#10;
     if StartMenuEntry(False) then

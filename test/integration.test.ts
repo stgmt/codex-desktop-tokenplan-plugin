@@ -474,6 +474,11 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
     child.once("exit", resolve);
   });
   const foreign = join(home, "tokenplan", "user-data.txt");
+  const autoSetup = (from: string) => exec(setup, ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", `/DIR=${app}`, `/TPAUTO=${from}`]);
+  assert.equal(await autoSetup("1.5.6"), 7, "an automatic update must not perform an initial installation");
+  assert.equal(existsSync(app), false);
+  assert.equal(existsSync(menuPath), false);
+  assert.equal(ps(`Test-Path -LiteralPath '${uninstallKey}'`), "False");
   const profile = join(home, "tokenplan.config.toml");
   mkdirSync(join(home, "tokenplan"));
   writeFileSync(foreign, "keep me");
@@ -647,6 +652,50 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   const providers = current.model_providers as Record<string, {auth: {command: string}}>;
   assert.equal(providers.tokenplan?.auth.command, runtime);
   assert.ok(existsSync(runtime));
+  // РИСК: прежний релиз воспроизводим файлами в изолированной установке CI.
+  // Сам установщик, журнал, регистрация, ярлык и CLI настоящие.
+  const autoCycle = async (loggedOut: boolean) => {
+    const from = original.version === "1.5.6" ? "1.5.5" : "1.5.6";
+    const key = join(home, "tokenplan", "credential.json");
+    const signedOut = join(home, "tokenplan", "signed-out");
+    const saved = [profile, config, loggedOut ? signedOut : key].map(path => ({ path, bytes: readFileSync(path) }));
+    const before = seenPaths.length;
+    const link = shortcutDigest();
+    const prior = JSON.parse(readFileSync(marker, "utf8"));
+    const previousCli = readFileSync(cli, "utf8") + "\n// automatic update fixture\n";
+    writeFileSync(cli, previousCli);
+    writeFileSync(manifest, JSON.stringify({ ...original, version: from }));
+    for (const record of prior.files) {
+      record.hash = createHash("sha256").update(readFileSync(join(app, record.path))).digest("hex");
+    }
+    writeFileSync(marker, JSON.stringify(prior));
+    ps(`Set-ItemProperty -LiteralPath '${uninstallKey}' -Name DisplayVersion -Value '${from}'`);
+    if (!loggedOut) {
+      assert.equal(await autoSetup("1.5.4"), 7);
+      assert.equal(displayVersion(), from);
+      const currentHud = readFileSync(hudTarget);
+      writeFileSync(hudTarget, "unexpected-file");
+      try {
+        assert.equal(await autoSetup(from), 20);
+        assert.equal(displayVersion(), from);
+        assert.equal(JSON.parse(readFileSync(manifest, "utf8")).version, from);
+        assert.equal(readFileSync(cli, "utf8") === previousCli, true);
+        assert.equal(readFileSync(hudTarget, "utf8"), "unexpected-file");
+      } finally { writeFileSync(hudTarget, currentHud); }
+    }
+    assert.equal(await autoSetup(from), 0);
+    assert.equal(await autoSetup(from), 7, "a second installer must not reapply the same version");
+    assert.equal(JSON.parse(readFileSync(manifest, "utf8")).version, original.version);
+    assert.equal(JSON.parse(readFileSync(marker, "utf8")).phase, "active");
+    assert.equal(displayVersion(), original.version);
+    assert.equal(shortcutDigest(), link);
+    assert.equal(receipt(), link);
+    assert.deepEqual(menuItem(), firstItem);
+    assert.equal(seenPaths.length, before, "automatic upgrade attempted an account or catalog request");
+    for (const { path, bytes } of saved) assert.ok(readFileSync(path).equals(bytes), "automatic upgrade changed the session or Codex configuration");
+    assert.equal(existsSync(key), !loggedOut);
+  };
+  await autoCycle(false);
   // РИСК: новый файл следующего выпуска добавлен в копию пакета, не в исходный журнал Inno.
   const stage = join(home, "candidate");
   for (const file of ["plugins", "windows-setup.mjs"]) cpSync(join(app, file), join(stage, file), {recursive:true});
@@ -768,6 +817,8 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   // Only modify the disposable shortcut created by this run.
   assert.equal(await exec(setup), 0);
   assert.equal(receipt(), shortcutDigest());
+  assert.equal(await exec(runtime, [cli, "logout"]), 0);
+  await autoCycle(true);
   const edited = Buffer.from("test: user replaced the shortcut");
   writeFileSync(menuPath, edited);
   try {
@@ -821,6 +872,52 @@ test("Windows delivery: install, reinstall, refresh and remove the packaged Toke
     assert.match(readFileSync(config, "utf8"), /native-model/);
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Windows automatic install updates the stopped HUD without network or changes to auth, profile or catalog", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const home = mkdtempSync(join(tmpdir(), "tp-automatic-binaries-"));
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }));
+  const run = (args: string[], env: Record<string, string> = {}) => runCliEnv(home, args, env);
+  const hud = join(home, "tokenplan", "hud", "codex-hud.exe");
+  const session = join(home, "tokenplan", "credential.json");
+  const marker = join(home, "tokenplan", "signed-out");
+  const catalog = join(home, "tokenplan", "models.json");
+  const profile = join(home, "tokenplan.config.toml");
+  const desktop = join(home, "config.toml");
+  const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+  assert.equal((await run(["install"])).code, 0);
+  const updated = sha(hud);
+  // РИСК: предыдущий файл панели и сообщение мастера имитируются локально.
+  // Реальные процессы не запускаются, системная настройка выбора моделей не меняется.
+  const priorHud = join(home, "prior");
+  writeFileSync(priorHud, "MZ-prior-hud");
+  const install = (restore = false) => run(["install"], {
+    TOKENPLAN_SETUP_REPORT: "1", TOKENPLAN_REQUIRE_PROFILE: "1", TOKENPLAN_SETUP_INTERACTIVE: "0",
+    TOKENPLAN_SETUP_AUTO: JSON.stringify({ previous: "1.0.0", priorHud, hudHash: sha(priorHud), shimHash: "0".repeat(64), restore }),
+  });
+  for (const disconnected of [false, true]) {
+    if (disconnected) {
+      assert.equal((await run(["logout"])).code, 0);
+      assert.equal(existsSync(session), false);
+    }
+    const stable = [profile, desktop, ...(disconnected ? [marker] : [session, catalog])];
+    const original = stable.map(sha);
+    const calls = seenPaths.length;
+    writeFileSync(hud, "foreign");
+    assert.equal((await install()).code, 1);
+    assert.equal(readFileSync(hud, "utf8"), "foreign");
+    cpSync(priorHud, hud);
+    assert.equal((await install()).code, 0);
+    assert.equal(sha(hud), updated);
+    assert.equal((await install(true)).code, 0);
+    assert.equal(sha(hud), sha(priorHud));
+    assert.deepEqual(stable.map(sha), original);
+    assert.equal(existsSync(session), !disconnected);
+    assert.equal(existsSync(catalog), !disconnected);
+    assert.equal(seenPaths.length, calls);
   }
 });
 
