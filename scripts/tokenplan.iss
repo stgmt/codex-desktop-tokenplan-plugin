@@ -21,7 +21,7 @@ DisableWelcomePage=no
 [Languages]
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 [Messages]
-WelcomeLabel2=Сохраните работу в Codex. Мастер сам закроет приложение на время установки и откроет его с Токенпланом.%n%nПри первом подключении сверьте код и подтвердите вход в браузере. При обновлении вход сохранится.%n%nПанель остатка использует локальное подключение к Codex Desktop в режиме отладки.
+WelcomeLabel2=Сохраните работу в Codex. Мастер сам закроет приложение на время установки и откроет его с Токенпланом.%n%nПри первом подключении сверьте код и подтвердите вход в браузере. При обновлении вход сохранится.%n%nПосле установки открывайте Codex как обычно. Панель Токенплана появится автоматически.
 ConfirmUninstall=Закройте Codex Desktop и подключитесь к интернету. Мастер отключит это устройство от Tokenplan и удалит плагин и панель остатка. Подписка и другие устройства сохранятся.%n%nПродолжить удаление?
 [Files]
 Source: "{#NodeBinary}"; DestDir: "{app}\runtime"; DestName: "node.exe"; Flags: ignoreversion; Check: InitialCopy
@@ -281,59 +281,28 @@ begin
   if Connected then Result := 0 else if CatalogUnavailable then Result := 21 else Result := 20;
 end;
 
-// Create the per-user entry only after a successful connection. A shortcut
-// created by someone else, or retargeted later, is not ours to overwrite.
-function StartMenuEntry(Remove: Boolean): Boolean;
+// Older installers recorded the exact bytes they wrote. Never resolve a
+// shortcut or delete a user replacement, even if it points to the same HUD.
+procedure RemovePreviousShortcut();
 var
-  Home, Target, Link, Digest, Current: String;
-  Existing: Boolean;
+  Link, Digest: String;
 begin
-  Result := False;
-  Home := GetEnv('CODEX_HOME');
-  if Home = '' then Home := AddBackslash(GetEnv('USERPROFILE')) + '.codex';
-  Target := ExpandFileName(AddBackslash(Home) + 'tokenplan\hud\codex-hud.exe');
-  Link := ExpandConstant('{userprograms}\Codex с Tokenplan.lnk');
-  Existing := FileExists(Link);
-  if (Remove or Automatic) and not Existing then Exit;
-  if not Remove and not FileExists(Target) then begin
-    Log('Tokenplan: Start menu HUD executable missing');
-    Exit;
-  end;
   try
-    if Existing then begin
-      // The target may be gone by the time an interrupted uninstall resumes.
-      // Never resolve a dangling link or adopt an untracked user shortcut.
-      if not RegQueryStringValue(HKCU, ShortcutKey, 'TokenplanShortcutSHA256', Digest) then Exit;
-      if CompareText(Digest, GetSHA256OfFile(Link)) <> 0 then Exit;
-      if Remove then begin
-        Result := DeleteFile(Link);
-        Exit;
-      end;
-      // Upgrade only our original shortcut, once. Leave user replacements
-      // and shortcuts removed by the user alone during automatic updates.
-      if RegQueryStringValue(HKCU, ShortcutKey, 'TokenplanDesktopShortcutSHA256', Current)
-        and (CompareText(Digest, Current) = 0) then begin
-        Result := True;
-        Exit;
+    if RegQueryStringValue(HKCU, ShortcutKey, 'TokenplanShortcutSHA256', Digest) then begin
+      Link := ExpandConstant('{userprograms}\Codex с Tokenplan.lnk');
+      if FileExists(Link) and (Length(Digest) = 64) then begin
+        if CompareText(Digest, GetSHA256OfFile(Link)) = 0 then
+          if not DeleteFile(Link) then begin
+            Log('Tokenplan: previous shortcut is locked, keep its receipt for retry');
+            Exit;
+          end;
       end;
     end;
-    if not Remove then begin
-      if not ForceDirectories(ExtractFileDir(Link)) then begin
-        Log('Tokenplan: Start menu Programs folder unavailable');
-        Exit;
-      end;
-      CreateShellLink(Link, 'Открыть Codex Desktop с панелью остатка Tokenplan',
-        Target, '--daemon --open-desktop', ExtractFileDir(Target), '', 0, SW_SHOWNORMAL);
-      if not FileExists(Link) then Exit;
-      Digest := GetSHA256OfFile(Link);
-      Result := RegWriteStringValue(HKCU, ShortcutKey, 'TokenplanShortcutSHA256', Digest);
-      if Result then
-        RegWriteStringValue(HKCU, ShortcutKey, 'TokenplanDesktopShortcutSHA256', Digest)
-      else if not Existing and (CompareText(Digest, GetSHA256OfFile(Link)) = 0) then
-        DeleteFile(Link);
-    end;
+    RegDeleteValue(HKCU, ShortcutKey, 'TokenplanShortcutSHA256');
+    RegDeleteValue(HKCU, ShortcutKey, 'TokenplanDesktopShortcutSHA256');
+    RegDeleteKeyIfEmpty(HKCU, ShortcutKey);
   except
-    Log('Tokenplan: Start menu shortcut unavailable');
+    Log('Tokenplan: cannot verify previous shortcut, leave it in place');
   end;
 end;
 
@@ -348,7 +317,7 @@ begin
       '"' + ExpandConstant('{app}\plugins\codex-desktop-tokenplan\dist\cli.js') + '" setup-launch',
       ExpandConstant('{app}'), Code);
     if Code <> 0 then
-      SuppressibleMsgBox('Токенплан установлен, но Codex не открылся. В меню «Пуск» выберите «Codex с Tokenplan».', mbError, MB_OK, IDOK);
+      SuppressibleMsgBox('Токенплан установлен, но Codex не открылся. Откройте Codex как обычно.', mbError, MB_OK, IDOK);
     Exit;
   end;
   if Step <> ssPostInstall then Exit;
@@ -388,14 +357,11 @@ begin
         FinishText := 'Файлы установлены, но подключение не завершено. Проверьте вход и запустите тот же установщик Tokenplan.';
     end;
   end;
-  if Connected and Automatic then StartMenuEntry(False);
+  if Connected then RemovePreviousShortcut();
   if Connected and not Automatic then begin
     FinishHeading := 'Tokenplan установлен';
-    FinishText := 'Нажмите «Завершить», и мастер откроет Codex. В новом чате выберите модель с меткой Tokenplan.' + #13#10 + #13#10;
-    if StartMenuEntry(False) then
-      FinishText := FinishText + 'В следующий раз выберите «Codex с Tokenplan» в меню «Пуск».'
-    else
-      FinishText := FinishText + 'Не удалось создать ярлык в меню «Пуск». Для повторного запуска панели обратитесь в поддержку.';
+    FinishText := 'Нажмите «Завершить», и мастер откроет Codex. В новом чате выберите модель с меткой Tokenplan.' + #13#10 + #13#10 +
+      'В следующий раз открывайте Codex как обычно.';
   end;
 end;
 
@@ -423,8 +389,5 @@ begin
   end;
   if Reason <> '' then
     SuppressibleMsgBox(Reason, mbInformation, MB_OK, IDOK);
-  StartMenuEntry(True);
-  RegDeleteValue(HKCU, ShortcutKey, 'TokenplanShortcutSHA256');
-  RegDeleteValue(HKCU, ShortcutKey, 'TokenplanDesktopShortcutSHA256');
-  RegDeleteKeyIfEmpty(HKCU, ShortcutKey);
+  RemovePreviousShortcut();
 end;

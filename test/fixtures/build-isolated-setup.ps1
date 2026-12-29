@@ -11,7 +11,7 @@ $license = (Resolve-Path -LiteralPath $NodeLicense).Path
 $out = (New-Item -ItemType Directory -Path $OutputDir).FullName
 $inputs = Join-Path $out 'inputs'
 
-# РИСК: отдельная регистрация Windows и ярлык не проверяют обновление
+# РИСК: отдельная регистрация Windows и тестовый путь прежнего ярлыка не проверяют обновление
 # установленной RC. Проверка AppX и все файлы плагина остаются штатными.
 foreach ($item in @(
   'scripts/build-windows.ps1', 'scripts/windows-setup.mjs', 'package.json',
@@ -33,6 +33,7 @@ $changes = [ordered]@{
   'UninstallDisplayName=Tokenplan для Codex Desktop' = 'UninstallDisplayName=Tokenplan Codex Isolated Test'
   'DefaultDirName={localappdata}\Programs\TokenplanCodex' = 'DefaultDirName={localappdata}\Programs\TokenplanCodexIsolatedTest'
   '{userprograms}\Codex с Tokenplan.lnk' = '{userprograms}\Codex с Tokenplan (тест).lnk'
+  'function InitializeSetup(): Boolean;' = 'function CheckSetupParameters(): Boolean;'
   'OutputBaseFilename=Tokenplan-Codex-{#PluginVersion}-x64' = 'OutputBaseFilename=tokenplan-isolated-test-only'
 }
 foreach ($original in $changes.Keys) {
@@ -57,7 +58,7 @@ end;
 
 function InitializeSetup(): Boolean;
 begin
-  Result := IsTestProfile() and (CompareText(GetEnv('TOKENPLAN_VM_ISOLATED_SHA256'),
+  Result := CheckSetupParameters() and IsTestProfile() and (CompareText(GetEnv('TOKENPLAN_VM_ISOLATED_SHA256'),
     GetSHA256OfFile(ExpandConstant('{srcexe}'))) = 0);
 end;
 

@@ -256,7 +256,7 @@ function toCodexCatalog(payload) {
 }
 
 // src/version.ts
-var VERSION = "1.7.1";
+var VERSION = "1.8.2";
 
 // src/gateway.ts
 var DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
@@ -2298,7 +2298,7 @@ function hudProcess(exe, home) {
     let child;
     try {
       const current = hudEnvironment(process.env, home, pickerPath());
-      child = spawn2(exe, ["--daemon"], {
+      child = spawn2(exe, ["--daemon", "--native-panel"], {
         detached: true,
         stdio: "ignore",
         windowsHide: true,

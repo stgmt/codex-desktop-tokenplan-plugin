@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { runWindowsInstaller } from "../src/windows-update.ts";
 import { createHash } from "node:crypto";
-import { realpathSync, symlinkSync, rmdirSync } from "node:fs";
+import { symlinkSync, rmdirSync } from "node:fs";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -431,7 +431,7 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
 }, async (t) => {
   const setup = process.env.TOKENPLAN_VM_SETUP!;
   // РИСК: в ВМ с уже установленным RC используем отдельный AppId, каталог
-  // и ярлык. Этот сценарий не проверяет замену установленной RC на месте.
+  // и тестовый путь прежнего ярлыка. Существующую RC не заменяем.
   const sha = process.env.TOKENPLAN_VM_ISOLATED_SHA256;
   const isolated = sha !== undefined;
   if (isolated) {
@@ -454,10 +454,13 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   const menuName = isolated ? "Codex с Tokenplan (тест).lnk" : "Codex с Tokenplan.lnk";
   const menuPath = join(programs, menuName);
   assert.ok(!existsSync(menuPath), "refusing to overwrite an existing Start menu item");
-  const menuItem = () => JSON.parse(ps(
-    `$folder=(New-Object -ComObject Shell.Application).NameSpace('${programs.replaceAll("'", "''")}'); ` +
-    `$link=$folder.ParseName('${menuName}').GetLink; ` +
-    `@{path=$link.Path;args=$link.Arguments} | ConvertTo-Json -Compress`));
+  const shortcutDigest = () => createHash("sha256").update(readFileSync(menuPath)).digest("hex");
+  const receipt = () => ps(`(Get-ItemProperty -LiteralPath '${shortcutKey}').TokenplanShortcutSHA256`).toLowerCase();
+  const noReceipt = () => assert.equal(ps(`Test-Path -LiteralPath '${shortcutKey}'`), "False");
+  const noShortcut = () => {
+    assert.ok(!existsSync(menuPath), "setup must leave only the ordinary Codex launcher");
+    noReceipt();
+  };
   const displayVersion = () => ps(`(Get-ItemProperty -LiteralPath '${uninstallKey}').DisplayVersion`);
   const home = mkdtempSync(join(tmpdir(), "tp-inno-"));
   const app = join(home, "Tokenplan test");
@@ -555,19 +558,31 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   revoked.length = 0;
   assert.equal(await exec(setup), 0);
   const hudTarget = join(home, "tokenplan", "hud", "codex-hud.exe");
-  if (!existsSync(menuPath)) {
-    const folder = existsSync(programs);
-    const links = folder ? readdirSync(programs).filter(name => /tokenplan.*\.lnk$/i.test(name)).length : 0;
-    assert.fail(`Missing Start menu shortcut: Programs exists=${folder}, HUD exists=${existsSync(hudTarget)}, Tokenplan links=${links}`);
-  }
-  const firstItem = menuItem();
-  assert.equal(firstItem.args, "--daemon --open-desktop");
-  const shortcutDigest = () => createHash("sha256").update(readFileSync(menuPath)).digest("hex");
-  const receipt = () => ps(`(Get-ItemProperty -LiteralPath '${shortcutKey}').TokenplanShortcutSHA256`).toLowerCase();
-  assert.equal(receipt(), shortcutDigest(), "installer did not record its own shortcut");
-  assert.ok(realpathSync.native(firstItem.path).toLowerCase() === realpathSync.native(hudTarget).toLowerCase(),
-    "Start menu shortcut points outside the installed HUD");
-  assert.ok(readFileSync(firstItem.path).equals(readFileSync(hudTarget)));
+  assert.ok(existsSync(hudTarget));
+  noShortcut();
+  // РИСК: прежние версии воспроизводим настоящими .lnk и значениями HKCU
+  // в одноразовой Windows. Старый установщик в этом сценарии не запускается.
+  const quote = (s: string) => "'" + s.replaceAll("'", "''") + "'";
+  const makeLink = (target: string, args: string) => {
+    mkdirSync(programs, { recursive: true });
+    // WScript can misinterpret Cyrillic on a non-Russian Windows installation.
+    const staged = join(home, "previous-entry.lnk");
+    ps(`$link=(New-Object -ComObject WScript.Shell).CreateShortcut(${quote(staged)}); ` +
+      `$link.TargetPath=${quote(target)}; $link.WorkingDirectory=Split-Path -Parent ${quote(target)}; ` +
+      `$link.Arguments=${quote(args)}; $link.Save()`);
+    cpSync(staged, menuPath);
+    rmSync(staged);
+  };
+  const seedOldShortcut = (openDesktop: boolean) => {
+    noShortcut();
+    makeLink(hudTarget, openDesktop ? "--daemon --open-desktop" : "--daemon");
+    const digest = shortcutDigest();
+    ps(`New-Item -Path '${shortcutKey}' | Out-Null; ` +
+      `Set-ItemProperty -LiteralPath '${shortcutKey}' -Name TokenplanShortcutSHA256 -Value '${digest}'; ` +
+      (openDesktop ? `Set-ItemProperty -LiteralPath '${shortcutKey}' -Name TokenplanDesktopShortcutSHA256 -Value '${digest}'` : ""));
+    assert.equal(receipt(), digest);
+    return digest;
+  };
   // Codex returns the long marketplace path even when Windows supplies an 8.3 TEMP.
   // Reopen the same installation before changing any package files.
   assert.equal(await exec(join(app, 'runtime', 'node.exe'), [join(app, 'windows-setup.mjs'), 'install']), 0,
@@ -620,6 +635,7 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   assert.equal(readFileSync(cache, "utf8") === previous, true, "previous CLI missing from Codex");
   const beforeUpgrade = readFileSync(config);
   const priorKey = readFileSync(join(home, 'tokenplan', 'credential.json'));
+  const previousShortcut = seedOldShortcut(true);
   ps(`Set-ItemProperty -LiteralPath '${uninstallKey}' -Name DisplayVersion -Value '1.4.0-rc.0'`);
   for (const expected of [20, 21]) {
     const beforeReject = seenPaths.length;
@@ -632,7 +648,8 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
     assert.ok(seenPaths.slice(beforeReject).includes('GET /v1/models'));
     assert.equal(JSON.parse(readFileSync(manifest, 'utf8')).version, '1.4.0-rc.0');
     assert.equal(displayVersion(), '1.4.0-rc.0');
-    assert.deepEqual(menuItem(), firstItem);
+    assert.equal(shortcutDigest(), previousShortcut, "failed upgrade modified the old shortcut");
+    assert.equal(receipt(), previousShortcut, "failed upgrade lost the old receipt");
     assert.ok(readFileSync(cli, 'utf8') === previous && readFileSync(cache, 'utf8') === previous);
     assert.ok(readFileSync(config).equals(beforeUpgrade));
     assert.ok(readFileSync(join(home, 'tokenplan', 'credential.json')).equals(priorKey));
@@ -641,8 +658,7 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   assert.equal(await exec(setup), 0);
   assert.equal(JSON.parse(readFileSync(manifest, "utf8")).version, original.version);
   assert.equal(displayVersion(), original.version);
-  assert.deepEqual(menuItem(), firstItem);
-  assert.equal(receipt(), shortcutDigest(), "upgrade lost the shortcut receipt");
+  noShortcut();
   assert.ok(readFileSync(join(home, "tokenplan", "credential.json")).equals(priorKey),
     "a successful upgrade must keep the existing device credential");
   assert.equal(seenPaths.slice(firstLogin).filter(p => p === "POST /api/client/device/start").length, 1);
@@ -662,16 +678,10 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
     const signedOut = join(home, "tokenplan", "signed-out");
     const saved = [profile, config, loggedOut ? signedOut : key].map(path => ({ path, bytes: readFileSync(path) }));
     const before = seenPaths.length;
-    // Exercise the previous owned shortcut and the already updated shortcut
-    // separately, including the real automatic installer handoff.
-    if (!loggedOut) {
-      ps(`$folder=(New-Object -ComObject Shell.Application).NameSpace('${programs.replaceAll("'", "''")}'); ` +
-        `$link=$folder.ParseName('${menuName}').GetLink; $link.Arguments='--daemon'; $link.Save()`);
-      assert.equal(menuItem().args, "--daemon");
-      ps(`Set-ItemProperty -LiteralPath '${shortcutKey}' -Name TokenplanShortcutSHA256 -Value '${shortcutDigest()}'; ` +
-        `Remove-ItemProperty -LiteralPath '${shortcutKey}' -Name TokenplanDesktopShortcutSHA256`);
-    }
+    const recorded = seedOldShortcut(loggedOut);
+    if (loggedOut) makeLink(process.execPath, "--version");
     const link = shortcutDigest();
+    if (loggedOut) assert.notEqual(link, recorded);
     const prior = JSON.parse(readFileSync(marker, "utf8"));
     const previousCli = readFileSync(cli, "utf8") + "\n// automatic update fixture\n";
     writeFileSync(cli, previousCli);
@@ -705,6 +715,7 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
     }
     // Exercise the same PowerShell handoff as the installed update worker.
     assert.equal(shortcutDigest(), link, "a rejected update changed the shortcut");
+    assert.equal(receipt(), recorded);
     // Inno remembers the test installation directory from the first setup.
     const setupHash = createHash("sha256").update(readFileSync(setup)).digest("hex");
     const result = await runWindowsInstaller(setup, setupHash, from, {
@@ -717,10 +728,10 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
     assert.equal(JSON.parse(readFileSync(manifest, "utf8")).version, original.version);
     assert.equal(JSON.parse(readFileSync(marker, "utf8")).phase, "active");
     assert.equal(displayVersion(), original.version);
-    if (loggedOut) assert.equal(shortcutDigest(), link, "the current shortcut was rewritten");
-    else assert.notEqual(shortcutDigest(), link, "the old shortcut was not upgraded");
-    assert.equal(receipt(), shortcutDigest());
-    assert.deepEqual(menuItem(), firstItem);
+    if (loggedOut) {
+      assert.equal(shortcutDigest(), link, "automatic upgrade modified a user replacement");
+      noReceipt();
+    } else noShortcut();
     assert.equal(seenPaths.length, before, "automatic upgrade attempted an account or catalog request");
     for (const { path, bytes } of saved) assert.ok(readFileSync(path).equals(bytes), "automatic upgrade changed the session or Codex configuration");
     assert.equal(existsSync(key), !loggedOut);
@@ -761,6 +772,7 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   assert.equal((await runCli(home, "doctor")).code, 0);
   const savedProfile = readFileSync(profile);
   const savedConfig = readFileSync(config);
+  const removalShortcut = seedOldShortcut(true);
   writeFileSync(profile, 'model = "foreign"\n');
   try {
     await uninstallSetup(true);
@@ -830,9 +842,10 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
     if (existsSync(added)) rmSync(added, {recursive:true});
     renameSync(`${added}.saved`, added);
   }
+  assert.equal(shortcutDigest(), removalShortcut, "failed uninstall changed the old shortcut");
+  assert.equal(receipt(), removalShortcut);
   await uninstallSetup();
-  assert.ok(!existsSync(menuPath), "uninstaller left its own Start menu entry behind");
-  assert.equal(ps(`Test-Path -LiteralPath '${shortcutKey}'`), "False");
+  noShortcut();
   assert.equal(ps(`Test-Path -LiteralPath '${uninstallKey}'`), "False");
   assert.equal(readFileSync(personal, "utf8"), "not installed by Tokenplan");
   assert.ok(!existsSync(added));
@@ -844,13 +857,11 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
   assert.equal(readFileSync(profile, "utf8"), 'model = "custom"\n');
   assert.ok(!existsSync(runtime));
   assert.ok(!existsSync(join(app, "plugins")));
-  // Only modify the disposable shortcut created by this run.
   assert.equal(await exec(setup), 0);
-  assert.equal(receipt(), shortcutDigest());
+  noShortcut();
   assert.equal(await exec(runtime, [cli, "logout"]), 0);
   await autoCycle(true);
-  const edited = Buffer.from("test: user replaced the shortcut");
-  writeFileSync(menuPath, edited);
+  const edited = readFileSync(menuPath);
   try {
     await uninstallSetup();
     assert.ok(readFileSync(menuPath).equals(edited), "uninstaller deleted a user replacement");

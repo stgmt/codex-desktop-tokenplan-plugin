@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 
 // @ts-expect-error The installer is a plain ESM script without a declaration file.
@@ -924,6 +925,9 @@ test("Inno uses ASCII setup codes and local UTF-8 messages for non-Cyrillic Wind
   const source = new TextDecoder("utf-8", { fatal: true }).decode(file);
   assert.match(source, /WelcomeLabel2=.*сам закроет приложение/);
   assert.doesNotMatch(source, /WelcomeLabel2=.*закройте/i);
+  assert.match(source, /открывайте Codex как обычно/i);
+  assert.doesNotMatch(source, /отладк|«Codex с Tokenplan»|CreateShellLink|\[Icons\]|--open-desktop/i);
+  assert.equal((source.match(/Codex с Tokenplan/g) ?? []).length, 1, "the old name is needed only for removal");
   const messages = new Map(Array.from(source.matchAll(/'(TOKENPLAN_(?:SETUP|STATE)=[A-Z_]+)' then\s+\w+ := '([^']+)'/g),
     ([, code, message]) => [code!, message!]));
   for (const code of ["TOKENPLAN_SETUP=CONNECT_FAILED", "TOKENPLAN_SETUP=DEVICE_INACTIVE", "TOKENPLAN_STATE=RESTORED",
@@ -937,6 +941,58 @@ test("Inno uses ASCII setup codes and local UTF-8 messages for non-Cyrillic Wind
     assert.match(message, /[А-Яа-яЁё]{4}/u, code);
     assert.doesNotMatch(message, /\?\?|\uFFFD/u, code);
   }
+});
+
+test("Inno retires the previous launcher only after a successful operation and a complete digest match", () => {
+  const source = readFileSync(new URL("../scripts/tokenplan.iss", import.meta.url), "utf8");
+  const remove = source.slice(source.indexOf("procedure RemovePreviousShortcut"), source.indexOf("procedure CurStepChanged"));
+  assert.match(remove, /RegQueryStringValue\(HKCU, ShortcutKey, 'TokenplanShortcutSHA256', Digest\)[\s\S]*?CompareText\(Digest, GetSHA256OfFile\(Link\)\) = 0[\s\S]*?DeleteFile\(Link\)/);
+  assert.doesNotMatch(source, /RegWriteStringValue\(HKCU, ShortcutKey/);
+  assert.match(source, /if Connected then RemovePreviousShortcut\(\);/);
+  assert.match(source, /procedure CurUninstallStepChanged[\s\S]*?Abort;[\s\S]*?RemovePreviousShortcut\(\);/);
+});
+
+// РИСК: реальный CLI запускается из временной установки. Ответы панели и
+// PowerShell заменены, чтобы не открывать окна и не менять профиль Windows.
+test("the setup launcher starts the native panel with a single-use ticket", { skip: process.platform !== "win32" }, t => {
+  const ctx = fixture(t);
+  const folder = join(ctx.home, "tokenplan", "hud");
+  const stub = join(ctx.base, "panel.mjs");
+  writeFileSync(ctx.cliFile, readFileSync(new URL("../dist/cli.js", import.meta.url)));
+  writeFileSync(stub, `
+    import assert from "node:assert/strict";
+    import { EventEmitter } from "node:events";
+    import { join } from "node:path";
+    import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+    import child from "node:child_process";
+    import { syncBuiltinESMExports } from "node:module";
+    const home = process.env.CODEX_HOME;
+    const folder = join(home, "tokenplan", "hud");
+    const panel = join(folder, "codex-hud.exe");
+    child.spawnSync = (_, args) => ({ status: 0, stdout: args.at(-1).includes("Get-Process -Id 4242") ? panel : "" });
+    child.spawn = (path, args, opts) => {
+      assert.equal(path, panel);
+      assert.equal(opts.env.CODEX_HOME, home);
+      const ticket = opts.env.TOKENPLAN_HUD_LAUNCH;
+      assert.match(ticket, /^[0-9a-f]{32}$/);
+      renameSync(join(folder, ticket + ".pending"), join(folder, ticket + ".claimed"));
+      const lock = join(process.env.LOCALAPPDATA, "codex-usage-hud");
+      mkdirSync(lock);
+      writeFileSync(join(lock, "codex_usage_hud.pid"), "4242");
+      writeFileSync(join(home, "args.json"), JSON.stringify(args));
+      return Object.assign(new EventEmitter(), { exitCode: null, unref() {} });
+    };
+    syncBuiltinESMExports();
+  `);
+  const result = spawnSync(process.execPath, [ctx.cliFile, "setup-launch"], {
+    env: { ...process.env, CODEX_HOME: ctx.home, LOCALAPPDATA: ctx.base, TOKENPLAN_NO_HUD: "0",
+      NODE_OPTIONS: "--import=" + pathToFileURL(stub).href },
+    windowsHide: true, timeout: 10000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0);
+  assert.deepEqual(JSON.parse(readFileSync(join(ctx.home, "args.json"), "utf8")), ["--daemon", "--native-panel"]);
+  assert.deepEqual(readdirSync(folder), ["codex-hud.exe"]);
 });
 
 // РИСК: проверяем связку сценария Inno с обработчиком. Выход из трея
