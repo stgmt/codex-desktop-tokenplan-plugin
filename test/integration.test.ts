@@ -12,9 +12,10 @@ import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { after, before, test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { parseProfile } from "../src/profile.ts";
+import { VERSION } from "../src/version.ts";
 
 const CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const interruptProfile = `--import=${new URL("./fixtures/interrupt-profile-write.mjs", import.meta.url).href}`;
@@ -676,12 +677,21 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
       const currentHud = readFileSync(hudTarget);
       writeFileSync(hudTarget, "unexpected-file");
       try {
-        assert.equal(await autoSetup(from), 20);
+        assert.equal(await autoSetup(from), 7);
         assert.equal(displayVersion(), from);
         assert.equal(JSON.parse(readFileSync(manifest, "utf8")).version, from);
         assert.equal(readFileSync(cli, "utf8") === previousCli, true);
         assert.equal(readFileSync(hudTarget, "utf8"), "unexpected-file");
       } finally { writeFileSync(hudTarget, currentHud); }
+      const installedProfile = readFileSync(profile);
+      writeFileSync(profile, 'model = "foreign"\n');
+      try {
+        assert.equal(await autoSetup(from), 20);
+        assert.equal(displayVersion(), from);
+        assert.equal(readFileSync(cli, "utf8") === previousCli, true);
+        assert.equal(readFileSync(profile, "utf8"), 'model = "foreign"\n');
+        assert.equal(JSON.parse(readFileSync(marker, "utf8")).phase, "active");
+      } finally { writeFileSync(profile, installedProfile); }
     }
     assert.equal(await autoSetup(from), 0);
     assert.equal(await autoSetup(from), 7, "a second installer must not reapply the same version");
@@ -880,7 +890,15 @@ test("Windows automatic install updates the stopped HUD without network or chang
 }, async t => {
   const home = mkdtempSync(join(tmpdir(), "tp-automatic-binaries-"));
   t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }));
-  const run = (args: string[], env: Record<string, string> = {}) => runCliEnv(home, args, env);
+  const root = join(home, "app");
+  const installed = join(root, "plugins/codex-desktop-tokenplan");
+  const cli = join(installed, "dist/cli.js");
+  cpSync(CLI, cli);
+  cpSync(new URL("../dist/hud/codex-hud.exe", import.meta.url), join(installed, "dist/hud/codex-hud.exe"));
+  // РИСК: подставлен ответ проверяющего процесса, системный Codex не запускается.
+  const check = join(root, "windows-setup.mjs");
+  writeFileSync(check, 'process.exit(process.argv[2] === "check" ? 0 : 2);');
+  const run = (args: string[], env: Record<string, string> = {}) => runCliEnv(home, args, env, "", cli);
   const hud = join(home, "tokenplan", "hud", "codex-hud.exe");
   const session = join(home, "tokenplan", "credential.json");
   const marker = join(home, "tokenplan", "signed-out");
@@ -910,15 +928,76 @@ test("Windows automatic install updates the stopped HUD without network or chang
     assert.equal((await install()).code, 1);
     assert.equal(readFileSync(hud, "utf8"), "foreign");
     cpSync(priorHud, hud);
+    writeFileSync(check, 'process.exit(1);');
+    assert.equal((await install()).code, 1, "opening Codex before deployment must abort");
+    assert.equal(sha(hud), sha(priorHud));
+    writeFileSync(check, 'process.exit(process.argv[2] === "check" ? 0 : 2);');
     assert.equal((await install()).code, 0);
     assert.equal(sha(hud), updated);
     assert.equal((await install(true)).code, 0);
+    assert.equal(sha(hud), sha(priorHud));
+    assert.equal((await install(true)).code, 0, "a second restore must accept the already restored HUD");
     assert.equal(sha(hud), sha(priorHud));
     assert.deepEqual(stable.map(sha), original);
     assert.equal(existsSync(session), !disconnected);
     assert.equal(existsSync(catalog), !disconnected);
     assert.equal(seenPaths.length, calls);
   }
+
+  // РИСК: путь HKCU читается и пишется в отдельный файл. Прерывание CLI
+  // после смены пути, файлы панели и обоих исполняемых файлов настоящие.
+  const oldPicker = join(home, "tokenplan", "shim", "codex-1.0.0.exe");
+  const newPicker = join(home, "tokenplan", "shim", `codex-${VERSION}.exe`);
+  const selected = join(home, "picker-path");
+  const shell = join(home, "test-picker.mjs");
+  const shim = new URL("../shim/codex.exe", import.meta.url);
+  cpSync(shim, join(installed, "shim/codex.exe"));
+  cpSync(shim, oldPicker);
+  writeFileSync(selected, oldPicker);
+  writeFileSync(shell, `
+    import { readFileSync, writeFileSync } from "node:fs";
+    import child from "node:child_process";
+    import { syncBuiltinESMExports } from "node:module";
+    const spawn = child.spawnSync;
+    child.spawnSync = (exe, args, opts) => {
+      if (exe === process.execPath) return spawn(exe, args, opts);
+      if (!exe.endsWith("powershell.exe")) throw Error("unexpected executable");
+      const file = process.env.TEST_PICKER;
+      const script = args.at(-1);
+      let current = readFileSync(file, "utf8");
+      if (script.includes("::SetEnvironmentVariable(")) {
+        const quote = value => "'" + value.replaceAll("'", "''") + "'";
+        if (!script.includes("-cne " + quote(current))) throw Error("wrong previous picker");
+        current = current === process.env.TEST_OLD ? process.env.TEST_NEW : process.env.TEST_OLD;
+        if (!script.includes("::SetEnvironmentVariable('CODEX_CLI_PATH', " + quote(current))) throw Error("wrong picker");
+        writeFileSync(file, current);
+        if (process.env.TEST_EXIT === "1") process.exit(86);
+      }
+      return { status: 0, stdout: current };
+    };
+    syncBuiltinESMExports();
+  `);
+  const change = (restore: boolean, abort = false) => run(["install"], {
+    TOKENPLAN_NO_SHIM: "0", NODE_OPTIONS: "--import=" + pathToFileURL(shell).href,
+    TEST_OLD: oldPicker, TEST_NEW: newPicker, TEST_PICKER: selected, TEST_EXIT: abort ? "1" : "0",
+    TOKENPLAN_SETUP_REPORT: "1", TOKENPLAN_REQUIRE_PROFILE: "1", TOKENPLAN_SETUP_INTERACTIVE: "0",
+    TOKENPLAN_SETUP_AUTO: JSON.stringify({ previous: "1.0.0", priorHud, hudHash: sha(priorHud), shimHash: sha(oldPicker), restore }),
+  });
+  assert.equal((await change(false, true)).code, 86);
+  assert.equal(readFileSync(selected, "utf8"), newPicker);
+  assert.equal(sha(hud), sha(priorHud));
+  assert.equal((await change(true, true)).code, 86);
+  assert.equal(readFileSync(selected, "utf8"), oldPicker);
+  assert.ok(existsSync(newPicker));
+  assert.equal((await change(true)).code, 0);
+  assert.ok(!existsSync(newPicker));
+  assert.equal((await change(true)).code, 0);
+  assert.equal((await change(false)).code, 0);
+  assert.equal(sha(hud), updated);
+  assert.equal((await change(true)).code, 0);
+  assert.equal(readFileSync(selected, "utf8"), oldPicker);
+  assert.equal(sha(hud), sha(priorHud));
+  assert.ok(!existsSync(newPicker));
 });
 
 test("install (device flow through a bare 429), usage, auth, usage prompt and uninstall", async () => {

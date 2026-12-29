@@ -160,6 +160,8 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
   const opts = { windowsHide: true, encoding: 'utf8', timeout: 60000 };
   const plugin = join(root, 'plugins', PLUGIN);
   const cli = join(plugin, 'dist', 'cli.js');
+  const installedHud = join(home, 'tokenplan', 'hud', 'codex-hud.exe');
+  const hudRelative = join('plugins', PLUGIN, 'dist', 'hud', 'codex-hud.exe');
   const retrySame = 'Подключение не завершено. Закройте Codex Desktop и повторно запустите тот же установщик Tokenplan.';
 
   function save(phase, files = state.files, cleanup = undefined, rollback = undefined) {
@@ -267,6 +269,10 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
       if (!prior.has(join(...path.split('/')))) throw Error(invalid);
     }
     for (const file of prior.values()) if (currentHash(file.path) !== file.hash) throw Error(invalid);
+    if (!lstatSync(installedHud).isFile() || digest(installedHud) !== prior.get(hudRelative).hash ||
+        (env.TOKENPLAN_NO_SHIM !== '1' && lstatSync(join(home, 'tokenplan', 'shim', `codex-${argv[4]}.exe`), { throwIfNoEntry: false }))) {
+      throw Error(invalid);
+    }
   }
   if (automatic) verifyAutomaticSource();
   if (action === 'check-auto') return 0;
@@ -560,16 +566,16 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
       save('applying', priorFiles, undefined, state.rollback);
       if (automatic) {
         inspectCodex();
-        const hud = join('plugins', PLUGIN, 'dist', 'hud', 'codex-hud.exe');
         const shim = join('plugins', PLUGIN, 'shim', 'codex.exe');
-        const hudChange = changes.findIndex(change => change.path === hud);
+        const hudChange = changes.findIndex(change => change.path === hudRelative);
         const prior = validateManifest(priorFiles);
-        const auto = {
-          previous, hudHash: prior.get(hud).hash, shimHash: prior.get(shim).hash,
-          priorHud: hudChange === -1 ? join(root, hud) : join(backup, String(hudChange)),
+        // Even a killed child may already have changed the picker or the HUD.
+        activation = {
+          previous, hudHash: prior.get(hudRelative).hash, shimHash: prior.get(shim).hash,
+          priorHud: hudChange === -1 ? join(root, hudRelative) : join(backup, String(hudChange)),
         };
-        configure('install', auto);
-        activation = auto;
+        configure('install', activation);
+        inspectCodex();
         // The CLI leaves TOML, credentials and catalog untouched. If this
         // commit fails, restore the picker and HUD before the program files.
         save('active', [...owned.values()]);
@@ -582,8 +588,17 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
       // An interrupted CLI may not have run its own undo. Do not downgrade
       // the program under a profile that already points at the new version.
       if (!automatic && state.phase === 'applying' && hash(profile) !== beforeProfile) throw new SetupFailure(retrySame, 'RETRY_SAME');
+      if (activation) {
+        try {
+          configure('install', { ...activation, restore: true });
+          if (!lstatSync(installedHud).isFile() || digest(installedHud) !== activation.hudHash) throw Error();
+        } catch {
+          // Keep the new CLI, applying journal and all verified backups for
+          // a retry. Restoring just the package would strand the new picker.
+          throw new SetupFailure(retrySame, 'RETRY_SAME');
+        }
+      }
       try {
-        if (activation) configure('install', { ...activation, restore: true });
         if (state.phase === 'applying') save('rollback', priorFiles, undefined, state.rollback);
         recoverRollback();
       } catch (failure) {

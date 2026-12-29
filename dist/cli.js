@@ -2409,11 +2409,23 @@ async function updateDesktopBinaries(options, raw) {
   const oldPicker = join6(shimDir, `codex-${previous}.exe`);
   const newPicker = join6(shimDir, `codex-${VERSION}.exe`);
   const usePicker = process.env.TOKENPLAN_NO_SHIM !== "1";
-  const matches = async (path, expected) => {
+  const digest = (data) => createHash3("sha256").update(data).digest("hex");
+  const verified = async (path, ...expected) => {
     const stat = await lstat4(path);
-    if (!stat.isFile() || stat.nlink !== 1 || createHash3("sha256").update(await readFile6(path)).digest("hex") !== expected) {
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("\u0423\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043D\u044B\u0439 \u0444\u0430\u0439\u043B Tokenplan \u0437\u0430\u043C\u0435\u043D\u0451\u043D.");
+    const data = await readFile6(path);
+    if (!expected.includes(digest(data))) {
       throw new Error("\u0423\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043D\u044B\u0435 \u0444\u0430\u0439\u043B\u044B Tokenplan \u0438\u0437\u043C\u0435\u043D\u0438\u043B\u0438\u0441\u044C.");
     }
+    return data;
+  };
+  const requireClosed = () => {
+    const root = resolve4(SELF_CLI, "../../../..");
+    if (join6(root, "plugins", "codex-desktop-tokenplan", "dist", "cli.js") !== SELF_CLI || spawnSync(process.execPath, [join6(root, "windows-setup.mjs"), "check"], {
+      timeout: 125e3,
+      windowsHide: true,
+      stdio: "ignore"
+    }).status !== 0) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044C, \u0447\u0442\u043E Codex \u0437\u0430\u043A\u0440\u044B\u0442.");
   };
   for (const dir of [p.tokenplanDir, dirname3(hud), ...usePicker ? [shimDir] : []]) {
     if (!(await lstat4(dir)).isDirectory()) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u043F\u0430\u043F\u043A\u0443 Tokenplan.");
@@ -2422,20 +2434,25 @@ async function updateDesktopBinaries(options, raw) {
   if (nextHud.subarray(0, 2).toString() !== "MZ") throw new Error("Invalid bundled Tokenplan HUD");
   const nextShim = usePicker ? await readFile6(SELF_SHIM) : null;
   if (restore) {
-    await matches(priorHud, hudHash);
-    await matches(hud, createHash3("sha256").update(nextHud).digest("hex"));
+    const oldHud = await verified(priorHud, hudHash);
+    const currentHud = await verified(hud, hudHash, digest(nextHud));
     if (nextShim) {
-      await matches(oldPicker, shimHash);
-      await matches(newPicker, createHash3("sha256").update(nextShim).digest("hex"));
-      changePicker(newPicker, oldPicker);
-      await rm5(newPicker);
+      await verified(oldPicker, shimHash);
+      const current = pickerPath();
+      const staged = existsSync(newPicker);
+      if (staged) await verified(newPicker, digest(nextShim));
+      if (current === newPicker && staged) changePicker(newPicker, oldPicker);
+      if (pickerPath() !== oldPicker) throw new Error("\u041F\u0440\u0435\u0436\u043D\u0438\u0439 \u043F\u0443\u0442\u044C \u0432\u044B\u0431\u043E\u0440\u0430 \u043C\u043E\u0434\u0435\u043B\u0435\u0439 \u043D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D.");
+      if (staged) await rm5(newPicker);
     }
-    await writeAtomic(hud, await readFile6(priorHud));
+    if (!currentHud.equals(oldHud)) await writeAtomic(hud, oldHud);
+    await verified(hud, hudHash);
+    if (nextShim && (pickerPath() !== oldPicker || existsSync(newPicker))) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C \u0432\u044B\u0431\u043E\u0440 \u043C\u043E\u0434\u0435\u043B\u0435\u0439.");
     return;
   }
-  await matches(hud, hudHash);
+  await verified(hud, hudHash);
   if (nextShim) {
-    await matches(oldPicker, shimHash);
+    await verified(oldPicker, shimHash);
     if (pickerPath() !== oldPicker || existsSync(newPicker)) throw new Error("\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0432\u044B\u0431\u043E\u0440\u0430 \u043C\u043E\u0434\u0435\u043B\u0435\u0439 \u0438\u0437\u043C\u0435\u043D\u0438\u043B\u0438\u0441\u044C.");
   }
   const undo = [];
@@ -2446,11 +2463,12 @@ async function updateDesktopBinaries(options, raw) {
       undo.push(async () => {
         if (pickerPath() === newPicker) changePicker(newPicker, oldPicker);
       });
+      requireClosed();
       changePicker(oldPicker, newPicker);
     }
     const deploy = async () => {
       for (let attempt = 0; ; attempt++) {
-        await matches(hud, hudHash);
+        await verified(hud, hudHash);
         try {
           await writeAtomic(hud, nextHud);
           return;
@@ -2460,6 +2478,7 @@ async function updateDesktopBinaries(options, raw) {
         }
       }
     };
+    requireClosed();
     if (process.env.TOKENPLAN_NO_HUD === "1") await deploy();
     else await activateHud(hudProcess(hud, options.codexHome), deploy, undo, "keep-closed");
   } catch (error) {
@@ -2468,6 +2487,11 @@ async function updateDesktopBinaries(options, raw) {
   }
 }
 async function install(options, config) {
+  const automatic = process.env.TOKENPLAN_SETUP_AUTO;
+  if (automatic && JSON.parse(automatic).restore === true) {
+    await updateDesktopBinaries(options, automatic);
+    return;
+  }
   const p = pathsFor(options.codexHome);
   const savedLogin = await readCredential(p.credential);
   const desktopBak = join6(options.codexHome, "config.toml.bak-tokenplan");

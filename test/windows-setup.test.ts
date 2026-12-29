@@ -79,6 +79,7 @@ function fixture(t: TestContext): Fixture {
   put(codexDir, { "app/resources/codex.exe": "fake-codex-cli" });
   const home = join(base, "home");
   mkdirSync(home);
+  put(home, { "tokenplan/hud/codex-hud.exe": "hud-binary" });
   const root = join(base, "app");
   const stage = join(base, "stage");
   const oldFiles = packageFiles("1.0.0", "old-cli");
@@ -218,6 +219,55 @@ test("automatic upgrade rechecks Desktop after staging and registration and rest
     assert.equal(existsSync(join(ctx.root, PLUGIN_REL, "dist/release.txt")), false);
   }
 });
+
+// РИСК: переключение панели происходит на файле временного профиля.
+// Прерывание процесса и открытие Desktop задаются на границе configure.
+for (const cause of ["child interrupted", "Desktop opened", "restore interrupted", "unverified restore"]) {
+  test(`automatic upgrade verifies local activation after ${cause}`, t => {
+    const ctx = fixture(t);
+    const installed = join(ctx.home, "tokenplan", "hud", "codex-hud.exe");
+    put(ctx.stage, { [`${PLUGIN_REL}/dist/hud/codex-hud.exe`]: "new-hud" });
+    const phases: string[] = [];
+    let running = false;
+    ctx.io.listProcesses = () => running ? [{ name: "Codex", path: join(ctx.codexDir, "Codex.exe") }] : [];
+    ctx.io.configure = (_, info) => {
+      const auto = info.automatic;
+      if (!auto) return 1;
+      if (auto.restore) {
+        phases.push("restore");
+        if (cause === "restore interrupted") return null;
+        if (cause !== "unverified restore") writeFileSync(installed, readFileSync(auto.priorHud));
+        return 0;
+      }
+      phases.push("activate");
+      writeFileSync(installed, "new-hud");
+      running = cause === "Desktop opened";
+      return running ? 0 : null;
+    };
+    const opts = options(ctx, ctx.stage);
+    assert.equal(main(automaticArgs(ctx), opts), 1);
+    assert.deepEqual(phases, ["activate", "restore"]);
+    const state = readMarker(ctx);
+    if (cause === "child interrupted" || cause === "Desktop opened") {
+      assert.equal(state.phase, "active");
+      assert.equal(readFileSync(installed, "utf8"), "hud-binary");
+      assert.equal(readFileSync(ctx.cliFile, "utf8"), "old-cli");
+      assert.match(ctx.calls.errors[0]!, /^TOKENPLAN_STATE=RESTORED$/m);
+      assert.deepEqual(ctx.calls.registrations, ["1.1.0", "1.0.0"]);
+    } else {
+      assert.equal(state.phase, "applying");
+      assert.equal(readFileSync(ctx.cliFile, "utf8"), "new-cli");
+      assert.ok(existsSync(join(ctx.root, state.rollback!.dir)));
+      assert.match(ctx.calls.errors[0]!, /^TOKENPLAN_SETUP=RETRY_SAME$/m);
+      assert.doesNotMatch(ctx.calls.errors[0]!, /TOKENPLAN_STATE=RESTORED/);
+      assert.equal(main(automaticArgs(ctx), opts), 1);
+      ctx.io.configure = () => 0;
+      assert.equal(main(["upgrade", ctx.root], opts), 0);
+      assert.equal(readMarker(ctx).phase, "active");
+      assert.equal(existsSync(join(ctx.root, state.rollback!.dir)), false);
+    }
+  });
+}
 
 test("automatic upgrade rolls back package and native binaries without interactive setup on journal failure", t => {
   const ctx = fixture(t);

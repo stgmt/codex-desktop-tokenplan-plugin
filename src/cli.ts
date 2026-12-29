@@ -356,11 +356,22 @@ async function updateDesktopBinaries(options: Options, raw: string): Promise<voi
   const oldPicker = join(shimDir, `codex-${previous}.exe`);
   const newPicker = join(shimDir, `codex-${VERSION}.exe`);
   const usePicker = process.env.TOKENPLAN_NO_SHIM !== "1";
-  const matches = async (path: string, expected: string) => {
+  const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+  const verified = async (path: string, ...expected: string[]) => {
     const stat = await lstat(path);
-    if (!stat.isFile() || stat.nlink !== 1 || createHash("sha256").update(await readFile(path)).digest("hex") !== expected) {
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("Установленный файл Tokenplan заменён.");
+    const data = await readFile(path);
+    if (!expected.includes(digest(data))) {
       throw new Error("Установленные файлы Tokenplan изменились.");
     }
+    return data;
+  };
+  const requireClosed = () => {
+    const root = resolve(SELF_CLI, "../../../..");
+    if (join(root, "plugins", "codex-desktop-tokenplan", "dist", "cli.js") !== SELF_CLI ||
+        spawnSync(process.execPath, [join(root, "windows-setup.mjs"), "check"], {
+          timeout: 125000, windowsHide: true, stdio: "ignore",
+        }).status !== 0) throw new Error("Не удалось подтвердить, что Codex закрыт.");
   };
   for (const dir of [p.tokenplanDir, dirname(hud), ...(usePicker ? [shimDir] : [])]) {
     if (!(await lstat(dir)).isDirectory()) throw new Error("Не удалось проверить папку Tokenplan.");
@@ -369,22 +380,27 @@ async function updateDesktopBinaries(options: Options, raw: string): Promise<voi
   if (nextHud.subarray(0, 2).toString() !== "MZ") throw new Error("Invalid bundled Tokenplan HUD");
   const nextShim = usePicker ? await readFile(SELF_SHIM) : null;
   if (restore) {
-    // A failed journal commit must not leave the new binaries active under
-    // the old registration. Only revert the exact executables we deployed.
-    await matches(priorHud, hudHash);
-    await matches(hud, createHash("sha256").update(nextHud).digest("hex"));
+    // The failed process may have stopped before or after either change.
+    // Validate each component independently and accept an already restored one.
+    const oldHud = await verified(priorHud, hudHash);
+    const currentHud = await verified(hud, hudHash, digest(nextHud));
     if (nextShim) {
-      await matches(oldPicker, shimHash);
-      await matches(newPicker, createHash("sha256").update(nextShim).digest("hex"));
-      changePicker(newPicker, oldPicker);
-      await rm(newPicker);
+      await verified(oldPicker, shimHash);
+      const current = pickerPath();
+      const staged = existsSync(newPicker);
+      if (staged) await verified(newPicker, digest(nextShim));
+      if (current === newPicker && staged) changePicker(newPicker, oldPicker);
+      if (pickerPath() !== oldPicker) throw new Error("Прежний путь выбора моделей не подтверждён.");
+      if (staged) await rm(newPicker);
     }
-    await writeAtomic(hud, await readFile(priorHud));
+    if (!currentHud.equals(oldHud)) await writeAtomic(hud, oldHud);
+    await verified(hud, hudHash);
+    if (nextShim && (pickerPath() !== oldPicker || existsSync(newPicker))) throw new Error("Не удалось восстановить выбор моделей.");
     return;
   }
-  await matches(hud, hudHash);
+  await verified(hud, hudHash);
   if (nextShim) {
-    await matches(oldPicker, shimHash);
+    await verified(oldPicker, shimHash);
     if (pickerPath() !== oldPicker || existsSync(newPicker)) throw new Error("Настройки выбора моделей изменились.");
   }
   const undo: Array<() => Promise<void>> = [];
@@ -393,12 +409,13 @@ async function updateDesktopBinaries(options: Options, raw: string): Promise<voi
       await writeFile(newPicker, nextShim, { flag: "wx" });
       undo.push(() => rm(newPicker));
       undo.push(async () => { if (pickerPath() === newPicker) changePicker(newPicker, oldPicker); });
+      requireClosed();
       changePicker(oldPicker, newPicker);
     }
     const deploy = async () => {
       // The Windows bootloader can briefly hold the file after the daemon PID exits.
       for (let attempt = 0; ; attempt++) {
-        await matches(hud, hudHash);
+        await verified(hud, hudHash);
         try { await writeAtomic(hud, nextHud); return; }
         catch (error) {
           if (attempt >= 20 || !["EPERM", "EBUSY", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
@@ -406,6 +423,7 @@ async function updateDesktopBinaries(options: Options, raw: string): Promise<voi
         }
       }
     };
+    requireClosed();
     if (process.env.TOKENPLAN_NO_HUD === "1") await deploy();
     else await activateHud(hudProcess(hud, options.codexHome), deploy, undo, "keep-closed");
   } catch (error) {
@@ -415,6 +433,13 @@ async function updateDesktopBinaries(options: Options, raw: string): Promise<voi
 }
 
 async function install(options: Options, config: GatewayConfig): Promise<void> {
+  const automatic = process.env.TOKENPLAN_SETUP_AUTO;
+  if (automatic && JSON.parse(automatic).restore === true) {
+    // Recovery only verifies binaries. A malformed profile may have caused
+    // the failure and must not prevent restoring an unchanged installation.
+    await updateDesktopBinaries(options, automatic);
+    return;
+  }
   const p = pathsFor(options.codexHome);
   const savedLogin = await readCredential(p.credential);
   const desktopBak = join(options.codexHome, "config.toml.bak-tokenplan");
