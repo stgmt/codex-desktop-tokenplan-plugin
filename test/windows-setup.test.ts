@@ -976,11 +976,8 @@ test("the setup launcher starts the native panel with a single-use ticket", { sk
       const ticket = opts.env.TOKENPLAN_HUD_LAUNCH;
       assert.match(ticket, /^[0-9a-f]{32}$/);
       renameSync(join(folder, ticket + ".pending"), join(folder, ticket + ".claimed"));
-      const lock = join(process.env.LOCALAPPDATA, "codex-usage-hud");
-      mkdirSync(lock);
-      writeFileSync(join(lock, "codex_usage_hud.pid"), "4242");
       writeFileSync(join(home, "args.json"), JSON.stringify(args));
-      return Object.assign(new EventEmitter(), { exitCode: null, unref() {} });
+      return Object.assign(new EventEmitter(), { exitCode: 0, unref() {} });
     };
     syncBuiltinESMExports();
   `);

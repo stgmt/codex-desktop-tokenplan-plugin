@@ -209,12 +209,11 @@ function hudProcess(exe: string, home: string) {
         await delay(250);
         if (failed) throw failed;
         if (child.exitCode !== null && child.exitCode !== 0) break;
-        if (existsSync(claimed) && await running()) {
-          await delay(1000);
-          if (await running()) {
-            started = true;
-            return;
-          }
+        // The ticket authorizes a one-shot launch. The Desktop adapter
+        // starts its own observer, bound to its verified PID and FILETIME.
+        if (existsSync(claimed) && child.exitCode === 0) {
+          started = true;
+          return;
         }
       } while (Date.now() < deadline);
       throw new Error("Не подтверждён запуск панели Tokenplan.");

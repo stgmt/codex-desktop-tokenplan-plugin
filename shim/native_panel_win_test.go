@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -55,7 +57,7 @@ func TestNativePanelPackageImage(t *testing.T) {
 			t.Fatal(method, err)
 		}
 	}
-	if codexDesktopParent() {
+	if _, ok := codexDesktopParent(); ok {
 		t.Fatal("go test parent accepted as Codex Desktop")
 	}
 	root := filepath.Join(t.TempDir(), "OpenAI.Codex_26.1.0.0_x64__2p2nqsd0c76g0")
@@ -73,8 +75,106 @@ func TestNativePanelPackageImage(t *testing.T) {
 	}
 }
 
+func TestNativePanelDesktopRoot(t *testing.T) {
+	const image = "ChatGPT.exe"
+	const born = 134429797507013814
+	// РИСК: фиксируем цепочку процессов для проверки гонок повторного PID.
+	// Реальную регистрацию AppX отдельно проверяет TestNativePanelLiveAppX.
+	processes := map[uint32]desktopProcess{
+		10: {born, "package", image},
+		11: {born + 1, "package", image},
+		12: {born + 2, "package", image},
+		20: {born - 1, "package", image},
+	}
+	entries := map[uint32]desktopEntry{
+		1: {0, "explorer.exe"}, 10: {1, image}, 11: {10, image}, 12: {11, image}, 20: {1, image},
+	}
+	read := func(pid uint32) (desktopProcess, bool) { proc, ok := processes[pid]; return proc, ok }
+	check := func(pid uint32, want bool) {
+		t.Helper()
+		owner, ok := desktopRoot(pid, born+3, entries, read)
+		if ok != want || ok && owner.String() != "10:134429797507013814" {
+			t.Fatalf("pid %d: owner=%v ok=%v want=%v", pid, owner, ok, want)
+		}
+	}
+	check(12, true)
+	check(10, true)
+	check(99, false)
+	check(1, false)
+	delete(entries, 1)
+	check(12, true)
+	for _, invalid := range []desktopProcess{
+		{born + 4, "package", image},
+		{born, "other-package", image},
+		{born, "package", filepath.Join("other", image)},
+	} {
+		processes[10] = invalid
+		check(12, false)
+	}
+	delete(processes, 10)
+	check(12, false)
+	entries[11] = desktopEntry{11, image}
+	check(12, false)
+}
+
+func TestNativePanelLiveAppX(t *testing.T) {
+	raw := os.Getenv("TOKENPLAN_TEST_APPX_SHIM")
+	if raw == "" {
+		t.Skip("requires a running packaged Desktop and an independently measured owner")
+	}
+	pid, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := syscall.OpenProcess(queryLimitedInformation, false, uint32(pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.CloseHandle(child)
+	owner, ok := desktopOwnerFor(child, uint32(pid))
+	if !ok || owner.String() != os.Getenv("TOKENPLAN_TEST_APPX_OWNER") {
+		t.Fatalf("shim %d owner=%v ok=%v", pid, owner, ok)
+	}
+	t.Logf("shim %d owner=%s", pid, owner)
+}
+
+func panelShortPath(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf [32768]uint16
+	n, err := syscall.GetShortPathName(raw, &buf[0], uint32(len(buf)))
+	if err != nil || n >= uint32(len(buf)) {
+		t.Fatalf("GetShortPathName: %v", err)
+	}
+	return syscall.UTF16ToString(buf[:n])
+}
+
+func TestNativePanelShortPath(t *testing.T) {
+	// Windows can disable 8.3 generation on new temporary directories while
+	// retaining short names on existing directories.
+	dir, err := filepath.EvalSymlinks(os.Getenv("ProgramFiles"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	short := panelShortPath(t, dir)
+	if got := panelPath(short); !samePath(got, dir) {
+		t.Fatalf("short path %q expanded to %q, want %q", short, got, dir)
+	}
+	for _, invalid := range []string{"relative", `\\server\share\home`, `C:\folder\file:stream`} {
+		if panelPath(invalid) != "" {
+			t.Fatal("accepted remote or noncanonical path")
+		}
+	}
+}
+
 func TestNativePanelRegisteredInstallOnly(t *testing.T) {
-	base := t.TempDir()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	local := filepath.Join(base, "AppData", "Local")
 	home := filepath.Join(base, "custom profile")
 	shim := filepath.Join(home, "tokenplan", "shim", "codex-1.8.0.exe")
@@ -122,7 +222,7 @@ func TestNativePanelRegisteredInstallOnly(t *testing.T) {
 			t.Fatalf("panel allowed=%t want=%t", file != nil, want)
 		}
 	}
-	t.Setenv("CODEX_HOME", filepath.Join(base, "unrelated"))
+	t.Setenv("CODEX_HOME", "")
 	t.Setenv("CODEX_CLI_PATH", "")
 	check(false)
 	save(home, "connecting")
@@ -130,9 +230,27 @@ func TestNativePanelRegisteredInstallOnly(t *testing.T) {
 	save(base, "active")
 	check(false)
 	save(home, "active")
+	t.Setenv("CODEX_HOME", filepath.Join(base, "unrelated"))
+	check(false)
+	t.Setenv("CODEX_HOME", "")
+	check(true)
+	t.Setenv("CODEX_HOME", home)
 	check(true)
 	t.Setenv("CODEX_CLI_PATH", shim)
 	check(true)
+	if short := panelShortPath(t, home); !samePath(home, short) {
+		t.Log("checking a real 8.3 profile path")
+		t.Setenv("CODEX_HOME", short)
+		t.Setenv("CODEX_CLI_PATH", filepath.Join(short, "tokenplan", "shim", filepath.Base(shim)))
+		check(true)
+		longShim := shim
+		shim = os.Getenv("CODEX_CLI_PATH")
+		save(short, "active")
+		check(true)
+		shim = longShim
+		save(home, "active")
+		t.Setenv("CODEX_HOME", home)
+	}
 	t.Setenv("CODEX_CLI_PATH", filepath.Join(base, "other.exe"))
 	check(false)
 	t.Setenv("CODEX_CLI_PATH", "")
@@ -148,6 +266,37 @@ func TestNativePanelRegisteredInstallOnly(t *testing.T) {
 	check(false)
 }
 
+func TestNativePanelHonorsUserSwitches(t *testing.T) {
+	t.Setenv("TOKENPLAN_NO_HUD", "0")
+	t.Setenv("TOKENPLAN_NO_SHIM", "0")
+	if !nativePanelEnabled() {
+		t.Fatal("zero must leave the panel enabled")
+	}
+	for _, k := range []string{"TOKENPLAN_NO_HUD", "TOKENPLAN_NO_SHIM"} {
+		t.Setenv(k, "1")
+		if nativePanelEnabled() {
+			t.Fatal("explicit opt-out ignored")
+		}
+		t.Setenv(k, "0")
+	}
+	for _, value := range []string{"", "1", "0", "inherited", "1 extra"} {
+		t.Setenv("TOKENPLAN_NO_UPDATE_CHECK", value)
+		env := nativePanelCommand("panel.exe", "home", panelDirs{}, desktopOwner{10, 134429797507013814}).Env
+		count := 0
+		for _, v := range env {
+			if strings.HasPrefix(v, "TOKENPLAN_NO_UPDATE_CHECK=") {
+				if v != "TOKENPLAN_NO_UPDATE_CHECK=1" {
+					t.Fatal("copied untrusted environment value")
+				}
+				count++
+			}
+		}
+		if (count == 1) != (value == "1") {
+			t.Fatal("wrong opt-out status")
+		}
+	}
+}
+
 func TestNativePanelProcessIsIsolated(t *testing.T) {
 	dirs, ok := panelFolders()
 	if !ok || dirs.local == "" || dirs.profile == "" || dirs.windows == "" || dirs.roaming == "" {
@@ -161,7 +310,8 @@ func TestNativePanelProcessIsIsolated(t *testing.T) {
 	for _, name := range []string{"TOKENPLAN_API_KEY", "OPENAI_API_KEY", "TOKENPLAN_HUD_LAUNCH", "NODE_OPTIONS", "PYTHONPATH", "CODEX_CLI_PATH", "PATH", "TEMP", "CODEX_HOME"} {
 		t.Setenv(name, "must-never-leak")
 	}
-	cmd := nativePanelCommand(exe, home, dirs)
+	t.Setenv("TOKENPLAN_DESKTOP_OWNER", "must-never-leak")
+	cmd := nativePanelCommand(exe, home, dirs, desktopOwner{10, 134429797507013814})
 	if !reflect.DeepEqual(cmd.Args, []string{exe, "--daemon", "--native-panel"}) || cmd.Dir != filepath.Dir(exe) ||
 		cmd.Stdin != nil || cmd.Stdout != nil || cmd.Stderr != nil || !cmd.SysProcAttr.HideWindow ||
 		!cmd.SysProcAttr.NoInheritHandles || cmd.SysProcAttr.CreationFlags&0x08000000 == 0 {
@@ -184,7 +334,7 @@ func TestNativePanelChild(t *testing.T) {
 	if expected == "" {
 		return
 	}
-	if os.Getenv("CODEX_HOME") != expected || os.Getenv("OPENAI_API_KEY") != "" || os.Getenv("TOKENPLAN_API_KEY") != "" {
+	if os.Getenv("TOKENPLAN_DESKTOP_OWNER") != "10:134429797507013814" || os.Getenv("CODEX_HOME") != expected || os.Getenv("OPENAI_API_KEY") != "" || os.Getenv("TOKENPLAN_API_KEY") != "" {
 		t.Fatal("invalid environment")
 	}
 	for _, stream := range []*os.File{os.Stdin, os.Stdout, os.Stderr} {

@@ -256,7 +256,7 @@ function toCodexCatalog(payload) {
 }
 
 // src/version.ts
-var VERSION = "1.8.2";
+var VERSION = "1.8.5";
 
 // src/gateway.ts
 var DEFAULT_API_BASE = "https://tokenplan.aipomogator.ru";
@@ -2314,12 +2314,9 @@ function hudProcess(exe, home) {
         await delay3(250);
         if (failed) throw failed;
         if (child.exitCode !== null && child.exitCode !== 0) break;
-        if (existsSync(claimed) && await running()) {
-          await delay3(1e3);
-          if (await running()) {
-            started = true;
-            return;
-          }
+        if (existsSync(claimed) && child.exitCode === 0) {
+          started = true;
+          return;
         }
       } while (Date.now() < deadline);
       throw new Error("\u041D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D \u0437\u0430\u043F\u0443\u0441\u043A \u043F\u0430\u043D\u0435\u043B\u0438 Tokenplan.");
