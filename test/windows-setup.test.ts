@@ -391,19 +391,38 @@ test("a missing AppX package and a denied process query stop setup with distinct
 // РИСК: тестовая копия node проверяет реальный опрос Windows, но не закрытие UI Codex.
 test("Windows process probe distinguishes a tray process from an Electron helper", {skip: process.platform !== "win32"}, async t => {
   const ctx = fixture(t);
-  const {copyFileSync} = await import("node:fs");
-  const exe = join(ctx.codexDir, "app", "ChatGPT.exe");
+  const {copyFileSync, realpathSync} = await import("node:fs");
+  // AppX supplies an absolute package location. TEMP on hosted Windows may
+  // use a short user directory alias while Get-Process reports the long path.
+  const packageRoot = realpathSync.native(ctx.codexDir);
+  const exe = join(packageRoot, "app", "ChatGPT.exe");
   copyFileSync(process.execPath, exe);
-  const idle = "process.stdin.once('data',()=>process.exit(0));setTimeout(()=>process.exit(1),45000)";
+  const idle = "process.stdin.once('data',()=>process.exit(0));setTimeout(()=>process.exit(1),45000);process.stdout.write('ready')";
   const target = spawn(exe, ["-e", idle], {windowsHide:true});
   const helper = spawn(exe, ["-e", idle, "--", "--type=renderer"], {windowsHide:true});
   const emitted: string[] = [];
   const opts = { stageDir:ctx.stage, env:process.env,
-    io:{ locateCodex:()=>ctx.codexDir, desktopTarget:(id:string)=>emitted.push(id) } };
+    io:{ locateCodex:()=>packageRoot, desktopTarget:(id:string)=>emitted.push(id) } };
   try {
+    await Promise.all([target, helper].map(async child => {
+      const [ready] = await once(child.stdout, "data", {signal: AbortSignal.timeout(15000)});
+      assert.equal(ready.toString(), "ready");
+    }));
+    const ps = join(process.env.SystemRoot!, "System32/WindowsPowerShell/v1.0/powershell.exe");
+    const raw = execFileSync(ps, ["-NoProfile", "-Command",
+      "(Get-Process -Id $PID).SessionId"], {encoding:"utf8", windowsHide:true}).trim();
+    assert.match(raw, /^\d+$/);
+    const session = Number(raw);
+    t.diagnostic('Windows process probe: session=' + session + ' canonicalized TEMP=' + (packageRoot !== ctx.codexDir));
     assert.equal(main(["check","interactive"],opts), 1);
-    assert.equal(emitted.length, 1);
-    assert.equal(Number(emitted[0]!.split(":")[0]), target.pid);
+    // Session 0 is a noninteractive service. It must block replacement but
+    // must never be selected for a Restart Manager shutdown.
+    if (session === 0) {
+      assert.deepEqual(emitted, []);
+    } else {
+      assert.equal(emitted.length, 1);
+      assert.equal(Number(emitted[0]!.split(":")[0]), target.pid);
+    }
     assert.equal(target.exitCode,null);
     assert.equal(helper.exitCode,null);
   } finally {
