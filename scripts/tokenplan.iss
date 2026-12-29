@@ -285,36 +285,51 @@ end;
 // created by someone else, or retargeted later, is not ours to overwrite.
 function StartMenuEntry(Remove: Boolean): Boolean;
 var
-  Home, Target, Link, Digest: String;
+  Home, Target, Link, Digest, Current: String;
+  Existing: Boolean;
 begin
   Result := False;
   Home := GetEnv('CODEX_HOME');
   if Home = '' then Home := AddBackslash(GetEnv('USERPROFILE')) + '.codex';
   Target := ExpandFileName(AddBackslash(Home) + 'tokenplan\hud\codex-hud.exe');
   Link := ExpandConstant('{userprograms}\Codex с Tokenplan.lnk');
-  if Remove and not FileExists(Link) then Exit;
+  Existing := FileExists(Link);
+  if (Remove or Automatic) and not Existing then Exit;
   if not Remove and not FileExists(Target) then begin
     Log('Tokenplan: Start menu HUD executable missing');
     Exit;
   end;
   try
-    if FileExists(Link) then begin
+    if Existing then begin
       // The target may be gone by the time an interrupted uninstall resumes.
       // Never resolve a dangling link or adopt an untracked user shortcut.
       if not RegQueryStringValue(HKCU, ShortcutKey, 'TokenplanShortcutSHA256', Digest) then Exit;
       if CompareText(Digest, GetSHA256OfFile(Link)) <> 0 then Exit;
-      if Remove then Result := DeleteFile(Link) else Result := True;
-    end else if not Remove then begin
+      if Remove then begin
+        Result := DeleteFile(Link);
+        Exit;
+      end;
+      // Upgrade only our original shortcut, once. Leave user replacements
+      // and shortcuts removed by the user alone during automatic updates.
+      if RegQueryStringValue(HKCU, ShortcutKey, 'TokenplanDesktopShortcutSHA256', Current)
+        and (CompareText(Digest, Current) = 0) then begin
+        Result := True;
+        Exit;
+      end;
+    end;
+    if not Remove then begin
       if not ForceDirectories(ExtractFileDir(Link)) then begin
         Log('Tokenplan: Start menu Programs folder unavailable');
         Exit;
       end;
       CreateShellLink(Link, 'Открыть Codex Desktop с панелью остатка Tokenplan',
-        Target, '--daemon', ExtractFileDir(Target), '', 0, SW_SHOWNORMAL);
+        Target, '--daemon --open-desktop', ExtractFileDir(Target), '', 0, SW_SHOWNORMAL);
       if not FileExists(Link) then Exit;
       Digest := GetSHA256OfFile(Link);
       Result := RegWriteStringValue(HKCU, ShortcutKey, 'TokenplanShortcutSHA256', Digest);
-      if not Result and (CompareText(Digest, GetSHA256OfFile(Link)) = 0) then
+      if Result then
+        RegWriteStringValue(HKCU, ShortcutKey, 'TokenplanDesktopShortcutSHA256', Digest)
+      else if not Existing and (CompareText(Digest, GetSHA256OfFile(Link)) = 0) then
         DeleteFile(Link);
     end;
   except
@@ -373,6 +388,7 @@ begin
         FinishText := 'Файлы установлены, но подключение не завершено. Проверьте вход и запустите тот же установщик Tokenplan.';
     end;
   end;
+  if Connected and Automatic then StartMenuEntry(False);
   if Connected and not Automatic then begin
     FinishHeading := 'Tokenplan установлен';
     FinishText := 'Нажмите «Завершить», и мастер откроет Codex. В новом чате выберите модель с меткой Tokenplan.' + #13#10 + #13#10;
@@ -409,5 +425,6 @@ begin
     SuppressibleMsgBox(Reason, mbInformation, MB_OK, IDOK);
   StartMenuEntry(True);
   RegDeleteValue(HKCU, ShortcutKey, 'TokenplanShortcutSHA256');
+  RegDeleteValue(HKCU, ShortcutKey, 'TokenplanDesktopShortcutSHA256');
   RegDeleteKeyIfEmpty(HKCU, ShortcutKey);
 end;

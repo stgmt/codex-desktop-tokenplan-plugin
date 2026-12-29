@@ -561,7 +561,7 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
     assert.fail(`Missing Start menu shortcut: Programs exists=${folder}, HUD exists=${existsSync(hudTarget)}, Tokenplan links=${links}`);
   }
   const firstItem = menuItem();
-  assert.equal(firstItem.args, "--daemon");
+  assert.equal(firstItem.args, "--daemon --open-desktop");
   const shortcutDigest = () => createHash("sha256").update(readFileSync(menuPath)).digest("hex");
   const receipt = () => ps(`(Get-ItemProperty -LiteralPath '${shortcutKey}').TokenplanShortcutSHA256`).toLowerCase();
   assert.equal(receipt(), shortcutDigest(), "installer did not record its own shortcut");
@@ -662,6 +662,15 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
     const signedOut = join(home, "tokenplan", "signed-out");
     const saved = [profile, config, loggedOut ? signedOut : key].map(path => ({ path, bytes: readFileSync(path) }));
     const before = seenPaths.length;
+    // Exercise the previous owned shortcut and the already updated shortcut
+    // separately, including the real automatic installer handoff.
+    if (!loggedOut) {
+      ps(`$folder=(New-Object -ComObject Shell.Application).NameSpace('${programs.replaceAll("'", "''")}'); ` +
+        `$link=$folder.ParseName('${menuName}').GetLink; $link.Arguments='--daemon'; $link.Save()`);
+      assert.equal(menuItem().args, "--daemon");
+      ps(`Set-ItemProperty -LiteralPath '${shortcutKey}' -Name TokenplanShortcutSHA256 -Value '${shortcutDigest()}'; ` +
+        `Remove-ItemProperty -LiteralPath '${shortcutKey}' -Name TokenplanDesktopShortcutSHA256`);
+    }
     const link = shortcutDigest();
     const prior = JSON.parse(readFileSync(marker, "utf8"));
     const previousCli = readFileSync(cli, "utf8") + "\n// automatic update fixture\n";
@@ -695,6 +704,7 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
       } finally { writeFileSync(profile, installedProfile); }
     }
     // Exercise the same PowerShell handoff as the installed update worker.
+    assert.equal(shortcutDigest(), link, "a rejected update changed the shortcut");
     // Inno remembers the test installation directory from the first setup.
     const setupHash = createHash("sha256").update(readFileSync(setup)).digest("hex");
     const result = await runWindowsInstaller(setup, setupHash, from, {
@@ -707,8 +717,9 @@ test("Windows setup: reject failed login, retry, enable in Codex and uninstall",
     assert.equal(JSON.parse(readFileSync(manifest, "utf8")).version, original.version);
     assert.equal(JSON.parse(readFileSync(marker, "utf8")).phase, "active");
     assert.equal(displayVersion(), original.version);
-    assert.equal(shortcutDigest(), link);
-    assert.equal(receipt(), link);
+    if (loggedOut) assert.equal(shortcutDigest(), link, "the current shortcut was rewritten");
+    else assert.notEqual(shortcutDigest(), link, "the old shortcut was not upgraded");
+    assert.equal(receipt(), shortcutDigest());
     assert.deepEqual(menuItem(), firstItem);
     assert.equal(seenPaths.length, before, "automatic upgrade attempted an account or catalog request");
     for (const { path, bytes } of saved) assert.ok(readFileSync(path).equals(bytes), "automatic upgrade changed the session or Codex configuration");
