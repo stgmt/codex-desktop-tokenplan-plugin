@@ -3,6 +3,8 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { runWindowsInstaller } from "../src/windows-update.ts";
 import { test, type TestContext } from "node:test";
 
 import { checkForUpdate, newerVersion, readRelease, type UpdateHost } from "../src/update.ts";
@@ -52,7 +54,7 @@ async function fixture(t: TestContext) {
       assert.equal(state.events.at(-1), "installing");
       assert.equal(await readFile(file, "utf8"), body);
       assert.equal(target.version, "1.6.0");
-      return state.failure ? "not-installed" : "handed-off";
+      return state.failure ? "not-installed" : "installed";
     },
   };
   const run = () => checkForUpdate(host,async (url, opts) => {
@@ -78,7 +80,7 @@ test("download can finish during work, but handoff waits for exit and checks the
   };
   await run();
   assert.equal(state.installed,1);
-  assert.deepEqual(state.events,["checking","downloading","waiting-for-exit","installing"]);
+  assert.deepEqual(state.events,["checking","downloading","waiting-for-exit","installing","installed"]);
   const base="https://github.com/stgmt/codex-desktop-tokenplan-plugin/releases/";
   const feed=base+"latest/download/tokenplan-windows.json";
   assert.deepEqual(state.requests,[feed,base+"download/v1.6.0/Tokenplan-Codex-1.6.0-x64.exe",state.redirect,feed]);
@@ -131,4 +133,18 @@ test("network failure does not launch setup", async t => {
   await assert.rejects(checkForUpdate(host, async () => new Response(null,{status:503})));
   assert.equal(state.installed,0);
   assert.deepEqual(await readdir(host.cache),[]);
+});
+
+test("Windows requires the child exit receipt and refuses a changed file", {
+  skip: process.platform !== "win32",
+}, async () => {
+  // РИСК: используем системную утилиту, отвергающую ключи Inno. Полный цикл
+  // с настоящим Inno проверяет отдельный сценарий Windows в integration.test.ts.
+  const exe = join(process.env.SystemRoot!, "System32", "whoami.exe");
+  const actual = createHash("sha256").update(await readFile(exe)).digest("hex");
+  const expected = spawnSync(exe, ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TPAUTO=1.5.6"],
+    {windowsHide:true, stdio:"ignore"}).status;
+  assert.ok(expected !== null && expected !== 0);
+  assert.equal(await runWindowsInstaller(exe, actual, "1.5.6", process.env), expected);
+  await assert.rejects(runWindowsInstaller(exe, "0".repeat(64), "1.5.6", process.env));
 });

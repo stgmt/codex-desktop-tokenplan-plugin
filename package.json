@@ -1,6 +1,6 @@
 {
   "name": "codex-desktop-tokenplan-plugin",
-  "version": "1.6.0",
+  "version": "1.6.2",
   "description": "Подключает модели Tokenplan к Codex Desktop на Windows и показывает остаток подписки на неделю и месяц.",
   "license": "MIT",
   "type": "module",

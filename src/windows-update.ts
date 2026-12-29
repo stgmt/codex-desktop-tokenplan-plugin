@@ -1,9 +1,8 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { readFile, lstat, mkdir, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { once } from "node:events";
 import { promisify } from "node:util";
 import { checkForUpdate, type Release } from "./update.ts";
 import { withSessionLock } from "./session.ts";
@@ -30,32 +29,39 @@ foreach($app in $apps) { $app.WaitForExit() }
 const INSTALL = String.raw`
 $ErrorActionPreference='Stop'
 $file=$env:TP_INSTALLER
-$code=-1
 $stream=$null
-$dir=[IO.Path]::GetDirectoryName($file)
 try {
-  # Release the old bundled node.exe before setup updates its own runtime.
-  $worker=Get-Process -Id ([int]$env:TP_WORKER) -ErrorAction SilentlyContinue
-  if ($worker -and !$worker.WaitForExit(30000)) { throw 'Worker still active' }
   $stream=[IO.File]::Open($file, 'Open', 'Read', 'Read')
-  if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne $env:TP_DIGEST) {throw 'Installer changed'}
-  $info=New-Object Diagnostics.ProcessStartInfo
+  $sha=[Security.Cryptography.SHA256]::Create()
+  try { $actual=[BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
+  finally { $sha.Dispose() }
+  if ($actual -ne $env:TP_DIGEST) {throw 'Installer changed'}
+  $info=[Diagnostics.ProcessStartInfo]::new()
   $info.FileName=$file
   $info.UseShellExecute=$false
   $info.CreateNoWindow=$true
   $info.Arguments='/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TPAUTO=' + $env:TP_FROM
   $p=[Diagnostics.Process]::Start($info)
   $p.WaitForExit()
-  $code=$p.ExitCode
+  [Console]::WriteLine([int]$p.ExitCode)
 } finally {
   if ($stream) { $stream.Dispose() }
-  $receipt=@{from=$env:TP_FROM; to=$env:TP_TO; exitCode=$code; time=[DateTime]::UtcNow.ToString('o')}
-  [IO.File]::WriteAllText((Join-Path ([IO.Path]::GetDirectoryName($dir)) 'last-install.json'), ($receipt|ConvertTo-Json -Compress))
-  for ($i=0; $i -lt 20; $i++) {
-    try { [IO.File]::Delete($file); [IO.Directory]::Delete($dir); break } catch { Start-Sleep -Milliseconds 250 }
-  }
 }
 `;
+
+// A detached Windows PowerShell can exit with status zero without running
+// its command. Keep the parent alive until setup returns its own exit code.
+export async function runWindowsInstaller(file: string, hash: string, from: string, env: NodeJS.ProcessEnv): Promise<number> {
+  if (!env.SystemRoot || !/^\d+\.\d+\.\d+$/.test(from)) throw Error("Invalid update environment");
+  const shell = join(env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const { stdout } = await execute(shell, ["-NoProfile", "-NonInteractive", "-Command", INSTALL], {
+    windowsHide: true, cwd: dirname(file),
+    env: { ...env, TP_INSTALLER:file, TP_DIGEST:hash, TP_FROM:from },
+  });
+  const result = stdout.trim();
+  if (!/^\d+$/.test(result)) throw Error("No installer receipt");
+  return Number(result);
+}
 
 export async function automaticUpdate(cli: string, env = process.env) {
   if (process.platform !== "win32" || env.TOKENPLAN_NO_UPDATE_CHECK === "1" ||
@@ -112,14 +118,12 @@ export async function automaticUpdate(cli: string, env = process.env) {
         },
         async install(path: string, release: Release) {
           if (!await stillInstalled() || dirname(dirname(path)) !== cache) return "not-installed";
-          const child = spawn(shell, [...flags, INSTALL], {
-            detached:true, windowsHide:true, stdio:"ignore", cwd:cache,
-            env:{...env, TP_INSTALLER:path, TP_DIGEST:release.sha256, TP_FROM:VERSION,
-              TP_TO:release.version, TP_WORKER:String(process.pid)},
-          });
-          await once(child, "spawn");
-          child.unref();
-          return "handed-off";
+          const exitCode = await runWindowsInstaller(path, release.sha256, VERSION, env);
+          const installed = await installedVersion();
+          await writeAtomic(join(cache, "last-install.json"), JSON.stringify({
+            from:VERSION, to:release.version, installed, exitCode, time:new Date().toISOString(),
+          }) + "\n");
+          return exitCode === 0 && installed === release.version ? "installed" : "not-installed";
         },
       });
     } catch {

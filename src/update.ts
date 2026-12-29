@@ -91,7 +91,7 @@ export interface UpdateHost {
   current: string;
   stillInstalled(): Promise<boolean>;
   waitUntilClosed(): Promise<boolean>;
-  install(path: string, release: Release): Promise<"handed-off" | "not-installed">;
+  install(path: string, release: Release): Promise<"installed" | "not-installed">;
   report(state: string, next?: string): Promise<void>;
 }
 
@@ -105,7 +105,6 @@ export async function checkForUpdate(host: UpdateHost, get: Get = fetch, key?: K
   const name = "Tokenplan-Codex-" + release.version + "-x64.exe";
   const dir = await mkdtemp(join(host.cache, "download-"));
   const file = join(dir, name);
-  let handedOff = false;
   try {
     await host.report("downloading", release.version);
     await pipeline(download(RELEASES + "/download/v" + release.version + "/" + name, release.bytes, 300_000, get),
@@ -121,9 +120,8 @@ export async function checkForUpdate(host: UpdateHost, get: Get = fetch, key?: K
     await checkInstaller(file, release);
     await host.report("installing", release.version);
     const result = await host.install(file, release);
-    handedOff = result === "handed-off";
-    if (!handedOff) await host.report(result, release.version);
+    await host.report(result, release.version);
   } finally {
-    if (!handedOff) await rm(dir, {recursive:true, force:true, maxRetries:20, retryDelay:250});
+    await rm(dir, {recursive:true, force:true, maxRetries:20, retryDelay:250});
   }
 }
