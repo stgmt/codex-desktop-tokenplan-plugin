@@ -382,7 +382,7 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
       const managed = digest(profile), original = hash(backup);
       save('active'); // Prove the journal can be replaced before revoking the device.
       configure('uninstall');
-      save('profile', state.files, { managed, original, credential: digest(key) });
+      save('profile', state.files, { managed, original, credential: hash(key) });
     }
     if (state.phase === 'profile') {
       const { managed, original, credential } = state.cleanup;
@@ -391,6 +391,9 @@ export function runSetup(argv = process.argv.slice(2), options = {}) {
       if (existsSync(key)) {
         if (digest(key) !== credential) throw Error('Данные подключения изменились во время удаления.');
         unlinkSync(key);
+      } else if (credential === null) {
+        const marker = join(dirname(key), 'signed-out');
+        if (existsSync(marker) && readFileSync(marker, 'utf8') === 'tokenplan-signed-out-v1\n') unlinkSync(marker);
       }
       if (!restored) {
         if (original === null) unlinkSync(profile);

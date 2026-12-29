@@ -1,12 +1,12 @@
 {
   "name": "codex-desktop-tokenplan",
-  "version": "1.5.3",
+  "version": "1.5.4",
   "description": "Подключает модели Tokenplan к Codex Desktop на Windows и показывает остаток подписки на неделю и месяц.",
   "homepage": "https://tokenplan.aipomogator.ru/",
   "interface": {
     "displayName": "Tokenplan",
     "shortDescription": "Модели и остаток",
-    "longDescription": "Запустите установщик Tokenplan для Windows и подтвердите вход в браузере. Откройте новый чат и выберите в списке модель с пометкой «Tokenplan ·». Перед выбором модели виден остаток подписки на неделю и месяц. Если нужен повторный вход, закройте Codex, запустите установщик Tokenplan и подтвердите вход в браузере.",
+    "longDescription": "Запустите установщик Tokenplan для Windows и подтвердите вход в браузере. Откройте новый чат и выберите в списке модель с пометкой «Tokenplan ·». Перед выбором модели виден остаток подписки на неделю и месяц. Для входа или выхода нажмите шестерёнку рядом с остатком подписки. Подтвердите новый вход в браузере.",
     "developerName": "Tokenplan",
     "websiteURL": "https://tokenplan.aipomogator.ru/",
     "brandColor": "#FF7650",

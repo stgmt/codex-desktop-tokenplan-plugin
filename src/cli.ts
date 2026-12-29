@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { existsSync, realpathSync } from "node:fs";
-import { lstat, mkdir, open, readFile, readdir, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { lstat, open, readFile, readdir, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { basename, dirname, join, resolve } from "node:path";
@@ -11,7 +11,8 @@ import { activateHud, hudEnvironment } from "./hud-lifecycle.ts";
 import { isHudRunning } from "./hud-process.ts";
 import { setTimeout as delay } from "node:timers/promises";
 
-import { codexHomeOf, effectiveApiBase, effectiveGatewayBase, pathsFor, readCredential, writeCredential, INSTALL_HINT } from "./credential.ts";
+import { codexHomeOf, effectiveApiBase, effectiveGatewayBase, pathsFor, readCredential, writeAtomic, writeCredential, INSTALL_HINT } from "./credential.ts";
+import { changeSession, SessionChanged, signedOut, withSessionLock } from "./session.ts";
 import { installUsagePrompt, removeUsagePrompt, usagePromptPath } from "./usage-prompt.ts";
 import { runDoctor } from "./doctor.ts";
 import {
@@ -75,11 +76,13 @@ export interface Options {
   noBrowser: boolean;
 }
 
-const USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|auth> [options]
+const USAGE = `usage: tokenplan-codex <install|login|logout|refresh|uninstall|usage|doctor|auth> [options]
 
   install (setup)  device login (or --paste), validate the key, write the credential,
                    the model catalog and the "tokenplan" provider (native default untouched);
                    on Windows also installs the merged-picker shim via CODEX_CLI_PATH
+  login            войти в Tokenplan в уже установленном профиле Codex
+  logout           отключить это устройство, сохранив плагин и настройки Codex
   refresh          rewrite the catalog from GET /v1/models and check for a newer release
   uninstall        roll back Tokenplan settings and remove the credential and catalog
   usage            остаток подписки Tokenplan на неделю и месяц (--json для точных значений)
@@ -131,18 +134,6 @@ function parseArgs(argv: string[]): { command: string | undefined; options: Opti
     else throw new UsageError(`unknown argument: ${arg}`);
   }
   return { command, options };
-}
-
-async function writeAtomic(path: string, text: string | Buffer): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
-  const file = await open(tmp, "wx", 0o600);
-  try {
-    try { await file.writeFile(text); } finally { await file.close(); }
-    await rename(tmp, path);
-  } finally {
-    await rm(tmp, { force: true });
-  }
 }
 
 // Windows user environment: Desktop inherits it on launch and resolves its
@@ -262,7 +253,16 @@ function showDeviceLogin(url: string, reconnect: boolean, expiresIn: number): vo
     $code = $link.Query.Substring('?user_code='.Length)
     $question = if ($login.reconnect) { 'Старый ключ устройства больше не действует. Подключить Tokenplan заново?' } else { 'Открыть Tokenplan в браузере для подключения этого устройства?' }
     $message = $question + [Environment]::NewLine + [Environment]::NewLine + 'Ваш код входа — ' + $code + [Environment]::NewLine + 'Проверьте код и аккаунт на сайте ' + $link.Host + '. Никому не передавайте этот код.'
-    $choice = [System.Windows.Forms.MessageBox]::Show($message, 'Вход в Tokenplan', 'YesNo', 'Question', 'Button2')
+    # A background helper cannot rely on being the foreground process in Codex.
+    $owner = New-Object System.Windows.Forms.Form
+    try {
+      $owner.TopMost = $true
+      $owner.ShowInTaskbar = $false
+      $owner.Opacity = 0
+      $owner.StartPosition = 'CenterScreen'
+      $owner.Show()
+      $choice = [System.Windows.Forms.MessageBox]::Show($owner, $message, 'Вход в Tokenplan', 'YesNo', 'Question', 'Button2')
+    } finally { $owner.Dispose() }
     if ($choice -ne 'Yes') { exit 2 }
     $start = New-Object System.Diagnostics.ProcessStartInfo
     $start.FileName = $link.AbsoluteUri
@@ -278,7 +278,7 @@ function showDeviceLogin(url: string, reconnect: boolean, expiresIn: number): vo
   if (result.error || result.status !== 0) throw new DeviceLoginError("BROWSER_FAILED");
 }
 
-async function login(options: Options, config: GatewayConfig, reconnect = false): Promise<LoginResult> {
+async function login(options: Options, config: GatewayConfig, reconnect = false, standalone = false): Promise<LoginResult> {
   if (options.paste) {
     const apiKey = await readPastedKey();
     return { apiKey, tokenId: null, deviceLabel: "pasted key", justIssued: false };
@@ -286,7 +286,7 @@ async function login(options: Options, config: GatewayConfig, reconnect = false)
   try {
     const start = await deviceStart(config.apiBase);
     const browser = !options.noBrowser && process.env.TOKENPLAN_NO_BROWSER !== "1";
-    if (browser && process.env.TOKENPLAN_SETUP_INTERACTIVE === "1") {
+    if (browser && ((standalone && process.platform === "win32") || process.env.TOKENPLAN_SETUP_INTERACTIVE === "1")) {
       const before = Date.now();
       showDeviceLogin(start.verificationUrl, reconnect, start.expiresIn);
       start.expiresIn -= (Date.now() - before) / 1000;
@@ -351,21 +351,23 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
   if (!managed && ((existsSync(p.profileBak) && !resumeBackup) || existsSync(desktopBak))) {
     throw new Error("Уже существует резервная копия настроек Codex. Сохраните её отдельно перед установкой.");
   }
-  if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1" && (!savedLogin || !managed)) {
+  const disconnected = managed && !savedLogin && await signedOut(p);
+  if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1" && ((!savedLogin && !disconnected) || !managed)) {
     reportSetup(!managed ? "PROFILE_MISSING" : "CREDENTIAL_INVALID");
     throw new Error("Установленный профиль Tokenplan повреждён или заменён. Обновление остановлено.");
   }
   if (savedLogin && savedLogin.gateway_base !== config.gatewayBase) {
     throw new Error("Gateway changed. Disconnect the previous Tokenplan profile before changing servers.");
   }
-  let loginResult: LoginResult = savedLogin && !options.paste
+  if (disconnected && options.paste) throw new Error("Для входа в установленный профиль используйте login.");
+  let loginResult: LoginResult | null = disconnected ? null : savedLogin && !options.paste
     ? {apiKey: savedLogin.api_key, tokenId: savedLogin.token_id, deviceLabel: savedLogin.device_label, justIssued: false}
     : await login(options, config);
 
   // Fail-closed key validation before anything is stored. Любой сбой после
   // выдачи ключа (валидация, запись учёта/каталога/профиля) отзываем устройство
   // и восстанавливаем прежний файл учёта: иначе каждый повторный install сжигает слот из 5 устройств.
-  let models;
+  let models: Awaited<ReturnType<typeof fetchModels>> | undefined;
   const undo: Array<() => Promise<void>> = [];
   async function replace(path: string, change: () => Promise<void>) {
     const saved = existsSync(path) ? await readFile(path) : null;
@@ -379,7 +381,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
   let hudNote = "";
   let step: SetupNotice = "GATEWAY_UNAVAILABLE";
   try {
-    try {
+    if (loginResult) try {
       models = await fetchModels(config.gatewayBase, loginResult.apiKey, FETCH_TIMEOUT_MS);
     } catch (error) {
       // Reusing a valid key never starts a device flow. A previously active
@@ -423,7 +425,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     const staged = initial ? `${pending} initial\n` : changing ? `${pending} update\n` : profileText;
     const resuming = staged !== profileText && existingText === staged;
     if (managed && !resuming) checkDesktopProvider(desktopExisting, existing, config.gatewayBase, "install");
-    const credential = {
+    const credential = loginResult && {
       version: 1 as const,
       api_key: loginResult.apiKey,
       token_id: loginResult.tokenId,
@@ -432,12 +434,13 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
     };
     const needsBackup = existingText !== null && !managed;
     step = "CONNECT_FAILED";
-    await replace(p.credential, () => writeCredential(p.credential, needsBackup
-      ? { ...credential, pending_profile_backup: stamp } : credential));
-
-    const catalogText = `${JSON.stringify(models.catalog, null, 2)}\n`;
-    await replace(p.catalog, () => writeAtomic(p.catalog, catalogText));
-    console.log(`${p.catalog}: ${models.catalog.models.length} models`);
+    if (credential && models) {
+      await replace(p.credential, () => writeCredential(p.credential, needsBackup
+        ? { ...credential, pending_profile_backup: stamp } : credential));
+      const catalogText = `${JSON.stringify(models.catalog, null, 2)}\n`;
+      await replace(p.catalog, () => writeAtomic(p.catalog, catalogText));
+      console.log(`${p.catalog}: ${models.catalog.models.length} models`);
+    }
 
     // Бэкап хранит именно до-плагинный оригинал: профиль, который мы сами ведём
     // (маркер), в бэкап не копируем, иначе reinstall затёр бы оригинал своим же.
@@ -448,7 +451,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
       throw new Error("Копия профиля изменилась во время подключения. Проверьте её перед повтором.");
     }
     await replace(p.profile, () => writeAtomic(p.profile, staged));
-    if (needsBackup) await writeCredential(p.credential, credential);
+    if (needsBackup && credential) await writeCredential(p.credential, credential);
 
     // Codex Desktop reads <CODEX_HOME>/config.toml, not the CLI profile: add
     // only the provider table there (the native default stays), with a
@@ -529,7 +532,7 @@ async function install(options: Options, config: GatewayConfig): Promise<void> {
         console.error(`Tokenplan rollback incomplete: ${(failure as Error).message}`);
       }
     }
-    if (loginResult.justIssued && loginResult.tokenId) {
+    if (loginResult?.justIssued && loginResult.tokenId) {
       await revokeDevice(config.apiBase, loginResult.apiKey, loginResult.tokenId).catch(() => {
         console.error("Tokenplan: could not revoke the new device; check your connected devices.");
       });
@@ -577,7 +580,8 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
   const desktopPath = join(options.codexHome, "config.toml");
   const desktopBak = join(options.codexHome, "config.toml.bak-tokenplan");
   const credential = await readCredential(p.credential);
-  if (!credential && process.env.TOKENPLAN_REQUIRE_PROFILE === "1") {
+  const disconnected = !credential && await signedOut(p);
+  if (!credential && !disconnected && process.env.TOKENPLAN_REQUIRE_PROFILE === "1") {
     reportSetup("CREDENTIAL_INVALID");
     throw new Error("Данные подключения Tokenplan недоступны. Удаление остановлено до проверки устройства.");
   }
@@ -614,7 +618,7 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
     const profile = parseProfile(await readFile(p.profile, "utf8"));
     const restored = restoreDesktopConfig(current, original, {
       profile,
-      baseUrl: credential?.gateway_base ?? "",
+      baseUrl: credential?.gateway_base ?? (disconnected ? config.gatewayBase : ""),
       catalogPath: p.catalog,
     });
     await disconnectDevice();
@@ -672,6 +676,7 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
   }
   // Windows setup journals the remaining two files before removing either.
   if (process.env.TOKENPLAN_REQUIRE_PROFILE === "1") return;
+  if (disconnected) await rm(p.signedOut);
   await rm(p.credential, {force:true});
   try { await rmdir(p.tokenplanDir); } catch (error) {
     if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
@@ -691,8 +696,8 @@ async function uninstall(options: Options, config: GatewayConfig): Promise<void>
 async function usage(options: Options, config: GatewayConfig): Promise<void> {
   const p = pathsFor(options.codexHome);
   const credential = await readCredential(p.credential);
-  const reconnect = "Закройте Codex, запустите установщик Tokenplan и подтвердите вход в браузере.";
-  if (!credential) throw new Error("Нет входа в Tokenplan. Для восстановления подключения обратитесь в поддержку Tokenplan.");
+  const reconnect = "Войдите заново через меню Tokenplan или команду login.";
+  if (!credential) throw new Error(`Нет входа в Tokenplan. ${reconnect}`);
   // Error bodies and JSON parser errors can contain private gateway data.
   const result = await fetchUsage(effectiveApiBase(credential, config.apiBase), credential.api_key)
     .catch((error: unknown) => error instanceof DeviceKeyDenied ? error : null);
@@ -702,7 +707,6 @@ async function usage(options: Options, config: GatewayConfig): Promise<void> {
     throw new Error("Подключение Tokenplan изменилось. Повторите запрос остатка.");
   }
   if (result instanceof DeviceKeyDenied) {
-    if (!credential.token_id) throw new Error("Ключ Tokenplan отклонён. Проверьте ключ в личном кабинете Tokenplan.");
     throw new Error(`Ключ Tokenplan отклонён. ${reconnect}`);
   }
   if (!result) throw new Error("Не удалось получить остаток Tokenplan. Проверьте подключение к интернету и повторите запрос.");
@@ -722,17 +726,26 @@ export async function main(argv: string[]): Promise<number> {
   try {
     parsed = parseArgs(argv);
   } catch (error) {
+    if (argv.includes("login") || argv.includes("logout")) {
+      console.error("Неверные параметры подключения Tokenplan.");
+      return 2;
+    }
     console.error(`tokenplan-codex: ${(error as Error).message}\n\n${USAGE}`);
     return 2;
   }
   const { command, options } = parsed;
   try {
     const config = gatewayConfig(options.apiBase, options.gatewayBase);
-    if (command === "install" || command === "setup") await install(options, config);
+    if (command === "login" || command === "logout") {
+      if (options.paste) throw new UsageError("--paste доступен только при установке.");
+      return await withSessionLock(options.codexHome, () => changeSession(command, options.codexHome, config,
+        reconnect => login(options, config, reconnect, true)));
+    }
+    if (command === "install" || command === "setup") await withSessionLock(options.codexHome, () => install(options, config));
     else if (command === "refresh") {
-      await refresh(options, config);
+      await withSessionLock(options.codexHome, () => refresh(options, config));
       await maybeNotifyUpdate();
-    } else if (command === "uninstall") await uninstall(options, config);
+    } else if (command === "uninstall") await withSessionLock(options.codexHome, () => uninstall(options, config));
     else if (command === "usage") await usage(options, config);
     else if (command === "doctor") {
       const result = await runDoctor(options.codexHome, config);
@@ -747,6 +760,18 @@ export async function main(argv: string[]): Promise<number> {
   } catch (error) {
     // A failed refresh from the hook keeps the last catalog and must not disturb the session.
     if (command === "refresh" && options.hook) return 0;
+    if (error instanceof SessionChanged) { console.error(error.message); return 3; }
+    if (command === "login" || command === "logout") {
+      if (error instanceof UsageError) { console.error(error.message); return 2; }
+      if (error instanceof DeviceLoginError && ["LOGIN_DENIED", "LOGIN_EXPIRED"].includes(error.code)) {
+        console.error("Вход отменён или срок действия кода истёк.");
+        return 4;
+      }
+      // Transport, TOML and JSON exceptions may contain a private link or key.
+      console.error(command === "login" ? "Не удалось войти в Tokenplan. Повторите вход." :
+        "Не удалось отключить устройство Tokenplan. Повторите выход.");
+      return 1;
+    }
     if (error instanceof DeviceLoginError) reportSetup(error.code);
     if (process.env.TOKENPLAN_SETUP_REPORT !== "1") console.error(`tokenplan-codex: ${(error as Error).message}`);
     if (error instanceof EmptyCatalogError && (command === 'install' || command === 'setup')) return 21;

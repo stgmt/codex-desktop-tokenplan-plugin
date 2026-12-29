@@ -266,7 +266,7 @@ for (const change of usageChanges) {
       const result = await runCli(pair.first, "usage", ...mode);
       assert.equal(pair.firstRequests(), 1);
       assert.doesNotMatch(result.stdout + result.stderr, /Usage-A|test-only-usage-/);
-      if (change === "revoked") assert.match(result.stderr, /Закройте Codex, запустите установщик Tokenplan и подтвердите вход в браузере/);
+      if (change === "revoked") assert.match(result.stderr, /Войдите заново через меню Tokenplan или команду login/);
       if (change === "ambiguous-401") {
         assert.match(result.stderr, /Не удалось получить остаток Tokenplan/);
         assert.doesNotMatch(result.stderr, /установщик|Ключ Tokenplan отклонён/);

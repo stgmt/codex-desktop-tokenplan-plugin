@@ -15,6 +15,7 @@ export interface Paths {
   codexHome: string;
   tokenplanDir: string;
   credential: string;
+  signedOut: string;
   catalog: string;
   profile: string;
   profileBak: string;
@@ -30,6 +31,7 @@ export function pathsFor(codexHome: string): Paths {
     codexHome,
     tokenplanDir,
     credential: join(tokenplanDir, "credential.json"),
+    signedOut: join(tokenplanDir, "signed-out"),
     catalog: join(tokenplanDir, "models.json"),
     profile: join(codexHome, "tokenplan.config.toml"),
     profileBak: join(codexHome, "tokenplan.config.toml.bak"),
@@ -38,7 +40,15 @@ export function pathsFor(codexHome: string): Paths {
 
 export async function readCredential(path: string): Promise<Credential | null> {
   try {
-    const parsed = JSON.parse(await readFile(path, "utf8")) as Partial<Credential>;
+    return parseCredential(await readFile(path, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+export function parseCredential(text: string): Credential | null {
+  try {
+    const parsed = JSON.parse(text) as Partial<Credential>;
     if (!parsed || typeof parsed.api_key !== "string" || parsed.api_key === "") return null;
     return {
       version: 1,
@@ -77,15 +87,20 @@ export async function writeCredential(path: string, credential: Credential): Pro
   const dir = dirname(path);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   await chmod(dir, 0o700).catch(() => undefined);
+  await writeAtomic(path, `${JSON.stringify(credential, null, 2)}\n`);
+  await chmod(path, 0o600).catch(() => undefined);
+}
+
+export async function writeAtomic(path: string, text: string | Buffer): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
   const file = await open(tmp, "wx", 0o600);
   try {
-    try { await file.writeFile(`${JSON.stringify(credential, null, 2)}\n`); } finally { await file.close(); }
+    try { await file.writeFile(text); } finally { await file.close(); }
     await rename(tmp, path);
   } finally {
     await rm(tmp, { force: true });
   }
-  await chmod(path, 0o600).catch(() => undefined);
 }
 
-export const INSTALL_HINT = "run install first: node dist/cli.js install";
+export const INSTALL_HINT = "После выхода нажмите шестерёнку в Codex или выполните node dist/cli.js login. Для первой установки выполните node dist/cli.js install.";
