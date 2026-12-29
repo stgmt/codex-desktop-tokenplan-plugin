@@ -20,8 +20,8 @@ DisableWelcomePage=no
 [Languages]
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 [Messages]
-WelcomeLabel2=Сохраните работу и полностью закройте Codex Desktop.%n%nПри первом подключении сверьте код и подтвердите вход в браузере. Если вы уже подключены, мастер сохранит действующий вход.%n%nПанель расхода использует локальное подключение к Codex Desktop в режиме отладки.
-ConfirmUninstall=Закройте Codex Desktop и подключитесь к интернету. Мастер отключит это устройство от Tokenplan и удалит плагин и панель расхода. Подписка и другие устройства сохранятся.%n%nПродолжить удаление?
+WelcomeLabel2=Сохраните работу и полностью закройте Codex Desktop.%n%nПри первом подключении сверьте код и подтвердите вход в браузере. Если вы уже подключены, мастер сохранит действующий вход.%n%nПанель остатка использует локальное подключение к Codex Desktop в режиме отладки.
+ConfirmUninstall=Закройте Codex Desktop и подключитесь к интернету. Мастер отключит это устройство от Tokenplan и удалит плагин и панель остатка. Подписка и другие устройства сохранятся.%n%nПродолжить удаление?
 [Files]
 Source: "{#NodeBinary}"; DestDir: "{app}\runtime"; DestName: "node.exe"; Flags: ignoreversion; Check: InitialCopy
 Source: "{#NodeLicense}"; DestDir: "{app}\runtime"; DestName: "LICENSE.txt"; Flags: ignoreversion; Check: InitialCopy
@@ -84,7 +84,7 @@ begin
   else if Line = 'TOKENPLAN_SETUP=DISCONNECT_FAILED' then
     Result := 'Не удалось подтвердить отключение устройства от Tokenplan. Проверьте интернет, закройте Codex Desktop и повторите удаление через установленные приложения Windows.'
   else if Line = 'TOKENPLAN_SETUP=HUD_FAILED' then
-    Result := 'Не удалось запустить панель расхода Tokenplan. Закройте Codex Desktop и другие запущенные панели расхода, затем повторите установку.'
+    Result := 'Не удалось запустить панель остатка Tokenplan. Закройте Codex Desktop и другие запущенные панели остатка, затем повторите установку.'
   else if Line = 'TOKENPLAN_SETUP=PICKER_FAILED' then
     Result := 'Не удалось подключить список моделей Tokenplan. Полностью закройте Codex Desktop и повторите установку.';
 end;
@@ -205,7 +205,7 @@ begin
         Log('Tokenplan: Start menu Programs folder unavailable');
         Exit;
       end;
-      CreateShellLink(Link, 'Открыть Codex Desktop с панелью расхода Tokenplan',
+      CreateShellLink(Link, 'Открыть Codex Desktop с панелью остатка Tokenplan',
         Target, '--daemon', ExtractFileDir(Target), '', 0, SW_SHOWNORMAL);
       if not FileExists(Link) then Exit;
       Digest := GetSHA256OfFile(Link);
@@ -261,7 +261,7 @@ begin
   end;
   if Connected then begin
     FinishHeading := 'Tokenplan подключён';
-    FinishText := 'Откройте новый чат и выберите модель с меткой Tokenplan. Перед выбором модели виден расход за 7 дней и за месяц.' + #13#10 + #13#10;
+    FinishText := 'Откройте новый чат и выберите модель с меткой Tokenplan. Перед выбором модели виден остаток подписки на неделю и месяц.' + #13#10 + #13#10;
     if StartMenuEntry(False) then
       FinishText := FinishText + 'Запускайте «Codex с Tokenplan» из меню «Пуск».'
     else

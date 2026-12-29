@@ -211,7 +211,7 @@ async function usagePair(t: TestContext, change?: typeof usageChanges[number] | 
     }
     const snapshot = change === "inactive" ? inactiveUsage : {
       account: { has_active_subscription: true, plan: user === 0 ? "Usage-A" : "Usage-B" },
-      weekly: { used_percent: user === 0 ? 11 : 100 / 15_000_000 },
+      weekly: { limit_percent: 50, used_percent: user === 0 ? 11 : 100 / 15_000_000 },
       monthly: { used_percent: user === 0 ? 33 : 44 },
     };
     response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(snapshot));
@@ -234,7 +234,7 @@ test("usage hides placeholder zero windows for an inactive subscription in text 
   const pair = await usagePair(t, "inactive");
   const text = await runCli(pair.first, "usage");
   assert.equal(text.code, 0);
-  assert.equal(text.stdout.trim(), "Нет подписки");
+  assert.equal(text.stdout.trim(), "Купить Токенплан");
   assert.doesNotMatch(text.stdout, /2025|Expired|%/);
   assert.equal(text.stderr, "");
   const raw = await runCli(pair.first, "usage", "--json");
@@ -247,7 +247,7 @@ test("usage keeps concurrent CODEX_HOME profiles separate and follows a replacem
   const [a, b] = await Promise.all([runCli(pair.first, "usage"), runCli(pair.second, "usage", "--json")]);
   assert.equal(a.code, 0);
   assert.equal(b.code, 0);
-  assert.match(a.stdout, /Usage-A[\s\S]*11%[\s\S]*33%/);
+  assert.match(a.stdout, /Usage-A[\s\S]*78%[\s\S]*67%/);
   assert.doesNotMatch(a.stdout, /Usage-B/);
   assert.equal(JSON.parse(b.stdout).account.plan, "Usage-B");
   assert.equal(JSON.parse(b.stdout).weekly.used_percent, 100 / 15_000_000);
@@ -256,7 +256,7 @@ test("usage keeps concurrent CODEX_HOME profiles separate and follows a replacem
   pair.switchUser();
   const changed = await runCli(pair.first, "usage");
   assert.equal(changed.code, 0);
-  assert.match(changed.stdout, /Usage-B[\s\S]*<1%[\s\S]*44%/);
+  assert.match(changed.stdout, /Usage-B[\s\S]*99%[\s\S]*56%/);
 });
 
 for (const change of usageChanges) {
@@ -268,7 +268,7 @@ for (const change of usageChanges) {
       assert.doesNotMatch(result.stdout + result.stderr, /Usage-A|test-only-usage-/);
       if (change === "revoked") assert.match(result.stderr, /Закройте Codex, запустите установщик Tokenplan и подтвердите вход в браузере/);
       if (change === "ambiguous-401") {
-        assert.match(result.stderr, /Не удалось получить расход Tokenplan/);
+        assert.match(result.stderr, /Не удалось получить остаток Tokenplan/);
         assert.doesNotMatch(result.stderr, /установщик|Ключ Tokenplan отклонён/);
       }
       assert.equal(result.code, 1);
@@ -811,7 +811,7 @@ test("Windows delivery: install, reinstall, refresh and remove the packaged Toke
         assert.match(result.stdout, /HUD pill installed/);
         assert.ok(readFileSync(installed).equals(bundled), "installed HUD differs from marketplace package");
       }
-      if (command === "usage") assert.match(result.stdout, /За последние 7 дней потрачено 20%/);
+      if (command === "usage") assert.match(result.stdout, /На неделю осталось 60%/);
     }
     assert.ok(!existsSync(installed));
     assert.ok(!existsSync(join(home, "tokenplan", "credential.json")));
@@ -878,8 +878,8 @@ test("install (device flow through a bare 429), usage, auth, usage prompt and un
 
     const usage = await runCli(home, "usage");
     assert.equal(usage.code, 0, usage.stderr);
-    assert.match(usage.stdout, /За последние 7 дней потрачено 20% месячного бюджета/);
-    assert.match(usage.stdout, /За месяц потрачено 40%/);
+    assert.match(usage.stdout, /На неделю осталось 60%/);
+    assert.match(usage.stdout, /На месяц осталось 60%/);
     assert.doesNotMatch(usage.stdout, /потолок|сброс/);
     assert.ok(!usage.stdout.includes(API_KEY));
 

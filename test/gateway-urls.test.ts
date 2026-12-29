@@ -156,30 +156,20 @@ test("usage distinguishes tiny nonzero charges from zero without changing raw pe
   const raw = { weekly: { used_percent: tiny }, monthly: { used_percent: 0.0999 } };
   stubFetch([() => jsonResponse(200, raw)]);
   const usage = await fetchUsage("https://gw.example", "key-1");
-  assert.match(formatUsage(usage), /За последние 7 дней потрачено <1% месячного бюджета\nЗа месяц потрачено <1%/);
+  assert.match(formatUsage(usage), /На неделю осталось —\nНа месяц осталось 99%/);
   assert.deepEqual(usage.raw, raw);
-  const boundaries = { weekly: { usedPercent: 0 }, monthly: { usedPercent: 0.1 }, raw: {} };
-  assert.match(formatUsage(boundaries), /За последние 7 дней потрачено 0% месячного бюджета\nЗа месяц потрачено <1%/);
-  boundaries.monthly.usedPercent = 99.9;
-  assert.match(formatUsage(boundaries), /За месяц потрачено 99%/);
-  boundaries.monthly.usedPercent = 99.99;
-  assert.match(formatUsage(boundaries), /За месяц потрачено 99%/);
 });
 
-test("usage accepts rolling and old weekly windows, hides artificial resets and floors consumption", async () => {
-  for (const weekly of [{ used_percent: 67, window_days: 7 }, { used_percent: 67, limit_percent: 50, resets_at: "2030-01-08" }]) {
-    const raw = { account: { plan: "Про", has_active_subscription: true, period_end: "2030-01-20T00:00:00Z" },
-      weekly, monthly: { used_percent: 75.6, resets_at: "2030-01-09" } };
-    stubFetch([() => jsonResponse(200, raw)]);
-    const usage = await fetchUsage("https://gw.example", "key-1");
-    const text = formatUsage(usage);
-    assert.match(text, /За последние 7 дней потрачено 67% месячного бюджета/);
-    assert.match(text, /За месяц потрачено 75%/);
-    assert.match(text, /2030-01-20/);
-    assert.doesNotMatch(text, /сброс|потолок|50%|2030-01-0/);
-    assert.deepEqual(usage.raw, raw);
+test("remaining is relative to each limit and never negative", () => {
+  for (const [used, limit, weekly, monthly] of [
+    [0, 50, "100%", "100%"], [20, 50, "60%", "80%"], [20, 80, "75%", "80%"],
+    [49.9, 50, "<1%", "50%"], [50, 50, "0%", "50%"], [99.99, 50, "0%", "<1%"],
+    [101, 50, "0%", "0%"], [5, 0, "—", "95%"], [-1, 50, "—", "—"],
+  ] as const) {
+    const text = formatUsage({ weekly: { usedPercent: used, limitPercent: limit },
+      monthly: { usedPercent: used }, raw: {} });
+    assert.equal(text, "Tokenplan\nНа неделю осталось " + weekly + "\nНа месяц осталось " + monthly);
   }
-  assert.match(formatUsage({ weekly: {}, monthly: { usedPercent: 101 }, raw: {} }), /За месяц потрачено 100% !/);
 });
 
 test("inactive usage strips obsolete account fields and cached window values", async () => {
@@ -187,7 +177,7 @@ test("inactive usage strips obsolete account fields and cached window values", a
     weekly: { used_percent: 20 }, monthly: { used_percent: 50 } };
   stubFetch([() => jsonResponse(200, raw)]);
   const usage = await fetchUsage("https://gw.example", "key-1");
-  assert.equal(formatUsage(usage), "Нет подписки");
+  assert.equal(formatUsage(usage), "Купить Токенплан");
   assert.deepEqual(usage.raw, { account: { has_active_subscription: false }, weekly: null, monthly: null });
 });
 

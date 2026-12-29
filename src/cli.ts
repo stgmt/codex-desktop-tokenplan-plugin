@@ -82,7 +82,7 @@ const USAGE = `usage: tokenplan-codex <install|refresh|uninstall|usage|doctor|au
                    on Windows also installs the merged-picker shim via CODEX_CLI_PATH
   refresh          rewrite the catalog from GET /v1/models and check for a newer release
   uninstall        roll back Tokenplan settings and remove the credential and catalog
-  usage            расход подписки Tokenplan за 7 дней и за месяц (--json для точных значений)
+  usage            остаток подписки Tokenplan на неделю и месяц (--json для точных значений)
   doctor           check credential, key and profile
   auth             print the stored api_key to stdout (the Codex provider auth command)
 
@@ -699,13 +699,13 @@ async function usage(options: Options, config: GatewayConfig): Promise<void> {
   const active = await readCredential(p.credential);
   if (!active || active.api_key !== credential.api_key || active.token_id !== credential.token_id ||
       active.gateway_base !== credential.gateway_base) {
-    throw new Error("Подключение Tokenplan изменилось. Повторите запрос расхода.");
+    throw new Error("Подключение Tokenplan изменилось. Повторите запрос остатка.");
   }
   if (result instanceof DeviceKeyDenied) {
     if (!credential.token_id) throw new Error("Ключ Tokenplan отклонён. Проверьте ключ в личном кабинете Tokenplan.");
     throw new Error(`Ключ Tokenplan отклонён. ${reconnect}`);
   }
-  if (!result) throw new Error("Не удалось получить расход Tokenplan. Проверьте подключение к интернету и повторите запрос.");
+  if (!result) throw new Error("Не удалось получить остаток Tokenplan. Проверьте подключение к интернету и повторите запрос.");
   if (options.json) console.log(JSON.stringify(result.raw, null, 2));
   else console.log(formatUsage(result));
 }
