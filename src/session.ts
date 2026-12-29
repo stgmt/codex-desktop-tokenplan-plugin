@@ -45,11 +45,15 @@ async function localFile(path: string): Promise<Buffer | null> {
 }
 
 // A missing or unreadable key alone is not proof of an intentional logout.
-export async function signedOut(p: Paths): Promise<boolean> {
+async function hasLogoutMarker(p: Paths): Promise<boolean> {
   const marker = await localFile(p.signedOut);
   if (!marker) return false;
   if (marker.toString() !== SIGNED_OUT) throw new Error("Не удалось проверить запись выхода из Tokenplan.");
-  return (await localFile(p.credential)) === null;
+  return true;
+}
+
+export async function signedOut(p: Paths): Promise<boolean> {
+  return await hasLogoutMarker(p) && (await localFile(p.credential)) === null;
 }
 
 function fingerprint(bytes: Buffer | null): string {
@@ -90,10 +94,10 @@ export async function changeSession(
     if (fingerprint(await localFile(p.credential)) !== identity) throw new SessionChanged();
   };
   await checkCurrent();
-  const disconnected = await signedOut(p);
+  const marked = await hasLogoutMarker(p);
   const catalog = await localFile(p.catalog);
   if (action === "logout") {
-    if (!saved && !disconnected) throw new Error("Не удалось проверить устройство Tokenplan.");
+    if (!saved && !marked) throw new Error("Не удалось проверить устройство Tokenplan.");
     if (catalog) await (await open(p.catalog, "r+")).close();
     let confirmed = true;
     if (saved) {
@@ -119,6 +123,7 @@ export async function changeSession(
       // The HUD only offers reconnection for an inactive credential.
       if (expected !== undefined) throw new SessionChanged();
       await writeAtomic(p.catalog, `${JSON.stringify(catalog, null, 2)}\n`);
+      if (marked) await rm(p.signedOut);
       console.log("Вы уже вошли в Tokenplan.");
       return 0;
     } catch (error) {
@@ -134,7 +139,7 @@ export async function changeSession(
     await checkCurrent();
     await writeAtomic(p.catalog, `${JSON.stringify(models.catalog, null, 2)}\n`);
     try {
-      if (disconnected) await rm(p.signedOut);
+      if (marked) await rm(p.signedOut);
       await checkCurrent();
       await writeCredential(p.credential, {
         version: 1, api_key: token.apiKey, token_id: token.tokenId,
@@ -142,7 +147,7 @@ export async function changeSession(
       });
     } catch (error) {
       if (fingerprint(await localFile(p.credential)) === identity) {
-        if (disconnected) await writeAtomic(p.signedOut, SIGNED_OUT);
+        if (marked) await writeAtomic(p.signedOut, SIGNED_OUT);
         if (catalog) await writeAtomic(p.catalog, catalog);
         else await rm(p.catalog, { force: true });
       }

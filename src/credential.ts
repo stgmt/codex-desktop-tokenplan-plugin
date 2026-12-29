@@ -103,4 +103,4 @@ export async function writeAtomic(path: string, text: string | Buffer): Promise<
   }
 }
 
-export const INSTALL_HINT = "run install first: node dist/cli.js install";
+export const INSTALL_HINT = "После выхода нажмите шестерёнку в Codex или выполните node dist/cli.js login. Для первой установки выполните node dist/cli.js install.";

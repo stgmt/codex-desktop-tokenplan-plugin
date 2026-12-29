@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 
 import { fetchModels, type GatewayConfig } from "./gateway.ts";
-import { effectiveGatewayBase, pathsFor, readCredential } from "./credential.ts";
+import { INSTALL_HINT, effectiveGatewayBase, pathsFor, readCredential } from "./credential.ts";
 import { parseProfile } from "./profile.ts";
 import { EmptyCatalogError } from "./models.ts";
 
@@ -19,7 +19,7 @@ export async function runDoctor(codexHome: string, config: GatewayConfig): Promi
   if (credential) {
     lines.push(`PASS credential: ${p.credential}`);
   } else {
-    lines.push(`FAIL credential: no stored credential at ${p.credential} — run install`);
+    lines.push(`FAIL credential: no stored credential at ${p.credential} — ${INSTALL_HINT}`);
     failed = true;
   }
 

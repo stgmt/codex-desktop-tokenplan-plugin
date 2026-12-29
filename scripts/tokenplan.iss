@@ -260,8 +260,8 @@ begin
     end;
   end;
   if Connected then begin
-    FinishHeading := 'Tokenplan подключён';
-    FinishText := 'Откройте новый чат и выберите модель с меткой Tokenplan. Перед выбором модели виден остаток подписки на неделю и месяц.' + #13#10 + #13#10;
+    FinishHeading := 'Tokenplan установлен';
+    FinishText := 'Если вы вышли из Токенплана, нажмите шестерёнку в Codex и выберите «Войти в Токенплан». После входа откройте новый чат и выберите модель с меткой Tokenplan.' + #13#10 + #13#10;
     if StartMenuEntry(False) then
       FinishText := FinishText + 'Запускайте «Codex с Tokenplan» из меню «Пуск».'
     else

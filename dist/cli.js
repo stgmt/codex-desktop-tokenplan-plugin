@@ -134,7 +134,7 @@ async function writeAtomic(path, text) {
     await rm(tmp, { force: true });
   }
 }
-var INSTALL_HINT = "run install first: node dist/cli.js install";
+var INSTALL_HINT = "\u041F\u043E\u0441\u043B\u0435 \u0432\u044B\u0445\u043E\u0434\u0430 \u043D\u0430\u0436\u043C\u0438\u0442\u0435 \u0448\u0435\u0441\u0442\u0435\u0440\u0451\u043D\u043A\u0443 \u0432 Codex \u0438\u043B\u0438 \u0432\u044B\u043F\u043E\u043B\u043D\u0438\u0442\u0435 node dist/cli.js login. \u0414\u043B\u044F \u043F\u0435\u0440\u0432\u043E\u0439 \u0443\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0438 \u0432\u044B\u043F\u043E\u043B\u043D\u0438\u0442\u0435 node dist/cli.js install.";
 
 // src/session.ts
 import { createHash } from "node:crypto";
@@ -1686,11 +1686,14 @@ async function localFile(path) {
     throw error;
   }
 }
-async function signedOut(p) {
+async function hasLogoutMarker(p) {
   const marker = await localFile(p.signedOut);
   if (!marker) return false;
   if (marker.toString() !== SIGNED_OUT) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u0437\u0430\u043F\u0438\u0441\u044C \u0432\u044B\u0445\u043E\u0434\u0430 \u0438\u0437 Tokenplan.");
-  return await localFile(p.credential) === null;
+  return true;
+}
+async function signedOut(p) {
+  return await hasLogoutMarker(p) && await localFile(p.credential) === null;
 }
 function fingerprint(bytes) {
   return bytes === null ? "none" : createHash("sha256").update(bytes).digest("hex");
@@ -1720,10 +1723,10 @@ async function changeSession(action, home, config, authorize) {
     if (fingerprint(await localFile(p.credential)) !== identity) throw new SessionChanged();
   };
   await checkCurrent();
-  const disconnected = await signedOut(p);
+  const marked = await hasLogoutMarker(p);
   const catalog = await localFile(p.catalog);
   if (action === "logout") {
-    if (!saved && !disconnected) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E Tokenplan.");
+    if (!saved && !marked) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E Tokenplan.");
     if (catalog) await (await open2(p.catalog, "r+")).close();
     let confirmed = true;
     if (saved) {
@@ -1746,6 +1749,7 @@ async function changeSession(action, home, config, authorize) {
       if (expected !== void 0) throw new SessionChanged();
       await writeAtomic(p.catalog, `${JSON.stringify(catalog2, null, 2)}
 `);
+      if (marked) await rm2(p.signedOut);
       console.log("\u0412\u044B \u0443\u0436\u0435 \u0432\u043E\u0448\u043B\u0438 \u0432 Tokenplan.");
       return 0;
     } catch (error) {
@@ -1761,7 +1765,7 @@ async function changeSession(action, home, config, authorize) {
     await writeAtomic(p.catalog, `${JSON.stringify(models.catalog, null, 2)}
 `);
     try {
-      if (disconnected) await rm2(p.signedOut);
+      if (marked) await rm2(p.signedOut);
       await checkCurrent();
       await writeCredential(p.credential, {
         version: 1,
@@ -1772,7 +1776,7 @@ async function changeSession(action, home, config, authorize) {
       });
     } catch (error) {
       if (fingerprint(await localFile(p.credential)) === identity) {
-        if (disconnected) await writeAtomic(p.signedOut, SIGNED_OUT);
+        if (marked) await writeAtomic(p.signedOut, SIGNED_OUT);
         if (catalog) await writeAtomic(p.catalog, catalog);
         else await rm2(p.catalog, { force: true });
       }
@@ -1848,7 +1852,7 @@ async function runDoctor(codexHome, config) {
   if (credential) {
     lines.push(`PASS credential: ${p.credential}`);
   } else {
-    lines.push(`FAIL credential: no stored credential at ${p.credential} \u2014 run install`);
+    lines.push(`FAIL credential: no stored credential at ${p.credential} \u2014 ${INSTALL_HINT}`);
     failed = true;
   }
   if (credential) {

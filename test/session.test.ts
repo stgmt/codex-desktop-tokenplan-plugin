@@ -218,7 +218,10 @@ test("login requires two denials and a user decision, rolls back a rejected new 
   assert.deepEqual([f.key, f.catalog].map(digest), before);
   f.state.failModels = false;
   f.state.denied = true;
+  // РИСК: прерывание между записью метки выхода и удалением старого ключа.
+  writeFileSync(f.marker, "tokenplan-signed-out-v1\n");
   assert.equal(await f.run("login", reconnect), 0);
+  assert.equal(existsSync(f.marker), false);
   assert.equal(JSON.parse(readFileSync(f.key, "utf8")).token_id, "3");
 });
 
