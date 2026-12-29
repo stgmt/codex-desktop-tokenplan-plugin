@@ -2086,7 +2086,16 @@ function showDeviceLogin(url, reconnect, expiresIn) {
     $code = $link.Query.Substring('?user_code='.Length)
     $question = if ($login.reconnect) { '\u0421\u0442\u0430\u0440\u044B\u0439 \u043A\u043B\u044E\u0447 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430 \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0435 \u0434\u0435\u0439\u0441\u0442\u0432\u0443\u0435\u0442. \u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u044C Tokenplan \u0437\u0430\u043D\u043E\u0432\u043E?' } else { '\u041E\u0442\u043A\u0440\u044B\u0442\u044C Tokenplan \u0432 \u0431\u0440\u0430\u0443\u0437\u0435\u0440\u0435 \u0434\u043B\u044F \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F \u044D\u0442\u043E\u0433\u043E \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430?' }
     $message = $question + [Environment]::NewLine + [Environment]::NewLine + '\u0412\u0430\u0448 \u043A\u043E\u0434 \u0432\u0445\u043E\u0434\u0430 \u2014 ' + $code + [Environment]::NewLine + '\u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043A\u043E\u0434 \u0438 \u0430\u043A\u043A\u0430\u0443\u043D\u0442 \u043D\u0430 \u0441\u0430\u0439\u0442\u0435 ' + $link.Host + '. \u041D\u0438\u043A\u043E\u043C\u0443 \u043D\u0435 \u043F\u0435\u0440\u0435\u0434\u0430\u0432\u0430\u0439\u0442\u0435 \u044D\u0442\u043E\u0442 \u043A\u043E\u0434.'
-    $choice = [System.Windows.Forms.MessageBox]::Show($message, '\u0412\u0445\u043E\u0434 \u0432 Tokenplan', 'YesNo', 'Question', 'Button2')
+    # A background helper cannot rely on being the foreground process in Codex.
+    $owner = New-Object System.Windows.Forms.Form
+    try {
+      $owner.TopMost = $true
+      $owner.ShowInTaskbar = $false
+      $owner.Opacity = 0
+      $owner.StartPosition = 'CenterScreen'
+      $owner.Show()
+      $choice = [System.Windows.Forms.MessageBox]::Show($owner, $message, '\u0412\u0445\u043E\u0434 \u0432 Tokenplan', 'YesNo', 'Question', 'Button2')
+    } finally { $owner.Dispose() }
     if ($choice -ne 'Yes') { exit 2 }
     $start = New-Object System.Diagnostics.ProcessStartInfo
     $start.FileName = $link.AbsoluteUri

@@ -253,7 +253,16 @@ function showDeviceLogin(url: string, reconnect: boolean, expiresIn: number): vo
     $code = $link.Query.Substring('?user_code='.Length)
     $question = if ($login.reconnect) { 'Старый ключ устройства больше не действует. Подключить Tokenplan заново?' } else { 'Открыть Tokenplan в браузере для подключения этого устройства?' }
     $message = $question + [Environment]::NewLine + [Environment]::NewLine + 'Ваш код входа — ' + $code + [Environment]::NewLine + 'Проверьте код и аккаунт на сайте ' + $link.Host + '. Никому не передавайте этот код.'
-    $choice = [System.Windows.Forms.MessageBox]::Show($message, 'Вход в Tokenplan', 'YesNo', 'Question', 'Button2')
+    # A background helper cannot rely on being the foreground process in Codex.
+    $owner = New-Object System.Windows.Forms.Form
+    try {
+      $owner.TopMost = $true
+      $owner.ShowInTaskbar = $false
+      $owner.Opacity = 0
+      $owner.StartPosition = 'CenterScreen'
+      $owner.Show()
+      $choice = [System.Windows.Forms.MessageBox]::Show($owner, $message, 'Вход в Tokenplan', 'YesNo', 'Question', 'Button2')
+    } finally { $owner.Dispose() }
     if ($choice -ne 'Yes') { exit 2 }
     $start = New-Object System.Diagnostics.ProcessStartInfo
     $start.FileName = $link.AbsoluteUri
