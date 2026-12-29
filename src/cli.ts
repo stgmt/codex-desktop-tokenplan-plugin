@@ -52,7 +52,7 @@ export const SELF_CLI = (() => {
 const SELF_SHIM = join(dirname(SELF_CLI), "..", "shim", "codex.exe");
 
 // HUD fork binary shipped next to dist/ (hud/ submodule build, DEC-CODEX-HUD-FORK):
-// pill-only Russian Tokenplan usage HUD injected into Codex Desktop via CDP.
+// Native Tokenplan usage panel for Codex Desktop.
 const SELF_HUD = join(dirname(SELF_CLI), "hud", "codex-hud.exe");
 
 // A CODEX_CLI_PATH value is ours when it points into our shim directory and
@@ -199,7 +199,7 @@ function hudProcess(exe: string, home: string) {
     let child: ReturnType<typeof spawn> | undefined;
     try {
       const current = hudEnvironment(process.env, home, pickerPath());
-      child = spawn(exe, ["--daemon"], {detached:true, stdio:"ignore", windowsHide:true,
+      child = spawn(exe, ["--daemon", "--native-panel"], {detached:true, stdio:"ignore", windowsHide:true,
         env: {...current, TOKENPLAN_HUD_LAUNCH:ticket}});
       let failed: Error | undefined;
       child.once("error", error => { failed = error; });
@@ -209,12 +209,11 @@ function hudProcess(exe: string, home: string) {
         await delay(250);
         if (failed) throw failed;
         if (child.exitCode !== null && child.exitCode !== 0) break;
-        if (existsSync(claimed) && await running()) {
-          await delay(1000);
-          if (await running()) {
-            started = true;
-            return;
-          }
+        // The ticket authorizes a one-shot launch. The Desktop adapter
+        // starts its own observer, bound to its verified PID and FILETIME.
+        if (existsSync(claimed) && child.exitCode === 0) {
+          started = true;
+          return;
         }
       } while (Date.now() < deadline);
       throw new Error("Не подтверждён запуск панели Tokenplan.");

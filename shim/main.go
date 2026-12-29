@@ -419,6 +419,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "codex-shim:", err)
 		os.Exit(126)
 	}
+	// The panel is optional. Its checks and lifetime never block RPC or
+	// determine the exit status of the real app-server.
+	go startNativePanel(os.Args[1:])
 
 	var mu sync.Mutex
 	pendingMerge := map[string]bool{}

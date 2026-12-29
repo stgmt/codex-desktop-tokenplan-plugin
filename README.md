@@ -17,12 +17,11 @@
    выберите **Sign in another way → Gateway or custom provider → Tokenplan**.
    В новом чате выберите модель с пометкой **Tokenplan ·**.
 
-Для следующих запусков используйте **Пуск → Codex с Tokenplan**. Панель остатка и
-Node.js входят в установщик. Если Windows только что запустила Codex в фоне,
-ярлык сам откроет окно с панелью. Открытый или свёрнутый чат остаётся на месте.
-Если вы уже открыли обычный Codex без панели, продолжайте текущий чат.
-Панель подключится при следующем запуске через ярлык после полного выхода из Codex.
-Панель использует локальный порт Codex. Не открывайте его для других устройств.
+Дальше открывайте **Codex** как обычно, в том числе из меню «Пуск» или с панели задач.
+Плагин подключается автоматически. В поле ввода рядом с моделью видны остатки
+на неделю и месяц. В узком окне нажмите шестерёнку, чтобы увидеть остатки.
+Панель остатка и Node.js входят в установщик. При обновлении установщик убирает
+прежний ярлык «Codex с Tokenplan», если вы его не меняли.
 
 Проверить версию и SHA-256 можно на [странице выпуска](https://github.com/stgmt/codex-desktop-tokenplan-plugin/releases/latest).
 Если контрольная сумма не совпадает или Windows блокирует установку, не отключайте защиту. Обратитесь в поддержку.
@@ -69,7 +68,7 @@ $app = Join-Path $env:LOCALAPPDATA 'Programs\TokenplanCodex'
 - Для обновления вручную запустите скачанный файл под тем же пользователем Windows.
   Мастер сам закроет Codex и откроет его после завершения установки. Вход сохранится.
   Если вы уже вышли, нажмите **Активировать Токенплан** в Codex.
-- При запуске через **Codex с Tokenplan** плагин в фоне проверяет наличие стабильной версии.
+- При запуске **Codex** плагин в фоне проверяет наличие стабильной версии.
   Обновление устанавливается после обычного выхода из Codex и не прерывает работу.
   Перед установкой проверяются подпись описания выпуска и SHA-256 файла.
   При сбое сети, неверной подписи или повторном запуске Codex проверка переносится на следующий запуск.
@@ -132,13 +131,16 @@ model to run the bundled `usage` CLI command and print the result. Codex does
 not allow a plugin to register an arbitrary `/tokenplanusage` slash command.
 On Windows the bundled HUD (`dist/hud/codex-hud.exe`, built from the
 `hud/` submodule fork) is required. Setup copies it to `~/.codex/tokenplan/hud/`
-and checks that its daemon starts. The Russian usage pill uses a local CDP
-connection to Codex Desktop. A running process does not prove visibility. Set
+and checks that its one-time launcher claimed the setup ticket and exited
+successfully. On every Desktop launch the configured app-server adapter checks
+the package, profile, process ID and creation time before starting the panel.
+The Windows control uses UI Automation
+to locate space next to the picker without reading chat content. It follows
+the active window and hides if the layout cannot be established. Set
 `TOKENPLAN_NO_HUD=1` to copy without starting. Re-running install updates
-the bundled HUD exe (a running daemon is stopped before the copy). Startup
-runs in the background. The plugin waits for the local Desktop connection
-and leaves an existing chat open. If that session has no debug port, the
-panel can attach on the next launch through the Tokenplan shortcut.
+the bundled HUD exe (a running daemon is stopped before the copy). Only an
+explicit installer launch can open Desktop. Worker starts never reopen or
+restart it. No separate Start menu entry or debugging port is required.
 Uninstall stops the panel (`--stop`) before removing Tokenplan files.
 
 Your native ChatGPT login stays the default. A small local shim (pointed to
@@ -244,7 +246,7 @@ Files written under `$CODEX_HOME`:
   (`.codex-plugin/plugin.json`, bundled `dist/`)
 - `hud/` — git submodule: `stgmt/codex-usage-hud` branch `tokenplan-pill`
   (fork of `fengbuming/codex-usage-hud` v1.7.1, MIT): trimmed pill-only
-  Russian Tokenplan usage HUD (renderer injection via CDP). See
+  Russian Tokenplan usage HUD with an owned Windows control. See
   `hud/TOKENPLAN-FORK.md` for the strip list, pill requirements and upstream
   maintenance process.
 - `scripts/tokenplan.iss` and `scripts/windows-setup.mjs` — Windows installer,
