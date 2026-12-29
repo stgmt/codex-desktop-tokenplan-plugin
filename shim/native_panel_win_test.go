@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -48,6 +49,48 @@ func TestNativePanelOnlyForLocalAppServer(t *testing.T) {
 				t.Fatal("HUD should not be started")
 			}
 		})
+	}
+}
+
+func TestFirstOpenUsesRealPackagedCLIWithoutPathOrBootstrap(t *testing.T) {
+	expected := os.Getenv("TOKENPLAN_TEST_STORE_CLI")
+	if expected == "" {
+		t.Skip("requires installed OpenAI.Codex")
+	}
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("PATH", "")
+	t.Setenv("TOKENPLAN_REAL_CODEX_EXE", "")
+	path, err := resolveRealCodex()
+	if err != nil || !samePath(path, expected) {
+		t.Fatalf("no first-run CLI in the registered Desktop package: %v", err)
+	}
+	out, err := exec.Command(path, "--version").Output()
+	if err != nil || !strings.Contains(string(out), "codex-cli") {
+		t.Fatal("packaged CLI did not answer --version")
+	}
+}
+
+func TestFirstOpenSelectsAnUnambiguousResource(t *testing.T) {
+	dir := t.TempDir()
+	path := func(name string) string { return filepath.Join(dir, name, "app", "resources", "codex.exe") }
+	for _, name := range []string{"main", "other"} {
+		if err := os.MkdirAll(filepath.Dir(path(name)), 0700); err != nil {
+			t.Fatal(err)
+		}
+		// РИСК: это пустые файлы для проверки выбора, реальную версию
+		// исполняем отдельно на установленном пакете Windows.
+		if err := os.WriteFile(path(name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := filepath.Join(dir, "main")
+	missing := filepath.Join(dir, "resource-package")
+	if got := installedResourceCLI([]string{"", missing, root}); got != path("main") {
+		t.Fatal("registered CLI missing")
+	}
+	if installedResourceCLI([]string{root, filepath.Join(dir, "other")}) != "" ||
+		installedResourceCLI([]string{missing, "relative"}) != "" {
+		t.Fatal("ambiguous or relative package accepted")
 	}
 }
 
